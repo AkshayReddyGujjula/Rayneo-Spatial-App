@@ -19,6 +19,40 @@ with an optional compass lock against slow heading drift.
 
 ---
 
+## This fork: experimental macOS preparation
+
+This fork preserves the original Windows application and adds an **initial native macOS capture preview**, not a complete macOS spatial desktop. The Windows features described below do **not** apply to the macOS preview.
+
+| Capability | Original Windows application | macOS preview |
+|---|---|---|
+| Desktop capture | DXGI Desktop Duplication | ScreenCaptureKit preview in an ordinary window |
+| Display selection | Windows engine and layout controls | Explicit source-display selection, manual Start/Stop |
+| Head tracking and calibration | Upstream GT IMU implementation | Not implemented |
+| World-locked spatial rendering | Direct3D 11 | Not implemented |
+| Virtual monitors | Parsec VDD | Not implemented |
+| GT hardware validation for this fork | Not re-tested here | Not tested with connected glasses |
+
+### Build the macOS preview
+
+Tested build environment: Apple Silicon M3 Max, macOS 27.2.1, Swift 6.4.2 from Xcode Command Line Tools. No third-party packages are required for this Swift target. Older macOS versions and Intel Macs are not validated.
+
+From the repository root:
+
+```sh
+sh macos/build.sh
+open build/RayNeoSpatial.app
+```
+
+The build script compiles with warnings treated as errors, checks the bundle metadata and runs the executable's headless display-selection self-test. These checks passed locally; **the GUI, live capture and glasses output have not been validated**. The app is a local development bundle, not Developer ID signed or notarized for distribution.
+
+On manual launch, allow Screen Recording access if macOS asks, refresh the display list, choose the Mac desktop as the **source**, and press **Start capture**. You can manually move the preview window onto the glasses display. This does not stabilize the desktop when you turn your head. The app excludes its own windows from capture to prevent recursive feedback.
+
+See the [macOS guide](docs/MACOS.md) for limits and next steps. The next milestone is to validate the GT HID transport on macOS, then add tested head tracking and pose-driven rendering.
+
+## Windows application
+
+The remaining sections document the original Windows implementation. Its build instructions, hotkeys and test suites are separate from the macOS preview.
+
 ## Highlights
 
 <table>
