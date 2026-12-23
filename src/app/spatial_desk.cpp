@@ -1,4 +1,6 @@
+#include "app/capture_schedule.h"
 #include "app/engine_protocol.h"
+#include "app/housekeeping.h"
 #include "app/view_comfort.h"
 #include "capture/desktop_duplication.h"
 #include "imu/imu_source.h"
@@ -6,6 +8,8 @@
 #include "imu/orientation_calibration.h"
 #include "layout/layout.h"
 #include "render/renderer.h"
+#include "render/screen_geometry.h"
+#include "render/screen_visibility.h"
 #include "vdd/display_config.h"
 #include "vdd/display_scale.h"
 #include "vdd/vdd_client.h"
@@ -16,6 +20,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -24,6 +29,7 @@
 #include <condition_variable>
 #include <cwctype>
 #include <cstring>
+#include <limits>
 #include <fstream>
 #include <filesystem>
 #include <map>
@@ -45,13 +51,6 @@ struct MonitorEntry {
     std::wstring description;
     bool glasses = false;
     bool virtual_display = false;
-};
-
-// Per-screen capture throttle. Tiers index active_fps / mid_fps / idle_fps:
-// 0 = active (closest to the view), 1 = mid, 2 = idle.
-struct CaptureTierState {
-    int tier = 1;
-    double next_poll_time = 0.0;
 };
 
 constexpr int kFatalCaptureFailures = 120;
@@ -137,6 +136,8 @@ struct AppState {
     bool capture_pitch_hold = false;
     gt::Quat held_yaw_twist{};
     gt::Quat held_pitch_twist{};
+    // Set by WM_DISPLAYCHANGE, consumed by the housekeeping thread.
+    std::atomic<bool> display_changed{false};
 };
 
 AppState* g_app = nullptr;
@@ -157,6 +158,10 @@ void set_stabilise_level(AppState& app, int level, const char* source) {
 // heartbeat, and keeps the last published report for the heartbeat to repeat.
 std::mutex g_status_write_mutex;
 StatusReport g_status_last;
+// Orders the synchronous writes against the render loop's background ones: a
+// queued report never overwrites a newer one (a final "stopped" above all).
+std::atomic<uint64_t> g_status_sequence{0};
+uint64_t g_status_written = 0;  // guarded by g_status_write_mutex
 
 void write_status_file(const StatusReport& report) {
     if (report.path.empty()) {
@@ -220,10 +225,26 @@ void write_status_file(const StatusReport& report) {
     }
 }
 
-void publish_status(const StatusReport& report) {
+void publish_status_as(const StatusReport& report, uint64_t sequence) {
     std::lock_guard<std::mutex> lock(g_status_write_mutex);
+    if (sequence < g_status_written) {
+        return;
+    }
+    g_status_written = sequence;
     g_status_last = report;
     write_status_file(report);
+}
+
+void publish_status(const StatusReport& report) {
+    publish_status_as(report, ++g_status_sequence);
+}
+
+// The render loop's variant: creating, writing and renaming a file can take
+// longer than a 120 Hz frame, so it happens on the housekeeping thread.
+void publish_status_async(gt::Housekeeper& housekeeper, const StatusReport& report) {
+    housekeeper.post([report, sequence = ++g_status_sequence] {
+        publish_status_as(report, sequence);
+    });
 }
 
 // Keeps the status file fresh while the main thread is blocked in the startup
@@ -339,6 +360,11 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
                 g_app->quit = true;
             }
             return 0;
+        case WM_DISPLAYCHANGE:
+            if (g_app != nullptr) {
+                g_app->display_changed.store(true, std::memory_order_relaxed);
+            }
+            break;
         case WM_KEYDOWN:
             // No ESC quit or plain-R recenter here: both fired while typing
             // or escaping other apps. Quit is Ctrl+Alt+Q / Ctrl+Shift+\ only
@@ -804,9 +830,12 @@ bool bind_desktop_captures(
 // by its monitor id; when the id is known but no longer enumerates, the
 // window stays put rather than follow a stale name onto another display
 // (possibly a captured virtual one: invariant 8).
-void fit_window_to_display(HWND hwnd, const std::wstring& monitor_id) {
+//
+// Reads only (safe on any thread): true, with the display's rectangle, when
+// the window is not exactly on its display.
+bool window_off_display(HWND hwnd, const std::wstring& monitor_id, RECT& target) {
     if (monitor_id.empty()) {
-        return;  // no verified identity: never trust a possibly renumbered name
+        return false;  // no verified identity: never trust a possibly renumbered name
     }
     std::wstring device_name;
     for (const auto& [name, id] : gt::live_device_identities()) {
@@ -816,7 +845,7 @@ void fit_window_to_display(HWND hwnd, const std::wstring& monitor_id) {
         }
     }
     if (device_name.empty()) {
-        return;
+        return false;
     }
     struct Search {
         const std::wstring* name;
@@ -840,17 +869,24 @@ void fit_window_to_display(HWND hwnd, const std::wstring& monitor_id) {
         reinterpret_cast<LPARAM>(&search));
     RECT current{};
     if (!search.found || !GetWindowRect(hwnd, &current) || EqualRect(&current, &search.rect)) {
+        return false;
+    }
+    target = search.rect;
+    return true;
+}
+
+void fit_window_to_display(HWND hwnd, const std::wstring& monitor_id) {
+    RECT target{};
+    if (!window_off_display(hwnd, monitor_id, target)) {
         return;
     }
-    if (!SetWindowPos(hwnd, HWND_TOPMOST, search.rect.left, search.rect.top,
-                      search.rect.right - search.rect.left,
-                      search.rect.bottom - search.rect.top, SWP_NOACTIVATE)) {
+    if (!SetWindowPos(hwnd, HWND_TOPMOST, target.left, target.top, target.right - target.left,
+                      target.bottom - target.top, SWP_NOACTIVATE)) {
         std::printf("  warning: could not move the render window to (%ld,%ld) (error %lu)\n",
-                    search.rect.left, search.rect.top, GetLastError());
+                    target.left, target.top, GetLastError());
         return;
     }
-    std::printf("  render window follows its display to (%ld,%ld)\n", search.rect.left,
-                search.rect.top);
+    std::printf("  render window follows its display to (%ld,%ld)\n", target.left, target.top);
 }
 
 // Ctrl+Alt+F / the controller's "Cursor to centre": the middle screen is the
@@ -1429,7 +1465,7 @@ int wmain(int argc, wchar_t** argv) {
         DestroyWindow(hwnd);
         return 1;
     }
-    std::vector<CaptureTierState> capture_states(captures.size());
+    std::vector<gt::CaptureTier> capture_states(captures.size());
 
     gt::ImuSource imu;
     AppState state;
@@ -1479,23 +1515,31 @@ int wmain(int argc, wchar_t** argv) {
     double next_stat = 1.0;
     const gt::CameraSigns signs;
 
-    std::ofstream diagnostics;
+    gt::Housekeeper housekeeper;
     if (!opt.log_path.empty()) {
-        const std::filesystem::path log_file = gt::path_from_utf8(opt.log_path);
-        const bool write_header = !std::filesystem::exists(log_file);
-        diagnostics.open(log_file, std::ios::out | std::ios::app);
-        if (diagnostics.is_open() && write_header) {
-            diagnostics << "elapsed_s,tick_100us,gx_raw,gy_raw,gz_raw,bias_x,bias_y,bias_z,"
-                           "view_yaw_deg,view_pitch_deg,view_roll_deg,still,"
-                           "rest,adapt_state,corrected_rate_degs,stillness_degs,"
-                           "accel_dev_mps2,escape_rollbacks\n";
-        }
+        housekeeper.open_log(gt::path_from_utf8(opt.log_path),
+                             "elapsed_s,tick_100us,gx_raw,gy_raw,gz_raw,bias_x,bias_y,bias_z,"
+                             "view_yaw_deg,view_pitch_deg,view_roll_deg,still,"
+                             "rest,adapt_state,corrected_rate_degs,stillness_degs,"
+                             "accel_dev_mps2,escape_rollbacks\n");
     }
-    int log_rows = 0;
     std::error_code layout_time_error;
     auto layout_write_time =
         std::filesystem::last_write_time(gt::path_from_utf8(opt.layout_path), layout_time_error);
     double next_layout_check = 0.5;
+    // What the housekeeping thread watches while the render loop draws. It only
+    // reads and raises `attention`; every change (moving the window, reloading
+    // the layout) still happens on this thread, which re-checks for itself.
+    constexpr long long kNoLayoutTime = (std::numeric_limits<long long>::min)();
+    struct {
+        std::atomic<bool> attention{false};
+        std::atomic<long long> layout_time{0};  // the write time already handled
+        std::atomic<double> notices_until{0.0};
+        std::atomic<double> fast_until{30.0};
+    } watch;
+    watch.layout_time = layout_time_error
+                            ? kNoLayoutTime
+                            : static_cast<long long>(layout_write_time.time_since_epoch().count());
     // Windows re-attaches the detached laptop panel whenever a reload adds or
     // removes a virtual display (measured live 2026-11-18: it lands right of
     // the workspace and shoves the glasses further right), sometimes a moment
@@ -1504,7 +1548,7 @@ int wmain(int argc, wchar_t** argv) {
     double redetach_watch_until = -1.0;
     // Explorer's auto-hide notice follows a display change by up to a few
     // seconds; the takeover and every reload open a 20 s sweep window.
-    double notice_sweep_until = 20.0;
+    watch.notices_until = 20.0;
     // A transient failure (the returning panel's mode not readable yet) gets
     // retried on later ticks; a detach that keeps failing stops after three.
     int redetach_failures = 0;
@@ -1623,7 +1667,7 @@ int wmain(int argc, wchar_t** argv) {
                 return "capture rebind after the laptop re-detach failed: " + pin_error;
             }
             virtual_displays = std::move(pinned);
-            capture_states.assign(captures.size(), CaptureTierState{});
+            capture_states.assign(captures.size(), gt::CaptureTier{});
         }
         fit_window_to_display(hwnd, render_monitor_id);
         return {};
@@ -1650,7 +1694,67 @@ int wmain(int argc, wchar_t** argv) {
     // The render loop rewrites the status itself from here on.
     status_heartbeat.stop();
     double next_phase_publish = 0.0;
+    int display_check_countdown = 0;
+    housekeeper.start(
+        [&, layout_path = gt::path_from_utf8(opt.layout_path)] {
+            const double now_s = std::chrono::duration<double>(SteadyClock::now() - start).count();
+            if (opt.virtual_displays) {
+                // Explorer's "toolbar already hidden on this side" notice
+                // appears after primary-display changes; it is clutter only.
+                // Swept only for a while after the workspace changed the
+                // displays, so a warning the user raises later stays put.
+                if (now_s < watch.notices_until.load()) {
+                    if (const int dismissed = gt::dismiss_taskbar_autohide_notices();
+                        dismissed > 0) {
+                        std::printf("dismissed %d Explorer auto-hide taskbar notice(s)\n",
+                                    dismissed);
+                    }
+                }
+                // Windows can still move the glasses after a commit (it can
+                // re-attach the laptop panel and shove them right), so keep
+                // checking that the render window sits on its display: twice a
+                // second around display changes, every 3 s as a backstop.
+                if (state.display_changed.exchange(false)) {
+                    watch.fast_until = now_s + 30.0;
+                }
+                if (now_s < watch.fast_until.load() || --display_check_countdown <= 0) {
+                    display_check_countdown = 6;
+                    RECT target{};
+                    if (window_off_display(hwnd, render_monitor_id, target)) {
+                        watch.attention = true;
+                    }
+                }
+            }
+            std::error_code time_error;
+            const auto write_time = std::filesystem::last_write_time(layout_path, time_error);
+            if (!time_error && static_cast<long long>(write_time.time_since_epoch().count()) !=
+                                   watch.layout_time.load()) {
+                watch.attention = true;
+            }
+        },
+        0.5);
+    // World-space quads of the current layout, for the in-view test.
+    std::vector<std::array<gt::ScreenGeometryVertex, 6>> screen_quads;
+    const auto rebuild_screen_quads = [&] {
+        screen_quads.clear();
+        for (const gt::ScreenLayout& screen : layout.screens) {
+            screen_quads.push_back(gt::make_screen_quad(screen));
+        }
+    };
+    rebuild_screen_quads();
+    // The pose the previous frame was drawn with, and the last frame period.
+    gt::Quat drawn_head{};
+    bool have_drawn_head = false;
+    double frame_period_s = 1.0 / 60.0;
+    // This thread and the IMU thread sleep almost all the time but have a
+    // deadline every frame; under load they must run before batch work.
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     while (!state.quit) {
+        // Wait for the swapchain first: everything after this line (messages,
+        // desktop capture, head pose) is then as fresh as it can be when the
+        // frame is drawn. The capture used to run before the wait, so the
+        // desktop image was up to one whole frame older than necessary.
+        renderer.wait_for_frame();
         MSG message;
         while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
             TranslateMessage(&message);
@@ -1665,7 +1769,8 @@ int wmain(int argc, wchar_t** argv) {
 
         const bool force_layout_reload = state.reload_layout;
         state.reload_layout = false;
-        if (elapsed >= next_layout_check || force_layout_reload) {
+        const bool redetach_tick = elapsed < redetach_watch_until && elapsed >= next_layout_check;
+        if (watch.attention.exchange(false) || redetach_tick || force_layout_reload) {
             next_layout_check = elapsed + 0.5;
             if (opt.virtual_displays) {
                 if (elapsed < redetach_watch_until) {
@@ -1678,21 +1783,7 @@ int wmain(int argc, wchar_t** argv) {
                         break;  // before the capture poll; restore runs below
                     }
                 }
-                // Windows can still move the glasses after a commit (it can
-                // re-attach the laptop panel and shove them right), so keep
-                // re-fitting the render window on this cadence, not only once.
                 fit_window_to_display(hwnd, render_monitor_id);
-                // Explorer's "toolbar already hidden on this side" notice
-                // appears after primary-display changes; it is clutter only.
-                // Swept only for a while after the workspace changed the
-                // displays, so a warning the user raises later stays put.
-                if (elapsed < notice_sweep_until) {
-                    if (const int dismissed = gt::dismiss_taskbar_autohide_notices();
-                        dismissed > 0) {
-                        std::printf("dismissed %d Explorer auto-hide taskbar notice(s)\n",
-                                    dismissed);
-                    }
-                }
             }
             std::error_code time_error;
             const auto write_time =
@@ -1767,8 +1858,10 @@ int wmain(int argc, wchar_t** argv) {
                     // A reposition can move the glasses aside (a stacked
                     // screen takes their home slot) or re-base every desktop.
                     fit_window_to_display(hwnd, render_monitor_id);
-                    notice_sweep_until =
-                        std::chrono::duration<double>(SteadyClock::now() - start).count() + 20.0;
+                    const double reloaded_s =
+                        std::chrono::duration<double>(SteadyClock::now() - start).count();
+                    watch.notices_until = reloaded_s + 20.0;
+                    watch.fast_until = reloaded_s + 30.0;
                     // Any add or remove (a rollback included) can re-attach
                     // the laptop panel; a fatal rollback quits below anyway.
                     if (rollback_error.empty() &&
@@ -1789,11 +1882,14 @@ int wmain(int argc, wchar_t** argv) {
                 if (loaded && !time_error) {
                     layout_write_time = write_time;
                     layout_time_error.clear();
+                    watch.layout_time =
+                        static_cast<long long>(write_time.time_since_epoch().count());
                 }
                 if (reload_ok) {
                     layout = std::move(candidate);
+                    rebuild_screen_quads();
                     if (opt.virtual_displays) {
-                        capture_states.assign(captures.size(), CaptureTierState{});
+                        capture_states.assign(captures.size(), gt::CaptureTier{});
                     }
                     if (!opt.fov_explicit) {
                         opt.fov = layout.fov_deg;
@@ -1866,30 +1962,27 @@ int wmain(int argc, wchar_t** argv) {
 
         const float view_yaw_deg = gt::camera_applied_euler(head, signs).yaw_deg;
         const gt::CapturePolicy& capture_policy = layout.capture_policy;
-        const double tier_intervals[3] = {
-            1.0 / static_cast<double>(capture_policy.active_fps),
-            1.0 / static_cast<double>(capture_policy.mid_fps),
-            1.0 / static_cast<double>(capture_policy.idle_fps),
-        };
+        // In view = inside the rendered field of view plus a margin. The frame
+        // is drawn from a newer, smoothed and predicted pose, so the margin
+        // also covers how far the drawn view last was from the raw pose.
+        const float drawn_offset_deg =
+            have_drawn_head
+                ? gt::quat_angle_deg(gt::quat_multiply(gt::quat_conjugate(drawn_head), head))
+                : 0.0f;
+        const gt::ViewCone view_cone =
+            gt::make_view_cone(opt.fov, static_cast<float>(width) / static_cast<float>(height),
+                               4.0f + 2.0f * drawn_offset_deg);
 
         bool frame_capture_failed = false;
         for (size_t screen_index = 0; screen_index < captures.size(); ++screen_index) {
-            CaptureTierState& tier_state = capture_states[screen_index];
             const float yaw_delta = std::fabs(
                 wrap_deg(view_yaw_deg - layout.screens[screen_index].yaw_deg));
-            // Two-threshold hysteresis: inside the leave cone a screen is active,
-            // beyond the enter cone it is idle; the band between keeps the
-            // previous tier so a screen near a boundary does not flip tier (and
-            // re-poll every frame) when the head yaw jitters.
-            if (yaw_delta <= capture_policy.leave_deg) {
-                tier_state.tier = 0;
-            } else if (yaw_delta >= capture_policy.enter_deg) {
-                tier_state.tier = 2;
-            }
-            if (elapsed < tier_state.next_poll_time) {
+            const bool in_view =
+                gt::screen_in_view(screen_quads[screen_index], head, signs, view_cone);
+            if (!gt::capture_due(capture_states[screen_index], capture_policy, in_view, yaw_delta,
+                                 elapsed, frame_period_s)) {
                 continue;
             }
-            tier_state.next_poll_time = elapsed + tier_intervals[tier_state.tier];
 
             gt::CapturedDesktop captured;
             std::string capture_error;
@@ -1990,9 +2083,8 @@ int wmain(int argc, wchar_t** argv) {
         }
 
         renderer.set_signs(signs);
-        renderer.wait_for_frame();
         // Late pose sample: the pose read above is older by the whole capture
-        // pass plus the swapchain wait (up to a frame). World-locked text
+        // pass (a re-duplication can take milliseconds). World-locked text
         // swims by head speed x that age, so render from the newest pose.
         uint32_t pose_epoch = 0;
         if (!opt.no_imu) {
@@ -2036,7 +2128,12 @@ int wmain(int argc, wchar_t** argv) {
             state.cursor_to_center = false;
             move_cursor_to_center_screen(layout, captures);
         }
+        if (prev_elapsed >= 0.0) {
+            frame_period_s = std::clamp(elapsed - prev_elapsed, 1.0 / 240.0, 1.0 / 30.0);
+        }
         prev_elapsed = elapsed;
+        drawn_head = head;
+        have_drawn_head = true;
         renderer.render(head, opt.fov, static_cast<float>(elapsed));
         if (!renderer.present()) {
             std::printf("present failed, exiting\n");
@@ -2049,7 +2146,7 @@ int wmain(int argc, wchar_t** argv) {
         }
         ++frames;
 
-        if (diagnostics.is_open()) {
+        if (housekeeper.log_open()) {
             const gt::Euler le = gt::camera_applied_euler(head, signs);
             const gt::Vec3 g = imu.last_gyro_degs();
             const gt::Vec3 b = imu.gyro_bias_degs();
@@ -2061,10 +2158,7 @@ int wmain(int argc, wchar_t** argv) {
                           imu.adapt_state(), imu.corrected_rate_degs(), imu.stillness_degs(),
                           imu.accel_dev_mps2(),
                           static_cast<unsigned>(imu.escape_rollbacks()));
-            diagnostics << row;
-            if (++log_rows % 120 == 0) {
-                diagnostics.flush();
-            }
+            housekeeper.append_log(row);
         }
 
         // Startup phase: published on every change, and every 0.25 s while
@@ -2081,7 +2175,7 @@ int wmain(int argc, wchar_t** argv) {
                 g_status.phase = phase;
                 g_status.phase_progress = imu.start_progress();
                 g_status.elapsed_s = elapsed;
-                publish_status(g_status);
+                publish_status_async(housekeeper, g_status);
                 next_phase_publish = elapsed + 0.25;
             }
         }
@@ -2148,10 +2242,14 @@ int wmain(int argc, wchar_t** argv) {
             if (!opt.no_imu) {
                 g_status.phase_progress = imu.start_progress();
             }
-            publish_status(g_status);
+            publish_status_async(housekeeper, g_status);
             next_stat += 1.0;
         }
     }
+    // The display restore below is long, ordered work: back to normal
+    // priority, and nothing polls the displays while it runs.
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+    housekeeper.stop();
 
     std::printf("shutting down\n");
     captures.clear();
@@ -2203,9 +2301,6 @@ int wmain(int argc, wchar_t** argv) {
     UnregisterHotKey(hwnd, kHotkeyCursorToCenter);
     UnregisterHotKey(hwnd, kHotkeyQuit);
     UnregisterHotKey(hwnd, kHotkeyExitWorkspace);
-    if (diagnostics.is_open()) {
-        diagnostics.close();
-    }
     if (!opt.no_imu) {
         imu.stop();
     }
