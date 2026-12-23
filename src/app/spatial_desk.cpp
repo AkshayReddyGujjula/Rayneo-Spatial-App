@@ -823,6 +823,16 @@ bool bind_desktop_captures(
             std::printf("  screen '%s': DXGI unavailable, using CPU GDI capture fallback\n",
                         layout.screens[screen_index].id.c_str());
         }
+        // Diagnostic for a screen that shows stale patches: start the
+        // controller (or the engine) with RAYNEO_FULL_CAPTURE_COPIES=1 set and
+        // every frame is copied whole instead of only its changed areas.
+        wchar_t full_copies[4]{};
+        if (GetEnvironmentVariableW(L"RAYNEO_FULL_CAPTURE_COPIES", full_copies, 4) == 1 &&
+            full_copies[0] == L'1') {
+            std::printf("  screen '%s': full capture copies (RAYNEO_FULL_CAPTURE_COPIES)\n",
+                        layout.screens[screen_index].id.c_str());
+            duplicator->set_full_copies(true);
+        }
         candidate[screen_index].duplicator = std::move(duplicator);
     }
     if (update_layout && !renderer.set_layout(layout, error, sources)) return false;

@@ -72,3 +72,10 @@ rasteriser. No GPU was available.
 - With the glasses: the seams between the screens while turning the head, scrolling and dragging
   windows (no stale patches), the cursor crossing a seam, a portrait screen, protected video.
 - GPU and power use on the laptop, before and after.
+
+## If a screen ever shows a stale patch
+
+Set the environment variable `RAYNEO_FULL_CAPTURE_COPIES=1` before starting `RayNeo Spatial.exe`
+(the engine inherits it). Every new desktop image is then copied whole, as before this change, and
+`logs/engine.log` says so per screen. If the patch disappears, the display driver reported incomplete
+changed areas; if it stays, the cause is elsewhere.
