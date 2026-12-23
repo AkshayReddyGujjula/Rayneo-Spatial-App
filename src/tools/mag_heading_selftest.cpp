@@ -329,6 +329,79 @@ int main() {
         check(r.max_abs_error_deg < 0.05f, "the view did not move", r.max_abs_error_deg, 0.05f);
     }
 
+    // The worn session of 2026-12-14: glasses put down for five minutes on a
+    // desk whose field dips 10 deg more, then worn again. The gyro drifted 5
+    // deg meanwhile. Returns the view error 40 s after they are worn again.
+    const auto put_down_and_wear_again = [&](float home_return_s, bool recenter, float& relock_s,
+                                             float& moved_after_recenter, uint32_t& returns) {
+        MagHeadingLock::Config cfg;
+        cfg.home_return_s = home_return_s;
+        MagHeadingLock lock;
+        lock.configure(cfg);
+        float yaw_error = 0.0f;
+        run_loop(lock, yaw_error, 0.0f, 30.0f);
+        run_loop(lock, yaw_error, 0.0f, 300.0f, 1.0f, 10.0f, 30.0f);  // on the desk
+        yaw_error = 5.0f;
+        relock_s = 0.0f;
+        if (recenter) {
+            lock.note_recenter();  // still disturbed or on the desk's reference
+        }
+        const float at_recenter = yaw_error;
+        while (relock_s < 40.0f) {
+            run_loop(lock, yaw_error, 0.0f, 0.1f);
+            relock_s += 0.1f;
+            if (lock.state() == MagHeadingLock::State::locked) break;
+        }
+        run_loop(lock, yaw_error, 0.0f, 40.0f);
+        moved_after_recenter = std::fabs(yaw_error - at_recenter);
+        returns = lock.home_returns();
+        return yaw_error;
+    };
+    std::printf("mag_heading_selftest: glasses put down and worn again return to the same heading\n");
+    {
+        float relock = 0.0f, moved = 0.0f, old_relock = 0.0f;
+        uint32_t returns = 0, old_returns = 0;
+        const float with = put_down_and_wear_again(1.0f, false, relock, moved, returns);
+        const float without = put_down_and_wear_again(0.0f, false, old_relock, moved, old_returns);
+        std::printf("  relocked after %.1f s (without the remembered reference %.1f s); heading error "
+                    "40 s later %.2f deg (without: %.2f)\n",
+                    relock, old_relock, with, without);
+        check(returns == 1 && old_returns == 0, "went back to the remembered reference once",
+              static_cast<float>(returns), 1.0f);
+        check(relock < 1.5f, "relocks within 1.5 s", relock, 1.5f);
+        check(std::fabs(with) < 0.5f, "the heading comes back", std::fabs(with), 0.5f);
+        check(std::fabs(without) > 4.0f, "without it the drift stays (defect present)",
+              std::fabs(without), 4.0f);
+        // Recentered before the field was recognised: that view is the new
+        // centre, so the old reference must not pull it away.
+        const float ignored = put_down_and_wear_again(1.0f, true, relock, moved, returns);
+        (void)ignored;
+        std::printf("  recentered first: the new centre moved %.3f deg\n", moved);
+        check(returns == 0 && moved < 0.05f, "a recenter forgets the old reference", moved, 0.05f);
+    }
+
+    std::printf("mag_heading_selftest: a recenter stays where it was put\n");
+    {
+        MagHeadingLock lock;
+        lock.configure(MagHeadingLock::Config{});
+        float yaw_error = 0.0f;
+        run_loop(lock, yaw_error, 0.0f, 3.0f);
+        yaw_error = 5.0f;
+        run_loop(lock, yaw_error, 0.0f, 3.0f);  // the lock is still sliding back
+        const float centre = yaw_error;
+        MagHeadingLock kept = lock;
+        float kept_error = yaw_error;
+        lock.note_recenter();
+        run_loop(lock, yaw_error, 0.0f, 60.0f);
+        run_loop(kept, kept_error, 0.0f, 60.0f);
+        std::printf("  60 s after recentering at %.2f deg the centre moved %.2f deg (before the fix %.2f)\n",
+                    centre, std::fabs(yaw_error - centre), std::fabs(kept_error - centre));
+        check(std::fabs(yaw_error - centre) < 0.5f, "the new centre holds", std::fabs(yaw_error - centre),
+              0.5f);
+        check(std::fabs(kept_error - centre) > 2.0f, "without it the centre slides (defect present)",
+              std::fabs(kept_error - centre), 2.0f);
+    }
+
     std::printf("mag_heading_selftest: hard-iron fit recovers a known offset from a gyro-tracked turn\n");
     {
         const Vec3 hard_iron{-17.0f, -18.6f, 1.8f};
@@ -516,8 +589,10 @@ int main() {
         inout_on.track = true;
         run_worn(inout_on);
         print_worn("earbud in 130 s, out 330 s, on:", inout_on);
-        check(inout_off.max_centre_dev_after > 2.0f, "without tracking, in-and-out moves the workspace",
-              inout_off.max_centre_dev_after, 2.0f);
+        // 2.73 deg until the lock kept its earlier reference (bug 46): taking
+        // the earbud out now brings that reference back.
+        check(inout_off.max_centre_dev_after > 0.75f, "without tracking, in-and-out moves the workspace",
+              inout_off.max_centre_dev_after, 0.75f);
         check(norm3(inout_on.final_offset) < 0.75f, "removal returns the offset to the calibration",
               norm3(inout_on.final_offset), 0.75f);
         check(inout_on.max_centre_dev_after < 0.75f, "in and out: the workspace stays put",

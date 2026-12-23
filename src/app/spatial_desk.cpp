@@ -2313,11 +2313,12 @@ int wmain(int argc, wchar_t** argv) {
                 if (imu.mag_lock_active()) {
                     const int ms = imu.mag_state();
                     std::printf("  mag_heading: state=%s err=%+.2fdeg int=%+.3fdeg/s |B|=%.1f/%.1fuT "
-                                "dip=%.1f/%.1fdeg corr_total=%+.2fdeg reacq=%u hard_iron_moved=%.2fuT temp=%.1fC\n",
+                                "dip=%.1f/%.1fdeg corr_total=%+.2fdeg reacq=%u returned=%u hard_iron_moved=%.2fuT temp=%.1fC\n",
                                 gt::mag_state_name(static_cast<gt::MagHeadingLock::State>(ms)), imu.mag_error_deg(),
                                 imu.mag_integral_degs(), imu.mag_field_ut(), imu.mag_reference_field_ut(),
                                 imu.mag_dip_deg(), imu.mag_reference_dip_deg(), imu.mag_total_correction_deg(),
-                                static_cast<unsigned>(imu.mag_reacquisitions()), imu.mag_hard_iron_offset_ut(),
+                                static_cast<unsigned>(imu.mag_reacquisitions()),
+                                static_cast<unsigned>(imu.mag_home_returns()), imu.mag_hard_iron_offset_ut(),
                                 imu.temperature_c());
                 }
                 if (late_samples > 0) {

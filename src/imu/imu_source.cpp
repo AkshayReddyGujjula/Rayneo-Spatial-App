@@ -235,6 +235,7 @@ void ImuSource::run() {
                 mag_integral_degs_.store(lock.integral_degs(), std::memory_order_relaxed);
                 mag_total_deg_.store(lock.total_correction_deg(), std::memory_order_relaxed);
                 mag_reacq_.store(lock.reacquisitions(), std::memory_order_relaxed);
+                mag_home_returns_.store(lock.home_returns(), std::memory_order_relaxed);
                 const Vec3 off = lock.hard_iron_tracker().offset_from_calibration_ut();
                 mag_hi_offset_ut_.store(std::sqrt(off.x * off.x + off.y * off.y + off.z * off.z),
                                         std::memory_order_relaxed);

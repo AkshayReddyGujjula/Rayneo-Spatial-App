@@ -724,10 +724,11 @@ int main(int argc, char** argv) {
             std::printf("bias=(%+.3f,%+.3f,%+.3f) adapt=%d still=%d rb=%u ", b.x, b.y, b.z, est.adapt_state(),
                         est.still() ? 1 : 0, est.escape_rollbacks());
             std::printf("t=%6.1f yaw=%8.2f pitch=%7.2f roll=%7.2f | mag %s state=%d err=%6.2f int=%6.3f "
-                        "|B|=%5.1f dip=%5.1f corr_total=%7.2f reacq=%u\n",
+                        "|B|=%5.1f dip=%5.1f corr_total=%7.2f reacq=%u returned=%u\n",
                         t, e.yaw_deg, e.pitch_deg, e.roll_deg, est.mag_lock_active() ? "on " : "off",
                         static_cast<int>(lock.state()), lock.error_deg(), lock.integral_degs(), lock.field_ut(),
-                        lock.dip_deg(), lock.total_correction_deg(), lock.reacquisitions());
+                        lock.dip_deg(), lock.total_correction_deg(), lock.reacquisitions(),
+                        lock.home_returns());
             if (stats) {
                 const double n = n_int > 0 ? static_cast<double>(n_int) : 1.0;
                 std::printf("   gates: rest=%3.0f%% still=%3.0f%% routine=%3.0f%% escape=%3.0f%% dev=%.2f\n",
