@@ -15,9 +15,9 @@ namespace gt {
 
 // One background thread for everything the engine has to do that can block and
 // is not drawing: status and diagnostics files, display and layout polling.
-// At 120 Hz a frame has 8.3 ms, and a single virus-scanned file rename or a
-// display enumeration can use all of it, so none of it runs on the render
-// thread. The render thread only ever takes a short, uncontended lock.
+// At 120 Hz a frame has 8.3 ms; on a clean Windows CI machine one status-file
+// replacement alone took up to 3.8 ms (loop_bench), so none of it runs on the
+// render thread. The render thread only ever takes a short, uncontended lock.
 class Housekeeper {
 public:
     Housekeeper() = default;

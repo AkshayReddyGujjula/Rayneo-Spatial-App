@@ -12,6 +12,7 @@
 #include "render/screen_visibility.h"
 #include "vdd/display_config.h"
 #include "vdd/display_scale.h"
+#include "vdd/refresh_rate.h"
 #include "vdd/vdd_client.h"
 #include "vdd/workspace_reload.h"
 #include "util/utf8_path.h"
@@ -104,6 +105,7 @@ struct Options {
     std::string status_path;
     bool virtual_displays = true;
     int display_scale = 0;  // --display-scale: Windows scale % on the virtual displays; 0 = untouched
+    int refresh_hz = gt::kDefaultRefreshHz;  // --refresh-hz: target for the glasses and the desktops
 };
 
 enum HotkeyId : int {
@@ -240,7 +242,7 @@ void publish_status(const StatusReport& report) {
 }
 
 // The render loop's variant: creating, writing and renaming a file can take
-// longer than a 120 Hz frame, so it happens on the housekeeping thread.
+// a large part of a 120 Hz frame, so the housekeeping thread does it.
 void publish_status_async(gt::Housekeeper& housekeeper, const StatusReport& report) {
     housekeeper.post([report, sequence = ++g_status_sequence] {
         publish_status_as(report, sequence);
@@ -555,6 +557,8 @@ void print_usage() {
         "  --display-scale P  Windows display scale %% on the virtual displays while the\n"
         "                workspace runs (100,125,150,175,...; clamped to the display's\n"
         "                maximum); each display's own scale is restored on exit (0 = untouched)\n"
+        "  --refresh-hz N  target refresh rate of the glasses and the virtual displays\n"
+        "                (30..240, default 120); the glasses' own rate is restored on exit\n"
         "  --status FILE  write a key=value engine status file for the controller\n"
         "  workspace mode detaches the laptop panel until exit (its windows move to\n"
         "                the center desktop); Ctrl+Shift+\\ exits the engine\n"
@@ -620,6 +624,12 @@ bool parse_args(int argc, char** argv, Options& opt, bool& show_help) {
                 return false;
             }
             opt.display_scale = static_cast<int>(value);
+        } else if (std::strcmp(a, gt::kEngineArgRefreshHz) == 0 && i + 1 < argc) {
+            if (!gt::parse_engine_refresh_hz(argv[++i], opt.refresh_hz)) {
+                std::printf("invalid --refresh-hz '%s': use a whole number from %d to %d\n", argv[i],
+                            gt::kEngineRefreshHzMin, gt::kEngineRefreshHzMax);
+                return false;
+            }
         } else if (std::strcmp(a, "--help") == 0 || std::strcmp(a, "-h") == 0) {
             print_usage();
             show_help = true;
@@ -1083,6 +1093,12 @@ int wmain(int argc, wchar_t** argv) {
         }
         display_scale.apply(targets);
     };
+    // Declared before the topology guard, so on every early return the glasses
+    // get their own rate back after the topology restore's last commit.
+    gt::GlassesRateSession glasses_rate(gt::win32_glasses_rate_ops());
+    // The one target every virtual-display mode set of this session uses.
+    // Settled once the render display is known, below.
+    int session_hz = opt.refresh_hz;
     TopologyGuard topology_guard;
     topology_guard.scale = &display_scale;
     gt::WorkspaceTopology workspace_topo;
@@ -1182,6 +1198,11 @@ int wmain(int argc, wchar_t** argv) {
                 return 1;
             }
         }
+        if (started && !opt.monitor_explicit) {
+            // Read-only: the glasses are switched after the takeover, but the
+            // desktops are created at the rate the pair will end up with.
+            session_hz = gt::session_refresh_target(opt.refresh_hz, glasses_rate.plan(opt.refresh_hz));
+        }
         if (started && !gt::wait_for_no_virtual_displays(10000)) {
             std::printf("warning: stale virtual displays are still attached; continuing\n");
         }
@@ -1193,8 +1214,8 @@ int wmain(int argc, wchar_t** argv) {
         }
         if (started) {
             started = gt::apply_workspace_topology(
-                pristine, plan.desktops, plan.center_driver, 1920, 1080, 120, internal_display,
-                seed, vdd, workspace_topo, virtual_displays, vdd_error);
+                pristine, plan.desktops, plan.center_driver, 1920, 1080, session_hz,
+                internal_display, seed, vdd, workspace_topo, virtual_displays, vdd_error);
         }
         if (!started) {
             std::printf("virtual display startup failed: %s\n", vdd_error.c_str());
@@ -1218,6 +1239,11 @@ int wmain(int argc, wchar_t** argv) {
         const int repaired_takeover = workspace_topo.windows_repaired;
         topology_guard.arm(std::move(workspace_topo));
         g_topology_takeover = true;
+        // The takeover is complete and its restore is armed. A mode set can
+        // blink the glasses' link, and the monitor scan below waits for them.
+        if (!opt.monitor_explicit) {
+            glasses_rate.apply(opt.refresh_hz);
+        }
         // The takeover has created and positioned the virtual displays (its
         // window migration already ran inside apply_workspace_topology).
         apply_display_scale();
@@ -1368,6 +1394,51 @@ int wmain(int argc, wchar_t** argv) {
     }
     const MonitorEntry& target = monitors[selected];
     const std::wstring render_device = target.name;
+    // Preview mode, or glasses that only came back during the wait above.
+    if (target.glasses && !opt.monitor_explicit && !glasses_rate.attempted()) {
+        glasses_rate.apply(opt.refresh_hz);
+    }
+    const int render_hz = gt::current_refresh_rate(render_device);
+    const int planned_hz = session_hz;
+    session_hz = gt::session_refresh_target(opt.refresh_hz, render_hz);
+    // Every later mode set of the virtual displays goes through here: the same
+    // target, and the glasses' rate set again if the commit dropped it.
+    const auto reposition_desktops = [&](const gt::WorkspacePlan& plan,
+                                         const std::map<int, std::wstring>& names,
+                                         std::vector<gt::ConfiguredDisplay>& displays,
+                                         std::string& detail) {
+        const bool ok = gt::reposition_virtual_displays(plan.desktops, names, plan.center_driver,
+                                                        1920, 1080, session_hz, displays, detail);
+        glasses_rate.reassert();
+        return ok;
+    };
+    if (opt.virtual_displays && session_hz != planned_hz) {
+        // The glasses ended up at another rate than planned: desktops faster
+        // than the glasses only cost power.
+        std::printf("refresh: the render display runs at %d Hz, not the planned %d; "
+                    "setting the virtual displays to match\n",
+                    render_hz, planned_hz);
+        // Live names: a glasses link that dropped out meanwhile renumbers them.
+        std::map<int, std::wstring> names;
+        std::vector<gt::VirtualDisplayInfo> live_vdds;
+        gt::WorkspacePlan plan;
+        std::vector<gt::ConfiguredDisplay> matched;
+        std::string rate_error;
+        const bool ready = gt::wait_for_virtual_displays(vdd.display_indices(), 2000,
+                                                         "refresh match", live_vdds, rate_error);
+        for (const gt::VirtualDisplayInfo& display : live_vdds) {
+            if (display.active) names[display.driver_index] = display.device_name;
+        }
+        if (ready &&
+            gt::plan_workspace_for_layout(layout, vdd.display_indices(), plan, rate_error) &&
+            reposition_desktops(plan, names, matched, rate_error)) {
+            virtual_displays = std::move(matched);
+        } else {
+            std::printf("warning: the virtual displays keep their rate: %s\n", rate_error.c_str());
+        }
+    }
+    std::printf("refresh: target %d Hz, render display %d Hz, virtual displays target %d Hz\n",
+                opt.refresh_hz, render_hz, session_hz);
     // Stable identity of the render target (GDI names renumber, bug 15).
     std::wstring render_monitor_id;
     for (const auto& [name, id] : gt::live_device_identities()) {
@@ -1545,7 +1616,9 @@ int wmain(int argc, wchar_t** argv) {
     // the workspace and shoves the glasses further right), sometimes a moment
     // after the reload returns. For a while after any screen-count change the
     // layout tick detaches it again, exactly as the takeover did.
-    double redetach_watch_until = -1.0;
+    // The glasses' rate change at startup is no change of the monitor set, but
+    // a link that dropped out meanwhile is: watch once after it as well.
+    double redetach_watch_until = glasses_rate.changed() ? 15.0 : -1.0;
     // Explorer's auto-hide notice follows a display change by up to a few
     // seconds; the takeover and every reload open a 20 s sweep window.
     watch.notices_until = 20.0;
@@ -1646,9 +1719,7 @@ int wmain(int argc, wchar_t** argv) {
             for (const auto& display : live_vdds) {
                 if (display.active) names[display.driver_index] = display.device_name;
             }
-            pinned_ok = gt::reposition_virtual_displays(replan.desktops, names,
-                                                        replan.center_driver, 1920, 1080, 120,
-                                                        pinned, pin_error);
+            pinned_ok = reposition_desktops(replan, names, pinned, pin_error);
         }
         if (!pinned_ok) {
             std::printf("warning: could not re-pin the virtual desktops after the re-detach; "
@@ -1831,12 +1902,7 @@ int wmain(int argc, wchar_t** argv) {
                             return resized;
                         },
                         gt::wait_for_virtual_displays,
-                        [](const gt::WorkspacePlan& plan, const std::map<int, std::wstring>& names,
-                           std::vector<gt::ConfiguredDisplay>& displays, std::string& detail) {
-                            return gt::reposition_virtual_displays(
-                                plan.desktops, names, plan.center_driver, 1920, 1080, 120,
-                                displays, detail);
-                        },
+                        reposition_desktops,
                         [&](const auto& displays, std::string& detail) {
                             return bind_desktop_captures(renderer, candidate, displays, captures,
                                                          detail, true);
@@ -2286,6 +2352,7 @@ int wmain(int argc, wchar_t** argv) {
         }
         topology_guard.disarm();
     }
+    glasses_rate.restore();
     if (engine_failed) {
         g_status.state = gt::kStatusFailed;
         g_status.error = gt::engine_status_sanitize(fatal_detail);

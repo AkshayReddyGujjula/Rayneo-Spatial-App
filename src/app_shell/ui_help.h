@@ -71,6 +71,8 @@ enum class HelpTopic {
     EngineMagTrackHardIron,
     CalibrationEarbuds,
     EngineDisplayScale,
+    EngineRefreshHz,
+    EngineExactRefresh,
     Count,
 };
 
@@ -278,6 +280,16 @@ inline const wchar_t* help_text(HelpTopic topic) {
                    L"these 1080p screens, and it is about as large as 300% on a 2880x1800 "
                    L"laptop: the percentage depends on a screen's pixels, so the same size "
                    L"has a smaller number here. Applies at the next start.";
+        case HelpTopic::EngineRefreshHz:
+            return L"120 Hz is the smoothest the glasses can show. 60 Hz halves the frames Windows "
+                   L"and the engine draw, for longer battery life; head turns and scrolling look "
+                   L"less smooth. If the glasses do not offer the rate, they keep their own and "
+                   L"the virtual screens follow it. Applies at the next start.";
+        case HelpTopic::EngineExactRefresh:
+            return L"Adds a 1920x1080 at 120 Hz mode to the Parsec virtual display driver's "
+                   L"settings and restarts that driver. Only this step needs an administrator; "
+                   L"the app itself never does. Without it everything still works, at 144 Hz. "
+                   L"Turn off removes the entry again.";
         case HelpTopic::CalibrationEarbuds:
             return L"Turn on if you are wearing in-ear earbuds for this compass calibration. "
                    L"Calibrate the way you normally work: their magnets are then part of the "

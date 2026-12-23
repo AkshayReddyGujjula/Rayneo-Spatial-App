@@ -1,4 +1,5 @@
 #include "vdd/display_config.h"
+#include "vdd/refresh_rate.h"
 #include "vdd/vdd_client.h"
 
 #ifndef NOMINMAX
@@ -140,8 +141,7 @@ int parse_vdd_driver_index(const std::wstring& device_id) {
     return uid - 0x100;
 }
 
-int choose_refresh_rate(const std::vector<int>& available, int preferred);
-
+// Rate for one virtual desktop, with the reason in the log.
 // Measured live 2026-11-19: right after a VDD removal Windows can be
 // re-applying its saved arrangement for the remaining monitors, and a VDD
 // briefly lists no modes. Poll instead of failing the reload, against one
@@ -149,16 +149,31 @@ int choose_refresh_rate(const std::vector<int>& available, int preferred);
 int settled_refresh_rate(const std::wstring& device_name, int width, int height, int preferred,
                          std::chrono::steady_clock::time_point deadline) {
     for (int waited = 0;; waited += 100) {
-        const int refresh = choose_refresh_rate(refresh_rates(device_name, width, height), preferred);
+        const std::vector<int> offered = refresh_rates(device_name, width, height);
+        const int refresh = choose_desktop_refresh_rate(offered, preferred);
         if (refresh != 0 || std::chrono::steady_clock::now() >= deadline) {
             if (refresh != 0 && waited > 0) {
                 std::printf("  %ls listed its modes again after %d ms\n", device_name.c_str(), waited);
+            }
+            if (refresh != 0) {
+                std::string rates;
+                for (const int rate : offered) {
+                    rates += (rates.empty() ? "" : "/") + std::to_string(rate);
+                }
+                const int nominal = nominal_refresh_rate(refresh);
+                std::printf("  %ls refresh: target %d Hz -> %d Hz (%s; offers %s)\n",
+                            device_name.c_str(), preferred, refresh,
+                            nominal == preferred  ? "exact"
+                            : nominal > preferred ? "target not offered, next rate above"
+                                                  : "target not offered, highest rate",
+                            rates.c_str());
             }
             return refresh;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
 }
+
 int choose_refresh_rate(const std::vector<int>& available, int preferred) {
     if (available.empty()) {
         return 0;
@@ -1825,7 +1840,9 @@ bool reposition_virtual_displays(const std::vector<PlannedDesktop>& planned,
                             previous.dmPelsWidth != mode.dmPelsWidth ||
                             previous.dmPelsHeight != mode.dmPelsHeight ||
                             previous.dmDisplayOrientation != mode.dmDisplayOrientation ||
-                            previous.dmDisplayFrequency != mode.dmDisplayFrequency ||
+                            // 143 and 144 are the same mode read back: no commit.
+                            nominal_refresh_rate(static_cast<int>(previous.dmDisplayFrequency)) !=
+                                nominal_refresh_rate(refresh) ||
                             previous.dmPosition.x != mode.dmPosition.x ||
                             previous.dmPosition.y != mode.dmPosition.y;
         snapshots.push_back(std::move(snapshot));

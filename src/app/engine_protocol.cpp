@@ -1,5 +1,7 @@
 #include "app/engine_protocol.h"
 
+#include <cstdlib>
+
 namespace gt {
 
 const char* engine_message_name(unsigned message) {
@@ -29,6 +31,16 @@ const char* engine_message_name(unsigned message) {
         default:
             return "unknown";
     }
+}
+
+bool parse_engine_refresh_hz(const char* text, int& hz) {
+    char* end = nullptr;
+    const long value = std::strtol(text, &end, 10);
+    if (end == text || *end != '\0' || value < kEngineRefreshHzMin || value > kEngineRefreshHzMax) {
+        return false;
+    }
+    hz = static_cast<int>(value);
+    return true;
 }
 
 const wchar_t* app_user_model_id() {

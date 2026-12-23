@@ -67,7 +67,7 @@ shows the engine state, and clicking it returns to Home. Every setting keeps its
 | **Comfort** | Reading stabilisation, screen dimming (with per-screen or focus sliders), night tint and warmth, cursor to centre |
 | **Tracking** | Yaw/pitch tracking (live), preview without head tracking, earbud magnet compensation (experimental), **Turn prediction** (Off / 20 / 35 / 50 ms, default 35), the magnetic heading lock status, and both calibrations (in-app with live progress, or in a console window) |
 | **Diagnostics** | All eight health checks with their raw detail, Recover displays, the engine log and logs folder, the controller activity log and the newest engine log lines; **Refresh** in the header |
-| **Settings** | Theme (Dark, Light, Match Windows), keep running in the notification area, run the setup guide again, keyboard shortcuts, version and paths, Quit |
+| **Settings** | Theme (Dark, Light, Match Windows), refresh rate (120 / 60 Hz) with the one-time **Enable exact 120 Hz** step, keep running in the notification area, run the setup guide again, keyboard shortcuts, version and paths, Quit |
 
 ### First-run setup guide
 
@@ -266,7 +266,8 @@ ignored within version 1, while an unsupported version is rejected explicitly.
   "onboarding_complete": true,
   "theme": "dark",
   "last_page": "home",
-  "engine_options": { "predict_ms": 35, "mag_track_hard_iron": false }
+  "engine_options": { "predict_ms": 35, "mag_track_hard_iron": false,
+                      "display_scale_pct": 0, "refresh_hz": 120 }
 }
 ```
 
@@ -287,6 +288,7 @@ ignored within version 1, while an unsupported version is rejected explicitly.
 | `last_page` | `home`, `layout`, `comfort`, `tracking`, `diagnostics`, `settings` | page shown at launch; an unknown value falls back to Home |
 | `engine_options.predict_ms` | int 0..100 (default 35; UI offers 0/20/35/50) | `--predict-ms`: turn prediction horizon, 0 = off; applies at the next engine start. An old `motion_prediction` key is ignored |
 | `engine_options.mag_track_hard_iron` | bool (default false) | `--mag-track-hard-iron`: experimental earbud magnet compensation; applies at the next engine start |
+| `engine_options.refresh_hz` | `120` (default) or `60`; anything else loads as 120 | `--refresh-hz`: target rate of the glasses and the virtual screens; applies at the next engine start |
 
 The controller writes this file at runtime (window placement, last mode, last engine error), so a
 dirty working tree after running the app is expected.
@@ -383,10 +385,12 @@ after staging: copying another machine's `orientation.json` would silently bias 
 
 1. **Extend mode** — `Win+P` → Extend; the RayNeo display must appear in Windows display settings.
    Duplicate/PC-screen-only makes the glasses invisible to the engine.
-2. **120 Hz** — set the glasses to 1920 × 1080 @ 120 Hz in Windows display settings for the best
-   motion-to-photon feel.
+2. **120 Hz** — the engine switches the glasses to 120 Hz for the session and puts their rate back
+   on exit. Setting them to 1920 × 1080 @ 120 Hz once in Windows display settings avoids the short
+   blank of that switch at every start.
 3. **Parsec VDD** — the signed driver must be installed by you (device class `PSCCDD0`). The
-   controller only reports its status; it never installs or removes it. Verified procedure
+   controller never installs or removes it; the optional **Enable exact 120 Hz** button only adds
+   one mode to the driver's settings and restarts the driver. Verified procedure
    (0.45, signature `Parsec Cloud, Inc.`): download `parsec-vdd-0.45.0.0.exe` from
    `https://builds.parsec.app/vdd/`, run it with `/S`, then run
    `C:\Program Files\Parsec Virtual Display Driver\vddinstall.bat` from an elevated prompt

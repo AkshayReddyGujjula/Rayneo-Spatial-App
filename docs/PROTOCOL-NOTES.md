@@ -159,6 +159,32 @@ live GDI name -> monitor id, because GDI names renumber), and a write happens on
 one active virtual display carries the monitor id (`ambiguous, N active virtual displays
 share monitor id ...` otherwise). Engine log lines start with `display scale:`.
 
+**Refresh rates (2026-12-23).** One target per session (`--refresh-hz`, default 120;
+`src/vdd/refresh_rate.*`). The virtual desktops use `min(target, the glasses' real rate)`: that
+rate when the VDD lists it, else the next listed rate above it, else the highest. The stock VDD
+lists 24/30/60/144/240 at 1920x1080, so 120 gives 144; the old rule (closest below) gave 60. 59
+and 119 are read as 60 and 120. The takeover, reloads and re-pins all use the same target. The
+glasses re-attach helper keeps the old rule: it only has to bring a physical display back.
+
+The glasses are switched with a dynamic mode change (`CDS_TEST`, then flags 0, position stated,
+readback for up to 5 s), never `CDS_UPDATEREGISTRY`, right after the takeover is complete and its
+restore is armed. That point is before the monitor scan, so the existing 15 s wait covers a link
+that blinks, and before the window and captures exist. **Trap:** a commit with a null device and
+mode applies the *stored* settings, so each reload or re-pin can drop the glasses back to their
+own rate; `GlassesRateSession::reassert` runs after each one. On exit the old rate is set again
+after the topology restore. A rate the user picks during the session is kept. One gap: a reload
+that moves the glasses aside stores their mode with the session rate for that monitor arrangement.
+
+**Custom VDD modes.** The driver reads up to five extra modes from
+`HKLM\SOFTWARE\Parsec\vdd\<0..4>` (64-bit view; DWORD `width`, `height`, `hz`) when its adapter
+starts. Parsec's own host deletes and rewrites slots 2 to 4, so `src/vdd/custom_mode.*` prefers 0
+and 1, never overwrites a used slot, and marks its own with an extra `owner` value (the undo
+removes only that). Writing needs an administrator: the controller starts itself once with
+`--register-vdd-120` or `--unregister-vdd-120` through `runas`. The helper then disables and
+enables `Root\Parsec\VDA`, not persistently, and only when no virtual display is active. Exit
+codes: 0 done, 10 restart Windows, 11 no free slot, 12 write refused, 13 no driver. The registry
+half was run under Wine; the driver's reaction to it is **not yet verified on hardware**.
+
 **Portrait virtual desktops (2026-11-19).** The Parsec VDD offers no portrait modes
 (measured live: only landscape, 1920x1080 at 24/30/60/144/240, 2560x1440, 3840x2160,
 ...). A layout screen with `portrait = true` therefore gets the 1920x1080 mode

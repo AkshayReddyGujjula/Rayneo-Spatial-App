@@ -10,6 +10,7 @@
 #include "app_shell/app_window.h"
 #include "app_shell/clock.h"
 #include "app_shell/diagnostics.h"
+#include "app_shell/refresh_setup.h"
 #include "app_shell/session_logs.h"
 
 #include <windows.h>
@@ -106,6 +107,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     int archiver_exit = 0;
     if (run_archiver_mode(archiver_exit)) {
         return archiver_exit;
+    }
+    // One-shot elevated helper: no window, and before the instance guard,
+    // because the controller that started it is still running.
+    int refresh_exit = 0;
+    if (gt::run_refresh_helper_mode(refresh_exit)) {
+        return refresh_exit;
     }
     enable_dpi_awareness();
     SetCurrentProcessExplicitAppUserModelID(gt::app_user_model_id());

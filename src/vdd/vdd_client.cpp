@@ -114,13 +114,16 @@ VddClient::~VddClient() {
     disconnect();
 }
 
-VddDriverStatus VddClient::driver_status() {
+namespace {
+
+// Device node of the installed Parsec VDD adapter.
+enum class AdapterLookup { Found, Missing, Failed };
+AdapterLookup find_vdd_adapter(DEVINST& device) {
     HDEVINFO devices = SetupDiGetClassDevsW(&kDisplayClassGuid, nullptr, nullptr, DIGCF_PRESENT);
     if (devices == INVALID_HANDLE_VALUE) {
-        return VddDriverStatus::Inaccessible;
+        return AdapterLookup::Failed;
     }
-
-    VddDriverStatus result = VddDriverStatus::NotInstalled;
+    AdapterLookup result = AdapterLookup::Missing;
     SP_DEVINFO_DATA info{};
     info.cbSize = sizeof(info);
     for (DWORD index = 0; SetupDiEnumDeviceInfo(devices, index, &info); ++index) {
@@ -138,29 +141,74 @@ VddDriverStatus VddClient::driver_status() {
             !equals_hardware_id(reinterpret_cast<const wchar_t*>(buffer.data()), required)) {
             continue;
         }
-
-        ULONG status = 0;
-        ULONG problem = 0;
-        if (CM_Get_DevNode_Status(&status, &problem, info.DevInst, 0) != CR_SUCCESS) {
-            result = VddDriverStatus::Unknown;
-        } else if ((status & (DN_DRIVER_LOADED | DN_STARTED)) != 0) {
-            result = VddDriverStatus::Ready;
-        } else if ((status & DN_HAS_PROBLEM) != 0) {
-            if (problem == CM_PROB_NEED_RESTART) {
-                result = VddDriverStatus::RestartRequired;
-            } else if (problem == CM_PROB_DISABLED || problem == CM_PROB_HARDWARE_DISABLED ||
-                       problem == CM_PROB_DISABLED_SERVICE) {
-                result = VddDriverStatus::Disabled;
-            } else {
-                result = VddDriverStatus::DriverError;
-            }
-        } else {
-            result = VddDriverStatus::Unknown;
-        }
+        device = info.DevInst;
+        result = AdapterLookup::Found;
         break;
     }
     SetupDiDestroyDeviceInfoList(devices);
     return result;
+}
+
+}  // namespace
+
+VddDriverStatus VddClient::driver_status() {
+    DEVINST device = 0;
+    switch (find_vdd_adapter(device)) {
+        case AdapterLookup::Failed:
+            return VddDriverStatus::Inaccessible;
+        case AdapterLookup::Missing:
+            return VddDriverStatus::NotInstalled;
+        case AdapterLookup::Found:
+            break;
+    }
+    ULONG status = 0;
+    ULONG problem = 0;
+    if (CM_Get_DevNode_Status(&status, &problem, device, 0) != CR_SUCCESS) {
+        return VddDriverStatus::Unknown;
+    }
+    if ((status & (DN_DRIVER_LOADED | DN_STARTED)) != 0) {
+        return VddDriverStatus::Ready;
+    }
+    if ((status & DN_HAS_PROBLEM) == 0) {
+        return VddDriverStatus::Unknown;
+    }
+    if (problem == CM_PROB_NEED_RESTART) {
+        return VddDriverStatus::RestartRequired;
+    }
+    if (problem == CM_PROB_DISABLED || problem == CM_PROB_HARDWARE_DISABLED ||
+        problem == CM_PROB_DISABLED_SERVICE) {
+        return VddDriverStatus::Disabled;
+    }
+    return VddDriverStatus::DriverError;
+}
+
+bool restart_vdd_adapter() {
+    DEVINST device = 0;
+    if (find_vdd_adapter(device) != AdapterLookup::Found) {
+        return false;
+    }
+    // No CM_DISABLE_PERSIST: a Windows restart always re-enables it.
+    const CONFIGRET disabled = CM_Disable_DevNode(device, CM_DISABLE_UI_NOT_OK);
+    // Enable even after a refused disable: harmless on a running device, and
+    // it repairs one that was left disabled.
+    CONFIGRET enabled = CM_Enable_DevNode(device, 0);
+    for (int attempt = 0; attempt < 3 && enabled != CR_SUCCESS; ++attempt) {
+        Sleep(500);
+        enabled = CM_Enable_DevNode(device, 0);
+    }
+    if (disabled != CR_SUCCESS || enabled != CR_SUCCESS) {
+        return false;
+    }
+    for (int waited_ms = 0; waited_ms < 5000; waited_ms += 100) {
+        ULONG status = 0;
+        ULONG problem = 0;
+        if (CM_Get_DevNode_Status(&status, &problem, device, 0) == CR_SUCCESS &&
+            (status & DN_STARTED) != 0) {
+            return true;
+        }
+        Sleep(100);
+    }
+    return false;
 }
 
 bool VddClient::open(std::string& error) {

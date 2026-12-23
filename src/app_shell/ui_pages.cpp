@@ -1315,6 +1315,7 @@ void paint_settings(Ui& ui, const RECT& body) {
         const int gap = ui.px(space::xl);
         const int column_w = std::min(width, ui.px(880));
         int y = settings_card_appearance(ui, left, top, column_w) + gap;
+        y = settings_card_refresh(ui, left, y, column_w) + gap;
         y = settings_card_window(ui, left, y, column_w) + gap;
         y = settings_card_guide(ui, left, y, column_w) + gap;
         y = settings_card_shortcuts(ui, left, y, column_w) + gap;
