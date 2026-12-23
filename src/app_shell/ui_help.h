@@ -60,6 +60,8 @@ enum class HelpTopic {
     ComfortBrightness,
     ComfortFocusDim,
     ComfortSharpText,
+    ComfortSharpStrength,
+    ComfortZoom,
     ComfortNightTint,
     ComfortNightStrength,
     ComfortCursorCenter,
@@ -250,6 +252,13 @@ inline const wchar_t* help_text(HelpTopic topic) {
             return L"Draws screens more sharply so small text stays crisp between pixels. Adds a little "
                    L"work for the graphics chip; edges can look harsher and fine detail may shimmer as "
                    L"you move. Try it while reading and keep whichever looks better. Applies live.";
+        case HelpTopic::ComfortSharpStrength:
+            return L"How strong the sharper text is. 50% is the standard look; lower is softer, "
+                   L"higher makes edges harder and can shimmer more as you move. Applies live.";
+        case HelpTopic::ComfortZoom:
+            return L"How big a screen gets when you press Ctrl+Alt+X while looking at it. Press it "
+                   L"again to put the screen back. Only the view changes: your layout, windows and "
+                   L"mouse stay as they are.";
         case HelpTopic::ComfortNightTint:
             return L"Warms all screens by cutting blue (and some green) light, for evening "
                    L"use. Applies live.";
@@ -257,8 +266,9 @@ inline const wchar_t* help_text(HelpTopic topic) {
             return L"How warm the night tint is. Higher removes more blue; 100% is roughly a "
                    L"warm-white lamp.";
         case HelpTopic::ComfortCursorCenter:
-            return L"Moves the mouse pointer to the middle of the centre screen. The global "
-                   L"hotkey Ctrl+Alt+F does the same while the workspace runs.";
+            return L"Moves the mouse pointer to the middle of the centre screen, like Ctrl+Alt+F. "
+                   L"Ctrl+Alt+H moves it to the middle of the screen you are looking at. Both work "
+                   L"from anywhere while the workspace runs.";
         case HelpTopic::CalibrationHeadInApp:
             return L"Runs the guided head calibration inside this window: wear the glasses, "
                    L"sit upright and follow each prompt. It replaces the saved calibration "

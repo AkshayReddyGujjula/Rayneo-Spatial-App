@@ -10,6 +10,7 @@
 #include "render/renderer.h"
 #include "render/screen_geometry.h"
 #include "render/screen_visibility.h"
+#include "render/screen_zoom.h"
 #include "vdd/display_config.h"
 #include "vdd/display_scale.h"
 #include "vdd/refresh_rate.h"
@@ -118,6 +119,8 @@ enum HotkeyId : int {
     kHotkeyExitWorkspace = 5,
     kHotkeyCycleStabilise = 6,
     kHotkeyCursorToCenter = 7,
+    kHotkeyZoom = 8,
+    kHotkeyCursorToLookedAt = 9,
 };
 
 struct AppState {
@@ -134,6 +137,8 @@ struct AppState {
     std::array<float, gt::kComfortMaxScreens> shown_brightness{1.0f, 1.0f, 1.0f, 1.0f,
                                                                 1.0f, 1.0f, 1.0f, 1.0f};
     bool cursor_to_center = false;
+    bool cursor_to_looked_at = false;
+    bool toggle_zoom = false;
     bool yaw_tracking = true;
     bool pitch_tracking = true;
     bool capture_yaw_hold = false;
@@ -406,6 +411,12 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
                     case kHotkeyCursorToCenter:
                         g_app->cursor_to_center = true;
                         break;
+                    case kHotkeyZoom:
+                        g_app->toggle_zoom = true;
+                        break;
+                    case kHotkeyCursorToLookedAt:
+                        g_app->cursor_to_looked_at = true;
+                        break;
                     case kHotkeyQuit:
                         g_app->quit = true;
                         break;
@@ -483,7 +494,17 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
         case gt::kEngineMessageSetSharpText:
             if (g_app != nullptr && wparam <= 1) {
                 g_app->comfort.sharp_text = wparam == 1;
-                std::printf("  sharper text %s\n", g_app->comfort.sharp_text ? "on" : "off");
+                g_app->comfort.sharp_text_pct =
+                    lparam >= 1 && lparam <= 101 ? static_cast<int>(lparam) - 1
+                                                 : gt::kSharpnessDefaultPct;
+                std::printf("  sharper text %s (%d%%)\n", g_app->comfort.sharp_text ? "on" : "off",
+                            g_app->comfort.sharp_text_pct);
+            }
+            return 0;
+        case gt::kEngineMessageSetZoom:
+            if (g_app != nullptr && wparam >= static_cast<WPARAM>(gt::kZoomPctMin) &&
+                wparam <= static_cast<WPARAM>(gt::kZoomPctMax)) {
+                g_app->comfort.zoom_pct = static_cast<int>(wparam);
             }
             return 0;
         case gt::kEngineMessageCursorToCenter:
@@ -553,6 +574,8 @@ void print_usage() {
         "  --focus-dim P   focus mode: brightness %% of screens you are not looking at\n"
         "  --night-tint P  warm night tint strength %% (0 = off)\n"
         "  --sharp-text S  sharper filter for the screens on|off (default off)\n"
+        "  --sharp-strength P  its strength %% (0 = plain, 50 = default, 100 = sharpest)\n"
+        "  --zoom P        size of the zoomed screen %% (110..300, default 150)\n"
         "  --no-mag        disable the magnetometer heading lock even if calibrated\n"
         "  --mag-track-hard-iron  (experimental) follow head-worn magnets such as earbuds\n"
         "                  going in or out, instead of letting them rotate the workspace\n"
@@ -573,6 +596,7 @@ void print_usage() {
         "                the center desktop); Ctrl+Shift+\\ exits the engine\n"
         "  global hotkeys: Ctrl+Shift+R recenter, Ctrl+Alt+Y yaw tracking, "
         "Ctrl+Alt+P pitch tracking, Ctrl+Alt+S reading stabilisation, Ctrl+Alt+F cursor to centre, "
+        "Ctrl+Alt+H cursor to the screen you look at, Ctrl+Alt+X zoom that screen, "
         "Ctrl+Alt+Q quit, "
         "Ctrl+Shift:\\ exit workspace\n");
 }
@@ -665,6 +689,8 @@ void register_global_hotkeys(HWND hwnd) {
         {kHotkeyTogglePitch, MOD_CONTROL | MOD_ALT, 'P', L"Ctrl+Alt+P (pitch tracking)"},
         {kHotkeyCycleStabilise, MOD_CONTROL | MOD_ALT, 'S', L"Ctrl+Alt+S (reading stabilisation)"},
         {kHotkeyCursorToCenter, MOD_CONTROL | MOD_ALT, 'F', L"Ctrl+Alt+F (cursor to centre)"},
+        {kHotkeyCursorToLookedAt, MOD_CONTROL | MOD_ALT, 'H', L"Ctrl+Alt+H (cursor to looked-at screen)"},
+        {kHotkeyZoom, MOD_CONTROL | MOD_ALT, 'X', L"Ctrl+Alt+X (zoom looked-at screen)"},
         {kHotkeyQuit, MOD_CONTROL | MOD_ALT, 'Q', L"Ctrl+Alt+Q (quit)"},
         {kHotkeyExitWorkspace, MOD_CONTROL | MOD_SHIFT, VK_OEM_5,
          L"Ctrl+Shift+\\ (exit workspace)"},
@@ -943,33 +969,24 @@ void fit_window_to_display(HWND hwnd, const std::wstring& monitor_id) {
     std::printf("  render window follows its display to (%ld,%ld)\n", target.left, target.top);
 }
 
-// Ctrl+Alt+F / the controller's "Cursor to centre": the middle screen is the
-// layout screen nearest straight ahead. Its monitor is re-resolved by device
-// name at use time, because display churn can move desktops after binding.
-void move_cursor_to_center_screen(const gt::Layout& layout,
-                                  const std::vector<ScreenCapture>& captures) {
-    if (captures.empty() || captures.size() != layout.screens.size()) {
-        std::printf("  cursor to centre: no captured desktops in this mode\n");
+// Moves the pointer to the middle of one screen's desktop. Its monitor is
+// re-resolved by device name at use time, because display churn can move
+// desktops after binding.
+void move_cursor_to_screen(const gt::Layout& layout, const std::vector<ScreenCapture>& captures,
+                           size_t index, const char* what) {
+    if (captures.empty() || captures.size() != layout.screens.size() || index >= captures.size()) {
+        std::printf("  %s: no captured desktops in this mode\n", what);
         return;
     }
-    size_t best = 0;
-    float best_offset = 1e9f;
-    for (size_t i = 0; i < layout.screens.size(); ++i) {
-        const float offset = std::fabs(layout.screens[i].yaw_deg) + std::fabs(layout.screens[i].pitch_deg);
-        if (offset < best_offset) {
-            best_offset = offset;
-            best = i;
-        }
-    }
-    if (!captures[best].duplicator) {
-        std::printf("  cursor to centre: centre screen has no capture\n");
+    if (!captures[index].duplicator) {
+        std::printf("  %s: that screen has no capture\n", what);
         return;
     }
     struct Search {
         const std::wstring* name;
         RECT rect;
         bool found;
-    } search{&captures[best].display.device_name, RECT{}, false};
+    } search{&captures[index].display.device_name, RECT{}, false};
     EnumDisplayMonitors(
         nullptr, nullptr,
         [](HMONITOR monitor, HDC, LPRECT, LPARAM data) -> BOOL {
@@ -985,13 +1002,29 @@ void move_cursor_to_center_screen(const gt::Layout& layout,
         },
         reinterpret_cast<LPARAM>(&search));
     if (!search.found) {
-        std::printf("  cursor to centre: display %ls is not active\n", search.name->c_str());
+        std::printf("  %s: display %ls is not active\n", what, search.name->c_str());
         return;
     }
     const int x = (search.rect.left + search.rect.right) / 2;
     const int y = (search.rect.top + search.rect.bottom) / 2;
     SetCursorPos(x, y);
-    std::printf("  cursor to centre: screen '%s' at (%d, %d)\n", layout.screens[best].id.c_str(), x, y);
+    std::printf("  %s: screen '%s' at (%d, %d)\n", what, layout.screens[index].id.c_str(), x, y);
+}
+
+// Ctrl+Alt+F / the controller's "Cursor to centre": the middle screen is the
+// layout screen nearest straight ahead.
+void move_cursor_to_center_screen(const gt::Layout& layout,
+                                  const std::vector<ScreenCapture>& captures) {
+    size_t best = 0;
+    float best_offset = 1e9f;
+    for (size_t i = 0; i < layout.screens.size(); ++i) {
+        const float offset = std::fabs(layout.screens[i].yaw_deg) + std::fabs(layout.screens[i].pitch_deg);
+        if (offset < best_offset) {
+            best_offset = offset;
+            best = i;
+        }
+    }
+    move_cursor_to_screen(layout, captures, best, "cursor to centre");
 }
 
 }  // namespace
@@ -1648,6 +1681,7 @@ int wmain(int argc, wchar_t** argv) {
     SetForegroundWindow(hwnd);
     std::printf("global hotkeys: Ctrl+Shift+R recenter, Ctrl+Alt+Y yaw tracking, "
                 "Ctrl+Alt+P pitch tracking, Ctrl+Alt+S reading stabilisation, Ctrl+Alt+F cursor to centre, "
+                "Ctrl+Alt+H cursor to the screen you look at, Ctrl+Alt+X zoom that screen, "
                 "Ctrl+Alt+Q quit, "
                 "Ctrl+Shift:\\ exit workspace\n");
     register_global_hotkeys(hwnd);
@@ -1718,7 +1752,8 @@ int wmain(int argc, wchar_t** argv) {
                     gt::reading_hold_name(state.comfort.stabilise_level));
     }
     std::printf("view comfort: dimming %s (focus dim %d%%), night tint %s (%d%%); "
-                "Ctrl+Alt+F moves the cursor to the centre screen\n",
+                "Ctrl+Alt+F moves the cursor to the centre screen, Ctrl+Alt+H to the one you look at, "
+                "Ctrl+Alt+X zooms that one\n",
                 gt::dim_mode_name(state.comfort.dim_mode), state.comfort.focus_dim_pct,
                 state.comfort.night_tint ? "on" : "off", state.comfort.night_tint_pct);
     if (!opt.no_imu) {
@@ -1965,15 +2000,24 @@ int wmain(int argc, wchar_t** argv) {
             }
         },
         0.5);
-    // World-space quads of the current layout, for the in-view test.
+    // World-space quads as they are drawn (zoom included), for the in-view test.
     std::vector<std::array<gt::ScreenGeometryVertex, 6>> screen_quads;
+    gt::ScreenZoom zoom;
     const auto rebuild_screen_quads = [&] {
         screen_quads.clear();
         for (const gt::ScreenLayout& screen : layout.screens) {
-            screen_quads.push_back(gt::make_screen_quad(screen));
+            const bool zoomed = static_cast<int>(screen_quads.size()) == zoom.screen();
+            screen_quads.push_back(gt::make_screen_quad(
+                zoomed ? gt::zoomed_screen(screen, zoom.factor(static_cast<float>(state.comfort.zoom_pct) / 100.0f))
+                       : screen));
         }
     };
     rebuild_screen_quads();
+    const auto show_zoom = [&] {
+        if (renderer.set_zoom(zoom.screen(), zoom.factor(static_cast<float>(state.comfort.zoom_pct) / 100.0f))) {
+            rebuild_screen_quads();
+        }
+    };
     // The pose the previous frame was drawn with, and the last frame period.
     gt::Quat drawn_head{};
     bool have_drawn_head = false;
@@ -2044,6 +2088,8 @@ int wmain(int argc, wchar_t** argv) {
             const bool mtime_changed =
                 !time_error && (layout_time_error || write_time != layout_write_time);
             if (mtime_changed || force_layout_reload) {
+                zoom.cancel();  // the screens can change under it
+                show_zoom();
                 gt::Layout candidate;
                 std::string reload_error;
                 std::string rollback_error;
@@ -2367,8 +2413,20 @@ int wmain(int argc, wchar_t** argv) {
             for (const gt::ScreenLayout& screen : layout.screens) {
                 screen_centres.emplace_back(screen.yaw_deg, screen.pitch_deg);
             }
-            const int focused =
-                gt::comfort_focused_screen(screen_centres, view.yaw_deg, view.pitch_deg);
+            const int focused = gt::looked_at_screen(
+                gt::comfort_focused_screen(screen_centres, view.yaw_deg, view.pitch_deg),
+                zoom.screen(), screen_quads, head, signs);
+            if (state.toggle_zoom) {
+                state.toggle_zoom = false;
+                zoom.toggle(focused);
+            }
+            zoom.update(comfort_dt);
+            show_zoom();
+            if (state.cursor_to_looked_at) {
+                state.cursor_to_looked_at = false;
+                move_cursor_to_screen(layout, captures, static_cast<size_t>(std::max(focused, 0)),
+                                      "cursor to the looked-at screen");
+            }
             const gt::Rgb tint = gt::comfort_tint(state.comfort);
             const size_t count = std::min(renderer.screen_count(), state.shown_brightness.size());
             for (size_t i = 0; i < count; ++i) {
@@ -2392,7 +2450,7 @@ int wmain(int argc, wchar_t** argv) {
         // display. The pose is still checked at every refresh, so the first
         // movement is drawn as soon as before.
         ++frames;
-        renderer.set_sharp_text(state.comfort.sharp_text);
+        renderer.set_sharp_text(state.comfort.sharp_text, state.comfort.sharp_text_pct);
         const bool draw = renderer.needs_render(head, opt.fov) ||
                           elapsed - last_drawn_s >= kLongestUndrawnS;
         if (draw) {
@@ -2568,6 +2626,8 @@ int wmain(int argc, wchar_t** argv) {
     UnregisterHotKey(hwnd, kHotkeyTogglePitch);
     UnregisterHotKey(hwnd, kHotkeyCycleStabilise);
     UnregisterHotKey(hwnd, kHotkeyCursorToCenter);
+    UnregisterHotKey(hwnd, kHotkeyCursorToLookedAt);
+    UnregisterHotKey(hwnd, kHotkeyZoom);
     UnregisterHotKey(hwnd, kHotkeyQuit);
     UnregisterHotKey(hwnd, kHotkeyExitWorkspace);
     if (!opt.no_imu) {

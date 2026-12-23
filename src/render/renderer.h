@@ -5,6 +5,7 @@
 #include "render/camera.h"
 #include "render/desktop_rotation.h"
 #include "render/screen_geometry.h"
+#include "render/sharpness.h"
 
 #include <windows.h>
 #include <d3d11.h>
@@ -87,11 +88,17 @@ public:
     // The part of needs_render() that does not depend on a display.
     bool picture_changes(const Quat& head, float fov_horizontal_deg) const;
     // Sharper filter for the desktop images (small text between two pixel
-    // positions keeps its edges). Off: plain bilinear.
-    void set_sharp_text(bool on) {
-        if (sharp_text_ != on) picture_changed_ = true;
-        sharp_text_ = on;
+    // positions keeps its edges). Off, or strength 0: plain bilinear. See
+    // sharpness.h for the strength; the default one costs nothing extra.
+    void set_sharp_text(bool on, int strength_pct = kSharpnessDefaultPct) {
+        const float amount = on ? sharpness_amount(strength_pct) : 0.0f;
+        if (sharpness_ != amount) picture_changed_ = true;
+        sharpness_ = amount;
     }
+    // Draws one screen closer (screen_zoom.h) and in front of all the others.
+    // -1, or a factor of 1 or less: none. True when that changed the picture.
+    // set_layout() ends the zoom.
+    bool set_zoom(int screen_index, float factor);
     // Looks up the display the window is on (it can move between displays and
     // modes). Cheap; call it about once a second.
     void refresh_output();
@@ -119,6 +126,7 @@ private:
     bool create_device(bool allow_warp, std::string& error);
     bool create_pipeline(std::string& error);
     bool create_depth_buffer(std::string& error);
+    bool upload_geometry();
     void upload_screen_constants(ScreenDraw& screen);
     bool update_cursor_batch();
 
@@ -137,10 +145,14 @@ private:
     Microsoft::WRL::ComPtr<ID3D11PixelShader> pixel_shader_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> rotated_pixel_shader_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> cursor_pixel_shader_;
-    // The three desktop shaders with the sharper filter.
+    // The three desktop shaders with the sharper filter at its default
+    // strength, and at any other one.
     Microsoft::WRL::ComPtr<ID3D11PixelShader> sharp_pixel_shader_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> sharp_rotated_pixel_shader_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> sharp_seam_pixel_shader_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> tuned_pixel_shader_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> tuned_rotated_pixel_shader_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> tuned_seam_pixel_shader_;
     Microsoft::WRL::ComPtr<ID3D11InputLayout> input_layout_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> vertex_buffer_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> constant_buffer_;
@@ -155,7 +167,7 @@ private:
     // Mirrors cbuffer ScreenColor (b2).
     struct ScreenConstants {
         float color[4];
-        float surface_u[4];
+        float surface_u[4];  // [3]: sharpness_amount()
         float surface_v[4];
     };
     static_assert(sizeof(ScreenConstants) == 48);
@@ -209,7 +221,10 @@ private:
     int early_vblanks_ = 0;
     // What the frame on the display was drawn from.
     bool picture_changed_ = true;
-    bool sharp_text_ = false;
+    float sharpness_ = 0.0f;  // sharpness_amount(), 0 = plain bilinear
+    int zoom_screen_ = -1;
+    float zoom_factor_ = 1.0f;
+    bool geometry_dirty_ = false;  // a zoom step is not in the vertex buffer yet
     Quat drawn_head_;
     float drawn_fov_ = 0.0f;
     CameraSigns signs_;
