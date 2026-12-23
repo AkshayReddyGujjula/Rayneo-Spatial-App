@@ -1440,7 +1440,11 @@ bool redetach_internal_display(const std::wstring& panel_name, const RECT& prist
     ops.restore_home = [](const std::vector<MigratedWindow>& windows) {
         restore_windows_home(windows);
     };
-    ops.detach = deactivate_internal_path;
+    // One try: the picture stands still meanwhile, and the caller comes back
+    // half a second later anyway.
+    ops.detach = [](const std::wstring& panel, std::string& detail) {
+        return try_deactivate_internal_path(panel, detail) == DetachTry::Detached;
+    };
     ops.wait_detached = [](const std::wstring& panel) {
         return wait_for_attach_state(panel, false);
     };

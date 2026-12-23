@@ -62,6 +62,13 @@ bool save_recent_session(const std::filesystem::path& log_dir, const OpenSession
 SessionEnding ending_from_disk(const std::filesystem::path& log_dir, const OpenSession& session,
                                std::string& detail);
 
+// The taskbar state to hand back after a session that nobody was left to clean
+// up, or -1: only when auto-hide was on before it, is off now, and the session
+// ended less than a day ago (later it may well be the user's own choice).
+int taskbar_state_left_behind(SessionEnding ending, int before, int live, std::time_t last_sign, std::time_t now);
+// When the session last gave a sign of life, from the engine's last status.
+std::time_t last_sign_of_life(const std::filesystem::path& log_dir, const OpenSession& session);
+
 // Files a session whose marker is still there although it no longer runs.
 // False when there is none, its engine still runs, or it could not be saved
 // (then error says why).

@@ -1526,7 +1526,7 @@ void test_zoom() {
         check(changes, "zoom: every new size is reported as a change, " + kind);
         check(restored, "zoom: putting the screen back gives the same picture as before, " + kind);
 
-        // Pointers: the zoomed screen covers its neighbour's, and has its own.
+        // Pointers: the neighbour's is drawn in front of the zoomed screen.
         const auto put_cursor = [&](size_t s, bool visible, int x) {
             gt::CursorUpdate u = shape.update;
             u.shape_pixels = shape.pixels.data();
@@ -1545,7 +1545,7 @@ void test_zoom() {
         r.set_zoom(2, 1.5f);
         const auto clean = snap(pose);
         put_cursor(1, true, 400);
-        const bool neighbour_hidden = snap(pose) == clean;
+        const bool neighbour_shown = snap(pose) != clean;
         r.set_zoom(-1, 1.0f);
         const bool neighbour_back = layout != &seams || snap(pose) != rest;
         r.set_zoom(2, 1.5f);
@@ -1553,8 +1553,8 @@ void test_zoom() {
         put_cursor(2, true, 200);
         const bool own_shown = snap(pose) != clean;
         put_cursor(2, false, 0);
-        check(neighbour_hidden && neighbour_back && own_shown,
-              "zoom: it hides a neighbour's pointer and shows its own, " + kind);
+        check(neighbour_shown && neighbour_back && own_shown,
+              "zoom: a neighbour's pointer stays visible in front of it, and so does its own, " + kind);
         check(!r.set_zoom(2, 1.5f) && r.set_zoom(7, 1.5f) && !r.set_zoom(0, 1.0f) && snap(pose) == rest,
               "zoom: a screen that does not exist, or a factor of 1, means none, " + kind);
         r.set_zoom(2, 1.5f);

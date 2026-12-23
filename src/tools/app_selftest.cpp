@@ -114,6 +114,11 @@ void test_engine_protocol() {
     check(all_private, "private messages stay inside the WM_APP range");
     check(seen.size() == std::size(messages), "private messages are distinct");
     check(all_named, "every private message has a stable name");
+    // A resting engine wakes for all of them but the query.
+    check(std::count_if(std::begin(messages), std::end(messages), gt::engine_message_is_user_action) ==
+                  static_cast<std::ptrdiff_t>(std::size(messages)) - 1 &&
+              !gt::engine_message_is_user_action(gt::kEngineMessageQuery) && !gt::engine_message_is_user_action(0x8000u),
+          "everything done in the controller wakes a resting engine, asking for its state does not");
     check(std::string(gt::engine_message_name(0x1234u)) == "unknown",
           "unknown message names are reported as unknown");
     check(gt::kEngineScreenCountShift == 8 &&
@@ -1316,6 +1321,21 @@ void test_recent_sessions(const std::filesystem::path& directory) {
               !std::filesystem::exists(recent, fs_error),
           "nothing on disk, nothing to file");
 
+    {
+        using E = gt::SessionEnding;
+        const std::time_t now = 1798025000, before = now - 600;
+        check(gt::taskbar_state_left_behind(E::Vanished, 1, 0, before, now) == 1 &&
+                  gt::taskbar_state_left_behind(E::WindowsEnded, 3, 2, before, now) == 3,
+              "auto-hide that a killed session left off is switched on again");
+        check(gt::taskbar_state_left_behind(E::Vanished, 0, 0, before, now) == -1 &&
+                  gt::taskbar_state_left_behind(E::Vanished, -1, 0, before, now) == -1 &&
+                  gt::taskbar_state_left_behind(E::Vanished, 1, 1, before, now) == -1,
+              "nothing to do when it was off before, unknown, or is on");
+        check(gt::taskbar_state_left_behind(E::Normal, 1, 0, before, now) == -1 &&
+                  gt::taskbar_state_left_behind(E::Failed, 1, 0, before, now) == -1 &&
+                  gt::taskbar_state_left_behind(E::Vanished, 1, 0, now - 2 * 86400, now) == -1,
+              "a session that ended properly, or days ago, does not change the taskbar");
+    }
     // Killed from outside, engine and controller at once: the marker and the
     // last status are all that is left.
     const std::time_t started = 1798025000;

@@ -239,6 +239,20 @@ bool save_recent_session(const std::filesystem::path& log_dir, const OpenSession
     return true;
 }
 
+int taskbar_state_left_behind(SessionEnding ending, int before, int live, std::time_t last_sign, std::time_t now) {
+    constexpr int kAutoHide = 1;
+    constexpr std::time_t kDay = 24 * 60 * 60;
+    if (ending != SessionEnding::Vanished && ending != SessionEnding::WindowsEnded) return -1;
+    if (before < 0 || (before & kAutoHide) == 0 || (live & kAutoHide) != 0 || now - last_sign > kDay) return -1;
+    return before;
+}
+
+std::time_t last_sign_of_life(const std::filesystem::path& log_dir, const OpenSession& session) {
+    EngineStatusFile status;
+    const bool has_status = read_status(log_dir, status);
+    return std::max(session.started, has_status ? static_cast<std::time_t>(status.updated_unix) : 0);
+}
+
 SessionEnding ending_from_disk(const std::filesystem::path& log_dir, const OpenSession& session,
                                std::string& detail) {
     detail.clear();

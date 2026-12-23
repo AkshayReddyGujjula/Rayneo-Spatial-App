@@ -20,8 +20,8 @@
 namespace gt {
 
 // The parts of one turn of the render loop, to tell what held up a late one.
-enum class LoopStep : size_t { Wait, Capture, Draw, Other };
-constexpr size_t kLoopSteps = 4;
+enum class LoopStep : size_t { Wait, Capture, Draw, Present, Other };
+constexpr size_t kLoopSteps = 5;
 
 // Adds up how long each part of the current turn took.
 class LoopStepTimes {

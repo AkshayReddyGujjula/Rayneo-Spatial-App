@@ -167,6 +167,12 @@ inline constexpr const char* kModePreview = "preview";
 // Human-readable name for a kEngineMessage* value; "unknown" for anything else.
 const char* engine_message_name(unsigned message);
 
+// True for every message somebody caused by doing something in the controller.
+// Only the state query is sent all the time. Wakes a resting engine.
+inline bool engine_message_is_user_action(unsigned message) {
+    return message != kEngineMessageQuery && std::string(engine_message_name(message)) != "unknown";
+}
+
 // Stable AppUserModelID string (same as kAppUserModelId, exposed without the
 // wide-character literal for tests and logging).
 const wchar_t* app_user_model_id();

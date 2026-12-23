@@ -375,8 +375,8 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
     // is something a person just did.
     if (g_app != nullptr && message == WM_HOTKEY) {
         g_app->wake_reason = "a hotkey";
-    } else if (g_app != nullptr && message > gt::kEngineMessageQuery &&
-               message <= gt::kEngineMessageSetRestOnTable) {
+    } else if (g_app != nullptr && message >= gt::kEngineMessageBase &&
+               gt::engine_message_is_user_action(message)) {
         g_app->wake_reason = "the controller";
     }
     switch (message) {
@@ -2570,6 +2570,7 @@ int wmain(int argc, wchar_t** argv) {
             ++drawn_frames;
             renderer.render(head, opt.fov, static_cast<float>(elapsed));
         }
+        step_done(gt::LoopStep::Draw);
         if (draw && !renderer.present()) {
             std::printf("present failed, exiting\n");
             engine_failed = true;
@@ -2580,7 +2581,7 @@ int wmain(int argc, wchar_t** argv) {
             break;
         }
 
-        step_done(gt::LoopStep::Draw);
+        step_done(gt::LoopStep::Present);
 
         if (housekeeper.log_open()) {
             const gt::Euler le = gt::camera_applied_euler(head, signs);

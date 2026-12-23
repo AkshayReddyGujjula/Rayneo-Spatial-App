@@ -21,7 +21,7 @@ StutterWatch::StutterWatch(ID3D11Device* device, int refresh_hz) : refresh_hz_(r
 
 std::string held_up_text(const LateFrameStats& stats) {
     constexpr const char* kNames[kLoopSteps] = {"waiting for the display", "copying the desktops", "drawing",
-                                                "other work"};
+                                                "handing over the picture", "other work"};
     std::string text;
     for (size_t i = 0; i < kLoopSteps; ++i) {
         if (stats.held_up_by[i] == 0) continue;

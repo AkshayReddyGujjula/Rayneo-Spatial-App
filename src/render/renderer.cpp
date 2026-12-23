@@ -1229,8 +1229,10 @@ void Renderer::render(const Quat& head, float fov_horizontal_deg, float time_s) 
     for (const size_t index : draw_order_) {
         if (static_cast<int>(index) != zoom_screen_) draw_screen(screen_draws_[index], false);
     }
-    draw_cursors(false);
-    if (zoom_screen_ < 0) return;
+    if (zoom_screen_ < 0) {
+        draw_cursors(false);
+        return;
+    }
     // Last and without a depth test: in front of everything drawn so far. It
     // only grows around its own centre, so it also covers the seam its
     // neighbours leave to it.
@@ -1238,6 +1240,10 @@ void Renderer::render(const Quat& head, float fov_horizontal_deg, float time_s) 
     context_->IASetVertexBuffers(0, 1, buffers, &stride, &offset);
     bound_shader = nullptr;
     draw_screen(screen_draws_[static_cast<size_t>(zoom_screen_)], true);
+    // A pointer that moves on to a neighbour stays visible in front of the
+    // zoomed screen, or the mouse would be gone for up to 40% of that screen.
+    draw_cursors(false);
+    context_->OMSetDepthStencilState(no_depth_state_.Get(), 0);
     draw_cursors(true);
 }
 

@@ -76,11 +76,12 @@ void file_unfinished_session_logs(AppState& state) {
     std::string error;
     OpenSession session;
     read_open_session(state.paths.log_dir, session);
+    const std::time_t last_sign = last_sign_of_life(state.paths.log_dir, session);
     if (file_unfinished_session(state.paths.log_dir, engine_process_runs, ending, name, error)) {
-        // Nobody was left to hand the taskbar back.
-        if ((ending == SessionEnding::Vanished || ending == SessionEnding::WindowsEnded) && session.taskbar > 0 &&
-            taskbar_state_to_restore(session.taskbar, gt::query_taskbar_state()) == session.taskbar) {
-            state.taskbar_state_at_engine_start = session.taskbar;
+        const int taskbar = taskbar_state_left_behind(ending, session.taskbar, gt::query_taskbar_state(),
+                                                      last_sign, std::time(nullptr));
+        if (taskbar >= 0) {
+            state.taskbar_state_at_engine_start = taskbar;
             restore_taskbar_after_churn(state);
         }
         state.add_event((ending == SessionEnding::Vanished
@@ -785,6 +786,11 @@ void poll_engine(AppState& state) {
                 state.add_event(L"engine exited normally");
                 state.clear_banner();
                 break;
+        }
+        // An engine that a controller before this one started (that one was
+        // killed) has just ended: its log and the taskbar are left to us.
+        if (!snapshot.process_alive && !state.session_open) {
+            file_unfinished_session_logs(state);
         }
     }
     if (state.engine_status.parsed && state.engine_status.state == kStatusFailed &&
