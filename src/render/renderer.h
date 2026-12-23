@@ -44,6 +44,11 @@ struct CursorUpdate {
     size_t shape_bytes = 0;
 };
 
+struct TextureSize {  // in texels
+    float width = 0.0f;
+    float height = 0.0f;
+};
+
 class Renderer {
 public:
     bool init(HWND hwnd, uint32_t width, uint32_t height, std::string& error);
@@ -175,13 +180,16 @@ private:
         float color[4];
         float surface_u[4];  // [3]: sharpness_amount()
         float surface_v[4];
+        float texture_size[4];  // width and height in texels
     };
-    static_assert(sizeof(ScreenConstants) == 48);
+    static_assert(sizeof(ScreenConstants) == 64);
 
     struct ScreenDraw {
         UINT vertex_start = 0;
         Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> label_texture;
         Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> live_texture;
+        TextureSize label_size;
+        TextureSize live_size;
         DesktopRotation live_rotation = DesktopRotation::Identity;
         ScreenLayout layout;
         std::array<ScreenGeometryVertex, 6> geometry{};
