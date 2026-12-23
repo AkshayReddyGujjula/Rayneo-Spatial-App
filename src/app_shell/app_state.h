@@ -215,6 +215,12 @@ inline const wchar_t* severity_text(Severity severity) {
     }
 }
 
+inline constexpr double kFileCheckIntervalS = 2.0;
+// Sensor and display-driver enumeration opens every HID device, the streaming
+// glasses included. Windows announces device changes (WM_DEVICECHANGE), so the
+// timed check only covers a missed announcement.
+inline constexpr double kDeviceCheckIntervalS = 30.0;
+
 struct AppState {
     Paths paths;
     AppConfig config;
@@ -244,6 +250,7 @@ struct AppState {
 
     double now_s = 0.0;
     double next_expensive_check_s = 0.0;
+    double next_device_check_s = 0.0;  // backstop; device changes check at once
     bool starting = false;
     // Taskbar auto-hide lifecycle: captured at engine start, re-applied
     // after every display recovery and engine exit. The engine restores it

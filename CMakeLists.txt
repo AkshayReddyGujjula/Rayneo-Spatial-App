@@ -117,11 +117,13 @@ add_library(rayneo_app_ui STATIC
   src/app_shell/diagnostics.cpp
   src/app_shell/engine_client.cpp
   src/app_shell/paths.cpp
+  src/app_shell/process_power.cpp
   src/app_shell/tray_icon.cpp
   src/app_shell/ui_onboarding.cpp
   src/app_shell/ui_page_layout.cpp
   src/app_shell/ui_pages.cpp
   src/app_shell/ui_paint.cpp
+  src/app_shell/ui_retained.cpp
   src/app_shell/ui_theme.cpp
   src/app_shell/ui_widgets.cpp
 )
@@ -134,6 +136,16 @@ target_compile_definitions(rayneo_app_ui PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
 add_executable(ui_snapshot src/tools/ui_snapshot.cpp)
 target_link_libraries(ui_snapshot PRIVATE rayneo_app_ui)
 add_test(NAME ui_snapshot COMMAND ui_snapshot)
+
+# Cost of the controller's periodic status collectors (informational).
+add_executable(shell_bench src/tools/shell_bench.cpp)
+target_link_libraries(shell_bench PRIVATE rayneo_app_ui)
+
+# CPU and memory of a running controller, shown and hidden (informational).
+add_executable(controller_probe src/tools/controller_probe.cpp)
+target_include_directories(controller_probe PRIVATE src)
+target_compile_definitions(controller_probe PRIVATE NOMINMAX)
+target_link_libraries(controller_probe PRIVATE user32 shell32 psapi)
 
 # The controller is a GUI application; spatial_desk.exe stays the renderer engine.
 # The resource script is compiled only when a resource compiler is available

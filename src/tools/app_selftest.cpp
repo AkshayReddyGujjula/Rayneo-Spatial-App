@@ -1093,6 +1093,115 @@ void test_session_logs(const std::filesystem::path& directory) {
           "byte formatting is human readable");
 }
 
+// What the two tail readers did before they stopped copying every line; the
+// current ones must give the same answer on any text.
+std::vector<std::string> all_lines(const std::string& text) {
+    std::vector<std::string> lines;
+    std::string current;
+    for (const char character : text) {
+        if (character == '\n') {
+            lines.push_back(current);
+            current.clear();
+        } else if (character != '\r') {
+            current.push_back(character);
+        }
+    }
+    if (!current.empty()) {
+        lines.push_back(current);
+    }
+    return lines;
+}
+
+std::string reference_last_lines(const std::string& text, size_t count) {
+    const std::vector<std::string> lines = all_lines(text);
+    std::string joined;
+    for (size_t i = lines.size() > count ? lines.size() - count : 0; i < lines.size(); ++i) {
+        if (!joined.empty()) {
+            joined += '\n';
+        }
+        joined += lines[i];
+    }
+    return joined;
+}
+
+// Newest row that parses on its own under the first header of the text.
+bool reference_telemetry(const std::string& text, gt::TelemetrySample& sample) {
+    const std::vector<std::string> lines = all_lines(text);
+    std::string header;
+    for (const std::string& line : lines) {
+        if (line.find("elapsed_s") != std::string::npos) {
+            header = line + "\n";
+            break;
+        }
+    }
+    std::string ignored;
+    for (auto line = lines.rbegin(); line != lines.rend(); ++line) {
+        if (!line->empty() && line->find("elapsed_s") == std::string::npos &&
+            gt::parse_telemetry_tail(header + *line + "\n", sample, ignored)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void check_tail_readers() {
+    uint32_t seed = 88172645u;
+    const auto next = [&seed](uint32_t range) {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        return seed % range;
+    };
+    const std::string header =
+        "elapsed_s,tick_100us,gx_raw,gy_raw,gz_raw,bias_x,bias_y,bias_z,view_yaw_deg,view_pitch_deg,"
+        "view_roll_deg,still,rest,adapt_state,corrected_rate_degs,stillness_degs,accel_dev_mps2,escape_rollbacks";
+    int different_lines = 0;
+    int different_rows = 0;
+    int parsed_rows = 0;
+    for (int round = 0; round < 4000; ++round) {
+        std::string text;
+        const uint32_t pieces = next(14);
+        for (uint32_t i = 0; i < pieces; ++i) {
+            switch (next(7)) {
+                case 0:
+                    text += header;
+                    break;
+                case 1:
+                    break;  // an empty line
+                case 2:
+                    text += "1.5,garbage";
+                    break;
+                case 3:
+                    text += "\r";
+                    break;
+                default:
+                    text += std::to_string(next(9000)) + ".25,7,0.1,0.2,0.3,0,0,0," + std::to_string(next(90)) +
+                            ".5,1,2,1,0,1,0.1,0.2,0.3,0";
+                    break;
+            }
+            if (i + 1 < pieces || next(3) != 0) {
+                text += next(2) == 0 ? "\n" : "\r\n";
+            }
+        }
+        for (const size_t count : {size_t{1}, size_t{3}, size_t{8}}) {
+            different_lines += gt::last_lines(text, count) != reference_last_lines(text, count) ? 1 : 0;
+        }
+        gt::TelemetrySample expected;
+        gt::TelemetrySample actual;
+        std::string ignored;
+        const bool expected_ok = reference_telemetry(text, expected);
+        const bool actual_ok = gt::parse_telemetry_tail(text, actual, ignored);
+        parsed_rows += actual_ok ? 1 : 0;
+        if (expected_ok != actual_ok ||
+            (actual_ok && (expected.elapsed_s != actual.elapsed_s || expected.yaw_deg != actual.yaw_deg))) {
+            ++different_rows;
+        }
+    }
+    check(different_lines == 0, "last_lines equals splitting the whole text (12000 random cases)");
+    check(different_rows == 0 && parsed_rows > 1000,
+          "the telemetry tail finds the same newest row as splitting the whole text (4000 random texts)");
+}
+
 void test_telemetry() {
     std::printf("app_selftest: telemetry tail reader\n");
     gt::TelemetrySample sample;
@@ -1122,6 +1231,7 @@ void test_telemetry() {
               std::fabs(sample.yaw_deg - 10.0f) < 1e-4f &&
               std::fabs(sample.elapsed_s - 5.5) < 1e-6,
           "columns are mapped by header name when they move");
+    check_tail_readers();
     check(!gt::parse_telemetry_tail("", sample, error), "an empty file reports no rows");
     check(!gt::parse_telemetry_tail(header + "\n", sample, error),
           "a header without rows reports no rows");
@@ -2053,17 +2163,48 @@ void test_animation() {
           "a hidden or minimized window runs no animation timer, even with a stale frame request");
     demand.wants_frames = false;
     demand.starting = true;
-    demand.toast = true;
     demand.animating = true;
     demand.transition = true;
     demand.fade_pending = true;
     check(!gt::anim::animation_timer_wanted(demand), "nothing keeps the timer alive while the window cannot paint");
     demand.window_paints = true;
-    demand.toast = false;
     demand.animating = false;
     demand.transition = false;
     demand.fade_pending = false;
     check(gt::anim::animation_timer_wanted(demand), "an engine start still animates while the window is shown");
+}
+
+// Status collection: nothing for a hidden window, and only what a page draws.
+void check_health_plan() {
+    gt::HealthInputs inputs;
+    inputs.files_due = true;
+    inputs.devices_due = true;
+    inputs.engine_busy = true;
+    inputs.window_shown = false;
+    for (int page = 0; page < gt::kAppPageCount; ++page) {
+        inputs.page = static_cast<gt::AppPage>(page);
+        const gt::HealthPlan plan = gt::health_plan(inputs);
+        check(!plan.displays_and_files && !plan.devices && !plan.telemetry && !plan.engine_log,
+              "a hidden window collects no status, whatever is due");
+    }
+    inputs.window_shown = true;
+    inputs.page = gt::AppPage::Diagnostics;
+    gt::HealthPlan plan = gt::health_plan(inputs);
+    check(plan.displays_and_files && plan.devices && plan.telemetry && plan.engine_log,
+          "the Diagnostics page collects everything that is due");
+    inputs.engine_busy = false;
+    plan = gt::health_plan(inputs);
+    check(plan.telemetry && plan.engine_log, "Diagnostics shows the last run's files after the engine stopped");
+    inputs.page = gt::AppPage::Home;
+    plan = gt::health_plan(inputs);
+    check(!plan.telemetry && !plan.engine_log && plan.displays_and_files,
+          "Home without an engine reads neither telemetry nor the log");
+    inputs.engine_busy = true;
+    check(gt::health_plan(inputs).telemetry, "Home shows live head angles while the engine runs");
+    inputs.files_due = false;
+    inputs.devices_due = false;
+    plan = gt::health_plan(inputs);
+    check(!plan.displays_and_files && !plan.devices, "checks that are not due wait");
 }
 
 // Stand-in for the AppState members the pointer helpers touch.
@@ -2589,6 +2730,7 @@ int main() {
     test_calibration_guide();
     test_onboarding(directory);
     test_animation();
+    check_health_plan();
     test_ui_input();
 
     std::filesystem::remove_all(directory, directory_error);

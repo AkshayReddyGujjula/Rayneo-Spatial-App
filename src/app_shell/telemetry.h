@@ -7,6 +7,7 @@
 // reader working if the engine appends columns later. No CSV library and no
 // allocations beyond the tail read.
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -38,6 +39,9 @@ bool parse_telemetry_row(const std::string& line, TelemetrySample& sample, std::
 
 // Parses the newest usable row out of a CSV tail (last rows only, any length).
 bool parse_telemetry_tail(const std::string& csv_text, TelemetrySample& sample, std::string& error);
+
+// The last `count` lines of a text, joined with '\n' (carriage returns dropped).
+std::string last_lines(const std::string& text, size_t count);
 
 const wchar_t* adapt_state_label(int adapt_state);
 

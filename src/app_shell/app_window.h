@@ -14,6 +14,7 @@
 #include "app_shell/calibration_runner.h"
 #include "app_shell/tray_icon.h"
 #include "app_shell/ui_input.h"
+#include "app_shell/ui_retained.h"
 #include "app_shell/ui_theme.h"
 #include "app_shell/ui_widgets.h"
 
@@ -30,6 +31,8 @@ inline constexpr UINT_PTR kTimerAnimation = 2;
 // warm-up or the hold-still measurement (the 1.3 s window is shorter than
 // the default 1 s health poll can follow).
 inline constexpr UINT_PTR kTimerStartup = 3;
+// One shot at the moment the visible toast expires.
+inline constexpr UINT_PTR kTimerToast = 4;
 inline constexpr UINT kStartupPollMs = 500;
 inline constexpr UINT kAnimationIntervalMs = 15;
 inline constexpr double kPageTransitionS = 0.22;
@@ -90,9 +93,15 @@ private:
     // Opens / refreshes / closes the live guide on the glasses display.
     void update_cal_guide_window();
     void finish_onboarding(bool skipped);
-    void refresh_health(bool expensive);
+    // Polls the engine and collects the status that is due and on screen;
+    // everything: collect all of it now.
+    void refresh_health(bool everything);
     void update_tooltip();
     void update_animation_timer();
+    // Releases what only a visible window needs and stops collecting status
+    // when the window is hidden or minimized; restores both before it shows.
+    void set_window_shown(bool shown);
+    void update_power_mode();
     void update_startup_timer();
     void invalidate();
     void ensure_back_buffer(int width, int height);
@@ -118,6 +127,7 @@ private:
     CalibrationRunner calibration_;
     CalGuideWindow cal_guide_window_;
     std::vector<Hotspot> hotspots_;
+    RetainedFrame frame_;  // what back_bitmap_ shows; repaints only changes
     HWND hwnd_ = nullptr;
     HINSTANCE instance_ = nullptr;
     HDC back_dc_ = nullptr;
@@ -139,6 +149,10 @@ private:
     UINT dpi_ = 96;
     int pending_click_id_ = 0;
     int pending_click_arg_ = 0;
+    bool window_shown_ = true;
+    bool eco_ = false;                // EcoQoS requested
+    int device_checks_left_ = 0;      // health ticks that still re-check devices after a change
+    double toast_timer_s_ = 0.0;      // expiry the toast timer is set for
     bool animation_timer_ = false;
     bool startup_timer_ = false;
     bool tracking_mouse_ = false;

@@ -316,4 +316,17 @@ int predict_ms_choice_index(int predict_ms) {
     return -1;
 }
 
+HealthPlan health_plan(const HealthInputs& inputs) {
+    HealthPlan plan;
+    if (!inputs.window_shown) {
+        return plan;
+    }
+    const bool diagnostics_page = inputs.page == AppPage::Diagnostics;
+    plan.displays_and_files = inputs.files_due;
+    plan.devices = inputs.devices_due;
+    plan.telemetry = diagnostics_page || (inputs.page == AppPage::Home && inputs.engine_busy);
+    plan.engine_log = diagnostics_page;
+    return plan;
+}
+
 }  // namespace gt

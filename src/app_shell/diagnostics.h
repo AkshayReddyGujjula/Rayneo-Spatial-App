@@ -62,6 +62,10 @@ struct DiagnosticsReport {
 // Display topology plus the Parsec VDD driver state (reads the display class
 // registry key through VddClient::driver_status; no device is created).
 void collect_display_and_vdd(DiagnosticsReport& report);
+// The two halves on their own: the topology is cheap to read; the driver
+// state enumerates devices and only changes when Windows reports a change.
+void collect_displays(DiagnosticsReport& report);
+void collect_vdd_driver(DiagnosticsReport& report);
 // Desktop rectangle of the glasses monitor, found by the same rule as the
 // Readiness "Glasses display" row (virtual displays excluded). Read-only.
 bool find_glasses_monitor_rect(RECT& rect);

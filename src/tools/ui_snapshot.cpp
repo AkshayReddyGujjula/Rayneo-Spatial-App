@@ -15,6 +15,7 @@
 #include "app_shell/ui_cal_guide.h"
 #include "app_shell/ui_help.h"
 #include "app_shell/ui_paint.h"
+#include "app_shell/ui_retained.h"
 #include "app_shell/ui_paint_internal.h"
 #include "app_shell/ui_widgets.h"
 
@@ -422,6 +423,226 @@ int g_bench_width = 0;
 int g_bench_height = 0;
 UINT g_bench_dpi = 96;
 
+// A 32-bit surface whose pixels can be compared.
+struct Surface {
+    HDC dc = nullptr;
+    HBITMAP bitmap = nullptr;
+    HGDIOBJ previous = nullptr;
+    uint32_t* bits = nullptr;
+    size_t pixels = 0;
+
+    Surface(int width, int height) : pixels(static_cast<size_t>(width) * static_cast<size_t>(height)) {
+        BITMAPINFO info{};
+        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth = width;
+        info.bmiHeader.biHeight = -height;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        void* data = nullptr;
+        dc = CreateCompatibleDC(nullptr);
+        bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &data, nullptr, 0);
+        bits = static_cast<uint32_t*>(data);
+        previous = SelectObject(dc, bitmap);
+    }
+    ~Surface() {
+        SelectObject(dc, previous);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+    }
+    Surface(const Surface&) = delete;
+    Surface& operator=(const Surface&) = delete;
+};
+
+// Totals of the retained-painting check over all shots.
+int g_retained_frames = 0;
+int g_retained_unchanged = 0;
+double g_retained_area = 0.0;  // sum of repainted fractions
+
+// The window paints through RetainedFrame: only what changed is drawn. Runs
+// the page through the changes a session makes (hover, focus, engine values,
+// scrolling, page switches, animation frames) and compares the retained
+// bitmap with a full repaint of the same state, every pixel.
+void check_retained(const Shot& shot) {
+    gt::AppState state;
+    shot.setup(state);
+    state.dark = shot.dark;
+    gt::ui::FontSet fonts;
+    fonts.create(shot.dpi);
+    const RECT client{0, 0, shot.width, shot.height};
+    Surface retained_surface(shot.width, shot.height);
+    Surface full_surface(shot.width, shot.height);
+    gt::ui::RetainedFrame frame;
+    gt::ui::PaintContext context;
+    context.state = &state;
+    context.fonts = &fonts;
+    context.dpi = shot.dpi;
+    context.client = client;
+    std::vector<gt::ui::Hotspot> hotspots;
+    double now = 100.0;
+    bool failed = false;
+    // Returns the repainted fraction of the window.
+    const auto step = [&](const std::string& what) {
+        now += 0.015;
+        state.now_s = now;
+        state.anim.step(0.015);
+        const gt::ui::Theme& theme = gt::ui::current_theme(state);
+        double area = 0.0;
+        // A page whose content height changed measures itself and asks for
+        // another paint, which the window does at once.
+        for (int pass = 0; pass < 3; ++pass) {
+            gt::ui::Canvas recorder(retained_surface.dc, client, theme, shot.dpi, &frame.begin(client));
+            gt::ui::paint_window(recorder, context, hotspots);
+            for (const RECT& r : frame.present(retained_surface.dc, theme, shot.dpi)) {
+                area += static_cast<double>(r.right - r.left) * (r.bottom - r.top);
+            }
+            if (!state.repaint_requested) {
+                break;
+            }
+        }
+        // The same state at the same time, drawn directly over old pixels.
+        std::vector<gt::ui::Hotspot> direct_hotspots;
+        gt::ui::Canvas direct(full_surface.dc, client, theme, shot.dpi);
+        gt::ui::paint_window(direct, context, direct_hotspots);
+        GdiFlush();
+        size_t different = 0;
+        size_t first = 0;
+        for (size_t i = 0; i < full_surface.pixels; ++i) {
+            if (retained_surface.bits[i] != full_surface.bits[i]) {
+                if (different++ == 0) {
+                    first = i;
+                }
+            }
+        }
+        if (different != 0 && !failed) {
+            failed = true;
+            fail(shot.name, "retained frame after \"" + what + "\" differs from a full repaint in " +
+                                std::to_string(different) + " pixels, first at (" +
+                                std::to_string(first % static_cast<size_t>(shot.width)) + "," +
+                                std::to_string(first / static_cast<size_t>(shot.width)) + ")");
+        }
+        const double fraction = area / static_cast<double>(full_surface.pixels);
+        ++g_retained_frames;
+        g_retained_unchanged += area == 0.0 ? 1 : 0;
+        g_retained_area += fraction;
+        return fraction;
+    };
+
+    state.anim.set_reduce_motion(true);
+    for (int i = 0; i < 3; ++i) {
+        step("first frames");
+    }
+    if (step("no change") != 0.0) {
+        fail(shot.name, "an unchanged frame was repainted");
+    }
+    // Animated from here on: hover in and out over a spread of elements.
+    state.anim.set_reduce_motion(false);
+    const std::vector<gt::ui::Hotspot> targets = hotspots;
+    // Fewer on the few large shots: the comparison is per pixel.
+    const size_t hovers = full_surface.pixels > 1200000 ? 1 : 3;
+    const size_t stride = std::max<size_t>(1, targets.size() / hovers);
+    for (size_t i = 0; i < targets.size(); i += stride) {
+        state.hover_id = targets[i].id;
+        step("hover " + std::to_string(targets[i].id));
+        step("hover fade");
+    }
+    state.hover_id = 0;
+    step("hover end");
+    if (!targets.empty()) {
+        state.focus_id = targets[targets.size() / 2].id;
+        state.focus_visible = true;
+        step("keyboard focus");
+        state.focus_visible = false;
+        step("focus hidden");
+    }
+    gt::EngineSnapshot engine = state.engine.snapshot();
+    engine.uptime_s += 1.0;
+    state.engine.set_preview_snapshot(engine, true);
+    state.engine_status.fps = 119.0;
+    state.diagnostics.telemetry.yaw_deg += 1.7f;
+    state.diagnostics.telemetry.rest = !state.diagnostics.telemetry.rest;
+    state.diagnostics.engine_log_tail += L"[engine] one more line\r\n";
+    step("one second of engine values");
+    state.show_toast(L"Retained painting check");
+    step("toast");
+    state.toast_expiry_s = 0.0;
+    step("toast gone");
+    gt::ScrollPortal& portal = state.scroll[gt::kScrollPage];
+    if (portal.visible && portal.max_offset > 0) {
+        portal.offset = std::min(portal.max_offset, 90);
+        step("scroll glide");
+        step("scroll glide");
+    }
+    if (!state.onboarding.active) {
+        state.page = state.page == gt::AppPage::Settings ? gt::AppPage::Home : gt::AppPage::Settings;
+        step("page switch");
+        step("page entrance");
+    }
+    state.dark = !state.dark;
+    step("theme switch");
+    fonts.destroy();
+}
+
+// Milliseconds per paint as the window does it: nothing changed, the values
+// that change every second while the engine runs, and one hover frame.
+void bench_retained(const Shot& shot, double full_ms) {
+    gt::AppState state;
+    shot.setup(state);
+    state.dark = shot.dark;
+    gt::ui::FontSet fonts;
+    fonts.create(shot.dpi);
+    const RECT client{0, 0, shot.width, shot.height};
+    Surface surface(shot.width, shot.height);
+    gt::ui::RetainedFrame frame;
+    gt::ui::PaintContext context;
+    context.state = &state;
+    context.fonts = &fonts;
+    context.dpi = shot.dpi;
+    context.client = client;
+    std::vector<gt::ui::Hotspot> hotspots;
+    state.now_s = 100.0;
+    const auto paint = [&] {
+        state.now_s += 0.015;
+        state.anim.step(0.015);
+        const gt::ui::Theme& theme = gt::ui::current_theme(state);
+        gt::ui::Canvas canvas(surface.dc, client, theme, shot.dpi, &frame.begin(client));
+        gt::ui::paint_window(canvas, context, hotspots);
+        frame.present(surface.dc, theme, shot.dpi);
+    };
+    const auto measure = [&](const std::function<void(int)>& change) {
+        GdiFlush();
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < g_bench_frames; ++i) {
+            change(i);
+            paint();
+        }
+        GdiFlush();
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() /
+               g_bench_frames;
+    };
+    state.anim.set_reduce_motion(true);
+    for (int i = 0; i < 4; ++i) {
+        paint();
+    }
+    const double idle_ms = measure([](int) {});
+    gt::EngineSnapshot engine = state.engine.snapshot();
+    const double second_ms = measure([&](int i) {
+        engine.uptime_s += 1.0;
+        state.engine.set_preview_snapshot(engine, true);
+        state.engine_status.fps = 119.0 + i % 2;
+        state.diagnostics.telemetry.yaw_deg += 0.3f;
+    });
+    const int target = hotspots.empty() ? 0 : hotspots[hotspots.size() / 2].id;
+    state.anim.set_reduce_motion(false);
+    const double hover_ms = measure([&](int i) { state.hover_id = i % 8 < 4 ? target : 0; });
+    std::printf("  [bench] %-44s retained: unchanged %.2f, engine values %.2f, hover frame %.2f ms\n",
+                shot.name.c_str(), idle_ms, second_ms, hover_ms);
+    std::printf("@@bench {\"bench\":\"controller_paint\",\"job\":\"%s\",\"width\":%d,\"height\":%d,"
+                "\"full_ms\":%.3f,\"unchanged_ms\":%.3f,\"engine_values_ms\":%.3f,\"hover_frame_ms\":%.3f}\n",
+                shot.name.c_str(), shot.width, shot.height, full_ms, idle_ms, second_ms, hover_ms);
+    fonts.destroy();
+}
+
 void render(const Shot& shot, const std::filesystem::path& out_dir) {
     gt::AppState state;
     shot.setup(state);
@@ -477,6 +698,7 @@ void render(const Shot& shot, const std::filesystem::path& out_dir) {
                           g_bench_frames;
         std::printf("  [bench] %-44s %5dx%-5d dpi %3u: %7.2f ms/frame (%5.1f fps)\n",
                     shot.name.c_str(), shot.width, shot.height, shot.dpi, ms, 1000.0 / ms);
+        bench_retained(shot, ms);
     }
     if (shot.verify && bits != nullptr) {
         shot.verify(shot.name, state, static_cast<const uint32_t*>(bits), hotspots);
@@ -1145,6 +1367,14 @@ int main(int argc, char** argv) {
             continue;
         }
         render(shot, out_dir);
+        if (g_bench_frames == 0) {
+            check_retained(shot);
+        }
+    }
+    if (g_retained_frames > 0) {
+        std::printf("  [..] retained painting: %d frames equal to a full repaint, %d of them drew nothing, "
+                    "%.1f%% of the window repainted on average\n",
+                    g_retained_frames, g_retained_unchanged, 100.0 * g_retained_area / g_retained_frames);
     }
     std::printf("ui_snapshot: the calibration guide on the glasses (offscreen)\n");
     for (const GuideCase& guide : guide_cases()) {

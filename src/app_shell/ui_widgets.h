@@ -65,10 +65,14 @@ struct WidgetState {
     bool enabled = true;
 };
 
+class DisplayList;
+
 class Canvas {
 public:
-    Canvas(HDC dc, const RECT& bounds, const Theme& theme, UINT dpi)
-        : dc_(dc), bounds_(bounds), theme_(&theme), dpi_(dpi) {}
+    // With a display list the draw calls are recorded into it instead of
+    // drawn (see ui_retained.h); dc is then only used to measure text.
+    Canvas(HDC dc, const RECT& bounds, const Theme& theme, UINT dpi, DisplayList* list = nullptr)
+        : dc_(dc), bounds_(bounds), theme_(&theme), dpi_(dpi), list_(list) {}
 
     HDC dc() const { return dc_; }
     RECT bounds() const { return bounds_; }
@@ -105,6 +109,7 @@ private:
     RECT bounds_;
     const Theme* theme_;
     UINT dpi_;
+    DisplayList* list_;
     std::vector<int> clip_stack_;
 };
 

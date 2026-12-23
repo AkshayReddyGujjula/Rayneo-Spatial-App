@@ -47,7 +47,7 @@ bool animation_timer_wanted(const AnimationDemand& demand) {
     if (!demand.window_paints) {
         return false;
     }
-    return demand.starting || demand.toast || demand.animating || demand.wants_frames ||
+    return demand.starting || demand.animating || demand.wants_frames ||
            demand.transition || demand.fade_pending;
 }
 

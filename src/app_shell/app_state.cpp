@@ -1,5 +1,7 @@
 #include "app_shell/app_state.h"
 
+#include "app_shell/process_power.h"
+
 #include "app_shell/clock.h"
 #include "app_shell/diagnostics.h"
 #include "app_shell/session_logs.h"
@@ -258,6 +260,7 @@ void restore_taskbar_after_churn(AppState& state) {
 }
 
 bool recover_display_topology(AppState& state) {
+    const EcoPause full_speed;  // the laptop display is off until this is done
     const LONG result =
         SetDisplayConfig(0, nullptr, 0, nullptr, SDC_APPLY | SDC_TOPOLOGY_EXTEND);
     restore_taskbar_after_churn(state);
@@ -730,7 +733,8 @@ void run_expensive_diagnostics(AppState& state) {
     collect_layout_file(state.paths, state.diagnostics);
     collect_telemetry(state.paths, state.diagnostics);
     collect_engine_log(state.paths, state.diagnostics);
-    state.next_expensive_check_s = state.now_s + 2.0;
+    state.next_expensive_check_s = state.now_s + kFileCheckIntervalS;
+    state.next_device_check_s = state.now_s + kDeviceCheckIntervalS;
 }
 
 }  // namespace gt
