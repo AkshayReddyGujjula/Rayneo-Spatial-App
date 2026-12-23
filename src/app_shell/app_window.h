@@ -131,6 +131,7 @@ private:
     CalibrationRunner calibration_;
     CalGuideWindow cal_guide_window_;
     HANDLE refresh_helper_ = nullptr;  // the elevated one-shot helper, while it runs
+    ULONGLONG refresh_helper_since_ms_ = 0;
     bool refresh_helper_enables_ = false;
     std::vector<Hotspot> hotspots_;
     RetainedFrame frame_;  // what back_bitmap_ shows; repaints only changes

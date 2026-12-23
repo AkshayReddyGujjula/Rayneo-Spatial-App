@@ -2208,6 +2208,7 @@ void AppWindow::start_exact_refresh_helper(bool enable) {
     switch (launch_refresh_helper(hwnd_, enable, refresh_helper_)) {
         case HelperLaunch::Started:
             refresh_helper_enables_ = enable;
+            refresh_helper_since_ms_ = GetTickCount64();
             state_.exact_refresh.working = true;
             break;
         case HelperLaunch::Declined:
@@ -2222,7 +2223,21 @@ void AppWindow::start_exact_refresh_helper(bool enable) {
 }
 
 void AppWindow::poll_exact_refresh_helper() {
-    if (refresh_helper_ == nullptr || WaitForSingleObject(refresh_helper_, 0) == WAIT_TIMEOUT) {
+    if (refresh_helper_ == nullptr) {
+        return;
+    }
+    if (WaitForSingleObject(refresh_helper_, 0) == WAIT_TIMEOUT) {
+        if (GetTickCount64() - refresh_helper_since_ms_ < 90000) {
+            return;
+        }
+        // A driver restart takes seconds. A stuck helper must not keep the
+        // workspace from starting until this app is restarted.
+        CloseHandle(refresh_helper_);
+        refresh_helper_ = nullptr;
+        state_.exact_refresh.working = false;
+        state_.set_banner(L"The display driver setup did not finish. Restart Windows before you try it again.",
+                          Severity::Warning);
+        state_.next_expensive_check_s = 0.0;
         return;
     }
     DWORD code = 1;
