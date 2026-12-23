@@ -252,6 +252,10 @@ add_executable(gpu_selftest src/tools/gpu_selftest.cpp)
 target_link_libraries(gpu_selftest PRIVATE rayneo_gpu_test)
 add_test(NAME gpu_selftest COMMAND gpu_selftest)
 
+# Another app sharing the graphics chip, for docs/performance/shared-gpu.md.
+add_executable(gpu_load src/tools/gpu_load.cpp)
+target_link_libraries(gpu_load PRIVATE d3d12 d3dcompiler)
+
 # Informational before/after timing of the capture and draw path (no pass/fail).
 add_executable(perf_bench src/tools/perf_bench.cpp)
 target_link_libraries(perf_bench PRIVATE rayneo_gpu_test)
