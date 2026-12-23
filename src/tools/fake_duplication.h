@@ -80,6 +80,12 @@ public:
         access_lost = true;
     }
 
+    // A new surface size without DXGI_ERROR_ACCESS_LOST.
+    void resize_quietly(UINT new_width, UINT new_height) {
+        resize(new_width, new_height, rotation);
+        access_lost = false;
+    }
+
     bool ensure_surface() {
         if (surface) return true;
         D3D11_TEXTURE2D_DESC desc{};

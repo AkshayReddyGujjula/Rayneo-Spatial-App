@@ -90,6 +90,9 @@ public:
     // fell back. No-op unless apply() changed the mode. Gives up after three
     // failures in a row.
     void reassert();
+    // Stops asking for the session rate and works with the rate the glasses
+    // have now, so that a later reassert() cannot fight that decision.
+    void accept_current();
     // Puts the original rate back if (and only if) the display still runs at
     // the rate this session set; a rate chosen meanwhile is left alone.
     void restore();

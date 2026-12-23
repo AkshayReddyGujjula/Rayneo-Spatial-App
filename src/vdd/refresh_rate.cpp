@@ -85,11 +85,17 @@ int choose_accepted_refresh_rate(const std::vector<int>& available, int target_h
         return first;
     }
     const int target = nominal_refresh_rate(target_hz);
+    // The same rate under its other name (119 for 120) before any other.
+    for (const int rate : available) {
+        if (rate != first && nominal_refresh_rate(rate) == target && accepts(rate)) {
+            return rate;
+        }
+    }
     std::vector<int> above;
     std::vector<int> others;
     for (const int rate : available) {
         const int nominal = nominal_refresh_rate(rate);
-        if (nominal != 0 && rate != first) {
+        if (nominal != 0 && nominal != target && rate != first) {
             (nominal > target ? above : others).push_back(rate);
         }
     }
@@ -172,6 +178,7 @@ bool GlassesRateSession::pick_mode(const std::wstring& device, const DEVMODEW& c
 }
 
 int GlassesRateSession::plan(int target_hz) {
+    target_hz = nominal_refresh_rate(target_hz);
     const std::wstring device = ops_.resolve(monitor_id_);
     DEVMODEW current{};
     if (device.empty() || !ops_.read_mode(device, current)) {
@@ -224,6 +231,7 @@ bool GlassesRateSession::switch_to(const std::wstring& device, const DEVMODEW& f
 }
 
 bool GlassesRateSession::apply(int target_hz) {
+    target_hz = nominal_refresh_rate(target_hz);
     const std::wstring device = ops_.resolve(monitor_id_);
     DEVMODEW before{};
     if (device.empty() || !ops_.read_mode(device, before)) {
@@ -280,6 +288,16 @@ void GlassesRateSession::reassert() {
     reassert_failures_ = ok ? 0 : reassert_failures_ + 1;
     std::printf("glasses refresh: Windows went back to %lu Hz after a display change; %s %d Hz\n",
                 current.dmDisplayFrequency, ok ? "set again to" : "could not set", applied_hz_);
+}
+
+void GlassesRateSession::accept_current() {
+    const std::wstring device = ops_.resolve(monitor_id_);
+    DEVMODEW current{};
+    if (!changed_ || device.empty() || !ops_.read_mode(device, current)) {
+        return;
+    }
+    applied_hz_ = mode_hz(current);
+    changed_ = applied_hz_ != nominal_refresh_rate(original_hz_);
 }
 
 void GlassesRateSession::restore() {

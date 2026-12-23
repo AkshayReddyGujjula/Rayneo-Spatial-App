@@ -146,8 +146,8 @@ int parse_vdd_driver_index(const std::wstring& device_id) {
 // re-applying its saved arrangement for the remaining monitors, and a VDD
 // briefly lists no modes. Poll instead of failing the reload, against one
 // deadline shared by the whole batch (2 s in total, not per display).
-int settled_refresh_rate(const std::wstring& device_name, int width, int height, int preferred,
-                         std::chrono::steady_clock::time_point deadline) {
+int settled_refresh_rate(const std::wstring& device_name, int width, int height, bool portrait,
+                         int preferred, std::chrono::steady_clock::time_point deadline) {
     for (int waited = 0;; waited += 100) {
         const std::vector<int> offered = refresh_rates(device_name, width, height);
         // Listed is not always accepted. Without this test a refused 144 Hz
@@ -155,10 +155,11 @@ int settled_refresh_rate(const std::wstring& device_name, int width, int height,
         const int refresh = choose_accepted_refresh_rate(offered, preferred, [&](int rate) {
             DEVMODEW mode{};
             mode.dmSize = sizeof(mode);
-            mode.dmPelsWidth = static_cast<DWORD>(width);
-            mode.dmPelsHeight = static_cast<DWORD>(height);
+            // The mode that will be staged: portrait is the rotated one.
+            mode.dmPelsWidth = static_cast<DWORD>(portrait ? height : width);
+            mode.dmPelsHeight = static_cast<DWORD>(portrait ? width : height);
             mode.dmDisplayFrequency = static_cast<DWORD>(rate);
-            mode.dmDisplayOrientation = DMDO_DEFAULT;
+            mode.dmDisplayOrientation = portrait ? DMDO_90 : DMDO_DEFAULT;
             mode.dmFields =
                 DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_DISPLAYORIENTATION;
             const LONG tested = ChangeDisplaySettingsExW(device_name.c_str(), &mode, nullptr,
@@ -1520,8 +1521,8 @@ bool apply_workspace_topology(const std::vector<DisplayModeSnapshot>& snapshots,
             error = "a planned virtual display has no Windows display name";
             return false;
         }
-        const int refresh = settled_refresh_rate(name->second, width, height, preferred_hz,
-                                                 mode_deadline);
+        const int refresh = settled_refresh_rate(name->second, width, height, desktop.portrait,
+                                                 preferred_hz, mode_deadline);
         if (refresh == 0) {
             error = "the Parsec VDD does not expose the requested display mode on " + ascii_device_name(name->second);
             return false;
@@ -1833,8 +1834,8 @@ bool reposition_virtual_displays(const std::vector<PlannedDesktop>& planned,
         // A failed portrait toggle must roll the rotation back too.
         snapshot.mode.dmFields |= DM_DISPLAYORIENTATION;
         snapshot.primary = adapter_is_primary(name->second);
-        const int refresh = settled_refresh_rate(name->second, width, height, preferred_hz,
-                                                 mode_deadline);
+        const int refresh = settled_refresh_rate(name->second, width, height, desktop.portrait,
+                                                 preferred_hz, mode_deadline);
         if (refresh == 0) {
             error = "the Parsec VDD does not expose the requested display mode on " + ascii_device_name(name->second);
             return false;
@@ -2770,7 +2771,17 @@ BOOL CALLBACK find_autohide_notice(HWND hwnd, LPARAM param) {
     if (std::wcscmp(window_class, L"#32770") != 0) {
         return TRUE;
     }
+    // A dialog of our own process (a driver or shell hook can open one on the
+    // render thread) would wait in the same way.
+    DWORD owner = 0;
+    GetWindowThreadProcessId(hwnd, &owner);
+    if (owner == GetCurrentProcessId()) {
+        return TRUE;
+    }
     GetWindowTextW(hwnd, title, 64);
+    if (std::wcscmp(title, L"Taskbar") != 0) {
+        return TRUE;
+    }
     NoticeTextScan scan;
     EnumChildWindows(hwnd, collect_child_text, reinterpret_cast<LPARAM>(&scan));
     if (is_taskbar_autohide_notice(title, window_class, process_image_of(hwnd), scan.texts)) {

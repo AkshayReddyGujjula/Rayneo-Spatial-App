@@ -669,6 +669,8 @@ void test_refresh_selection() {
     check(gt::choose_accepted_refresh_rate({24, 60, 120, 144, 240}, 120, refusing({120})) == 144 &&
               gt::choose_accepted_refresh_rate({24, 60, 120, 144, 240}, 120, refusing({120, 144})) == 60,
           "exact 120 Hz refused: 144, then 60");
+    check(gt::choose_accepted_refresh_rate({60, 119, 120, 144}, 120, refusing({120})) == 119,
+          "exact 120 Hz refused: its fractional twin 119 before 144");
     check(gt::choose_accepted_refresh_rate(parsec, 120, [](int) { return false; }) == 144 &&
               gt::choose_accepted_refresh_rate({}, 120, [](int) { return true; }) == 0,
           "a display that cannot be tested keeps the untested choice");
@@ -888,6 +890,36 @@ void test_glasses_rate() {
             fake.live.dmDisplayFrequency = 120;
         }
         check(fake.hz() == 60, "glasses that came back at the session rate still get 60 Hz on exit");
+    }
+    {
+        // Dropped out during the start-up switch and back at the stored rate:
+        // asked again; if they still refuse, nothing later fights the 60 Hz
+        // the desktops were then set to.
+        FakeGlasses fake;
+        fake.drops_out = true;
+        gt::GlassesRateSession session(fake.ops());
+        session.plan(120);
+        session.apply(120);
+        fake.attached = true;
+        fake.drops_out = false;
+        fake.live = fake.stored;
+        session.reassert();
+        check(fake.hz() == 120, "glasses back from a drop-out are switched again");
+        fake.live = fake.stored;
+        fake.ignores_change = true;
+        session.reassert();
+        const int before = fake.changes;
+        session.accept_current();
+        session.reassert();
+        session.restore();
+        check(fake.hz() == 60 && fake.changes == before,
+              "once 60 Hz is accepted nothing switches them again");
+    }
+    {
+        FakeGlasses fake;
+        gt::GlassesRateSession session(fake.ops());
+        check(session.plan(119) == 120 && session.apply(119) && fake.hz() == 120,
+              "a 119 Hz request means the glasses' 120 Hz mode");
     }
     {
         FakeGlasses fake;

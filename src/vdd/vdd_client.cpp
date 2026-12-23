@@ -202,9 +202,15 @@ bool restart_vdd_adapter() {
     for (int waited_ms = 0; waited_ms < 5000; waited_ms += 100) {
         ULONG status = 0;
         ULONG problem = 0;
-        if (CM_Get_DevNode_Status(&status, &problem, device, 0) == CR_SUCCESS &&
-            (status & DN_STARTED) != 0) {
-            return true;
+        if (CM_Get_DevNode_Status(&status, &problem, device, 0) == CR_SUCCESS) {
+            // Windows can accept both calls and still put the stop off until
+            // the next restart: the driver has then not read its settings.
+            if ((status & DN_NEED_RESTART) != 0) {
+                return false;
+            }
+            if ((status & DN_STARTED) != 0 && (status & DN_HAS_PROBLEM) == 0) {
+                return true;
+            }
         }
         Sleep(100);
     }

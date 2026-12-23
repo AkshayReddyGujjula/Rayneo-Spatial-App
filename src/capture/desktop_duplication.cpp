@@ -600,16 +600,17 @@ CapturePollResult DesktopDuplicator::poll(CapturedDesktop& frame, std::string& e
 
     // This frame's changes are gone from the next frame's dirty rects: until
     // they are in the copy, only a full copy can bring it up to date.
-    const bool previous_copy_current = copy_current_;
-    copy_current_ = false;
-
     ComPtr<ID3D11Texture2D> source;
     result = resource.As(&source);
     if (FAILED(result) || !ensure_copy_texture(source.Get(), error)) {
+        copy_current_ = false;
         duplication_->ReleaseFrame();
         if (FAILED(result)) error = hresult_text("reading the duplicated desktop texture", result);
         return CapturePollResult::Failed;
     }
+    // Read after ensure_copy_texture: a texture it had to replace is empty.
+    const bool previous_copy_current = copy_current_;
+    copy_current_ = false;
     {
         D3D11_TEXTURE2D_DESC source_description{};
         source->GetDesc(&source_description);
