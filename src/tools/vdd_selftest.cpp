@@ -658,6 +658,20 @@ void test_refresh_selection() {
           "the exact integer rate wins over its twin");
     check(gt::choose_desktop_refresh_rate({}, 120) == 0 && gt::choose_desktop_refresh_rate({0, 1}, 120) == 0,
           "no listed rate gives 0 (the caller polls or fails)");
+    const auto refusing = [](std::vector<int> refused) {
+        return [refused](int rate) {
+            return std::find(refused.begin(), refused.end(), rate) == refused.end();
+        };
+    };
+    check(gt::choose_accepted_refresh_rate(parsec, 120, refusing({})) == 144 &&
+              gt::choose_accepted_refresh_rate(parsec, 120, refusing({144})) == 60,
+          "144 Hz refused by Windows: back to 60, not up to 240");
+    check(gt::choose_accepted_refresh_rate({24, 60, 120, 144, 240}, 120, refusing({120})) == 144 &&
+              gt::choose_accepted_refresh_rate({24, 60, 120, 144, 240}, 120, refusing({120, 144})) == 60,
+          "exact 120 Hz refused: 144, then 60");
+    check(gt::choose_accepted_refresh_rate(parsec, 120, [](int) { return false; }) == 144 &&
+              gt::choose_accepted_refresh_rate({}, 120, [](int) { return true; }) == 0,
+          "a display that cannot be tested keeps the untested choice");
     check(gt::nominal_refresh_rate(59) == 60 && gt::nominal_refresh_rate(119) == 120 &&
               gt::nominal_refresh_rate(143) == 144 && gt::nominal_refresh_rate(239) == 240 &&
               gt::nominal_refresh_rate(23) == 24 && gt::nominal_refresh_rate(29) == 30,

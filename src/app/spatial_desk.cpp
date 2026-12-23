@@ -853,8 +853,13 @@ bool bind_desktop_captures(
 // (possibly a captured virtual one: invariant 8).
 //
 // Reads only (safe on any thread): true, with the display's rectangle, when
-// the window is not exactly on its display.
-bool window_off_display(HWND hwnd, const std::wstring& monitor_id, RECT& target) {
+// the window is not exactly on its display. `attached` (optional) tells whether
+// that display is there at all.
+bool window_off_display(HWND hwnd, const std::wstring& monitor_id, RECT& target,
+                        bool* attached = nullptr) {
+    if (attached != nullptr) {
+        *attached = true;
+    }
     if (monitor_id.empty()) {
         return false;  // no verified identity: never trust a possibly renumbered name
     }
@@ -866,6 +871,9 @@ bool window_off_display(HWND hwnd, const std::wstring& monitor_id, RECT& target)
         }
     }
     if (device_name.empty()) {
+        if (attached != nullptr) {
+            *attached = false;
+        }
         return false;
     }
     struct Search {
@@ -1618,6 +1626,7 @@ int wmain(int argc, wchar_t** argv) {
         std::atomic<long long> layout_time{0};  // the write time already handled
         std::atomic<double> notices_until{0.0};
         std::atomic<double> fast_until{30.0};
+        std::atomic<bool> glasses_returned{false};  // were unplugged, are back
     } watch;
     watch.layout_time = layout_time_error
                             ? kNoLayoutTime
@@ -1777,6 +1786,7 @@ int wmain(int argc, wchar_t** argv) {
     status_heartbeat.stop();
     double next_phase_publish = 0.0;
     int display_check_countdown = 0;
+    bool glasses_missing = false;  // housekeeping thread only
     housekeeper.start(
         [&, layout_path = gt::path_from_utf8(opt.layout_path)] {
             const double now_s = std::chrono::duration<double>(SteadyClock::now() - start).count();
@@ -1802,9 +1812,16 @@ int wmain(int argc, wchar_t** argv) {
                 if (now_s < watch.fast_until.load() || --display_check_countdown <= 0) {
                     display_check_countdown = 6;
                     RECT target{};
-                    if (window_off_display(hwnd, render_monitor_id, target)) {
+                    bool attached = true;
+                    if (window_off_display(hwnd, render_monitor_id, target, &attached)) {
                         watch.attention = true;
                     }
+                    if (attached && glasses_missing) {
+                        // Reconnected glasses come back at Windows' stored rate.
+                        watch.glasses_returned = true;
+                        watch.attention = true;
+                    }
+                    glasses_missing = !attached;
                 }
             }
             std::error_code time_error;
@@ -1856,7 +1873,11 @@ int wmain(int argc, wchar_t** argv) {
             next_layout_check = elapsed + 0.5;
             if (opt.virtual_displays) {
                 if (elapsed < redetach_watch_until) {
+                    // It can block for seconds when there is something to do;
+                    // the controller drops a status older than 3 s.
+                    status_heartbeat.start();
                     const std::string redetach_fatal = reassert_laptop_detach();
+                    status_heartbeat.stop();
                     if (!redetach_fatal.empty()) {
                         std::printf("%s\n", redetach_fatal.c_str());
                         engine_failed = true;
@@ -1864,6 +1885,11 @@ int wmain(int argc, wchar_t** argv) {
                         state.quit = true;
                         break;  // before the capture poll; restore runs below
                     }
+                }
+                if (watch.glasses_returned.exchange(false)) {
+                    status_heartbeat.start();  // a mode set can take seconds
+                    glasses_rate.reassert();
+                    status_heartbeat.stop();
                 }
                 fit_window_to_display(hwnd, render_monitor_id);
             }

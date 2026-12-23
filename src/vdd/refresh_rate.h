@@ -31,6 +31,13 @@ int nominal_refresh_rate(int hz);
 // going above the preference.
 int choose_desktop_refresh_rate(const std::vector<int>& available, int target_hz);
 
+// The same choice when Windows can refuse a listed mode: `accepts` tests one
+// rate. After the first choice comes the next rate above the target, then the
+// rates below it downwards. When every test fails the first choice is
+// returned, so a display that cannot be tested behaves as if untested.
+int choose_accepted_refresh_rate(const std::vector<int>& available, int target_hz,
+                                 const std::function<bool(int)>& accepts);
+
 // Target for the virtual desktops: the option, capped at what the display
 // they are shown on really runs at (desktops faster than the glasses only
 // cost power). An unknown display rate leaves the option alone.
@@ -57,9 +64,11 @@ GlassesRateOps win32_glasses_rate_ops();
 // back when destroyed. Every step is best-effort: a refusal is logged and the
 // session carries on at the rate the glasses have.
 //
-// The change is dynamic (never CDS_UPDATEREGISTRY), so Windows' stored
-// arrangement keeps the user's rate and a crash leaves nothing to clean up
-// beyond the live mode. The price: every commit that re-applies the stored
+// The change itself is dynamic (never CDS_UPDATEREGISTRY), so Windows' stored
+// arrangement keeps the user's rate. One exception: a layout reload that moves
+// the glasses aside stores their live mode, rate included. A normal exit puts
+// the old rate back; after a crash the glasses then stay at the session rate
+// (docs/performance/refresh.md). The price of a dynamic change: every commit that re-applies the stored
 // settings (a layout reload, a re-pin) can drop the glasses back, which is
 // what reassert() is for.
 class GlassesRateSession {

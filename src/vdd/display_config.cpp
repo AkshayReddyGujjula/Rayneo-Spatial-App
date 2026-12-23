@@ -150,7 +150,25 @@ int settled_refresh_rate(const std::wstring& device_name, int width, int height,
                          std::chrono::steady_clock::time_point deadline) {
     for (int waited = 0;; waited += 100) {
         const std::vector<int> offered = refresh_rates(device_name, width, height);
-        const int refresh = choose_desktop_refresh_rate(offered, preferred);
+        // Listed is not always accepted. Without this test a refused 144 Hz
+        // would fail the whole takeover where 60 Hz used to work.
+        const int refresh = choose_accepted_refresh_rate(offered, preferred, [&](int rate) {
+            DEVMODEW mode{};
+            mode.dmSize = sizeof(mode);
+            mode.dmPelsWidth = static_cast<DWORD>(width);
+            mode.dmPelsHeight = static_cast<DWORD>(height);
+            mode.dmDisplayFrequency = static_cast<DWORD>(rate);
+            mode.dmDisplayOrientation = DMDO_DEFAULT;
+            mode.dmFields =
+                DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_DISPLAYORIENTATION;
+            const LONG tested = ChangeDisplaySettingsExW(device_name.c_str(), &mode, nullptr,
+                                                         CDS_TEST, nullptr);
+            if (tested != DISP_CHANGE_SUCCESSFUL) {
+                std::printf("  %ls refresh: Windows refused %d Hz in the mode test (code %ld)\n",
+                            device_name.c_str(), rate, tested);
+            }
+            return tested == DISP_CHANGE_SUCCESSFUL;
+        });
         if (refresh != 0 || std::chrono::steady_clock::now() >= deadline) {
             if (refresh != 0 && waited > 0) {
                 std::printf("  %ls listed its modes again after %d ms\n", device_name.c_str(), waited);
@@ -164,8 +182,8 @@ int settled_refresh_rate(const std::wstring& device_name, int width, int height,
                 std::printf("  %ls refresh: target %d Hz -> %d Hz (%s; offers %s)\n",
                             device_name.c_str(), preferred, refresh,
                             nominal == preferred  ? "exact"
-                            : nominal > preferred ? "target not offered, next rate above"
-                                                  : "target not offered, highest rate",
+                            : nominal > preferred ? "target not available, next rate above"
+                                                  : "target not available, highest rate below",
                             rates.c_str());
             }
             return refresh;

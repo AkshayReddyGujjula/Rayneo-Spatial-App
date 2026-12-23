@@ -78,6 +78,35 @@ int choose_desktop_refresh_rate(const std::vector<int>& available, int target_hz
     return match != 0 ? match : above != 0 ? above : highest;
 }
 
+int choose_accepted_refresh_rate(const std::vector<int>& available, int target_hz,
+                                 const std::function<bool(int)>& accepts) {
+    const int first = choose_desktop_refresh_rate(available, target_hz);
+    if (first == 0 || accepts(first)) {
+        return first;
+    }
+    const int target = nominal_refresh_rate(target_hz);
+    std::vector<int> above;
+    std::vector<int> others;
+    for (const int rate : available) {
+        const int nominal = nominal_refresh_rate(rate);
+        if (nominal != 0 && rate != first) {
+            (nominal > target ? above : others).push_back(rate);
+        }
+    }
+    std::sort(others.begin(), others.end(), std::greater<int>());
+    // Only the nearest rate above, and only when the first choice was the
+    // target itself: beyond that (240 for 120) the desktops only cost power.
+    if (nominal_refresh_rate(first) == target && !above.empty()) {
+        others.insert(others.begin(), *std::min_element(above.begin(), above.end()));
+    }
+    for (const int rate : others) {
+        if (accepts(rate)) {
+            return rate;
+        }
+    }
+    return first;
+}
+
 int session_refresh_target(int option_hz, int shown_on_hz) {
     const int shown = nominal_refresh_rate(shown_on_hz);
     return shown == 0 ? option_hz : (std::min)(option_hz, shown);

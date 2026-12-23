@@ -492,6 +492,38 @@ void test_capture_control(ID3D11Device* device, ID3D11DeviceContext* context) {
     check(ok && texture == desktop.pixels, "set_full_copies ignores the dirty rects");
 }
 
+// Windows blacks out protected content in the surface it hands out. When that
+// starts or stops the image changes without any rect: the copy must be whole.
+void test_capture_masking(ID3D11Device* device, ID3D11DeviceContext* context) {
+    gt::fake::Desktop desktop;
+    desktop.device = device;
+    desktop.context = context;
+    desktop.width = 64;
+    desktop.height = 64;
+    desktop.pixels.assign(64 * 64, 0xFF102030u);
+    gt::DesktopDuplicator capture;
+    std::string error;
+    gt::CapturedDesktop frame;
+    std::vector<uint32_t> texture;
+    bool ok = capture.initialize_for_test(
+                  device, context,
+                  [&](IDXGIOutputDuplication** out) {
+                      return gt::fake::Duplication::create(desktop, out);
+                  },
+                  error) &&
+              capture.poll(frame, error) == gt::CapturePollResult::Frame;
+    for (const bool masked : {true, false}) {
+        desktop.masked = masked;
+        std::fill_n(desktop.pixels.begin() + 1024, 640, masked ? 0xFF000000u : 0xFF405060u);
+        desktop.dirty.push_back(RECT{0, 0, 1, 1});
+        desktop.image_pending = true;
+        ok = ok && capture.poll(frame, error) == gt::CapturePollResult::Frame &&
+             read_view(device, context, frame.texture.Get(), texture) && texture == desktop.pixels;
+        check(ok, masked ? "protected content appears: whole copy, no stale pixels"
+                         : "protected content goes away: whole copy, no black patch left");
+    }
+}
+
 // ------------------------------------------------------------------ renderer
 
 struct DesktopImage {
@@ -990,6 +1022,7 @@ int main() {
     test_capture(device.Get(), context.Get(), false);
     test_capture(device.Get(), context.Get(), true);
     test_capture_control(device.Get(), context.Get());
+    test_capture_masking(device.Get(), context.Get());
     test_renderer();
     std::printf("gpu_selftest: %s (%d failures)\n", g_failures == 0 ? "PASS" : "FAIL", g_failures);
     return g_failures == 0 ? 0 : 1;
