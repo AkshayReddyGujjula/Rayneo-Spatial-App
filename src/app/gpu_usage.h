@@ -3,7 +3,7 @@
 // Which other program is using the graphics chip. Windows' "GPU Engine"
 // counters give, per process and per part of the chip, the share of the last
 // interval it was busy; no administrator rights needed, elevated programs are
-// included. Measured on the laptop (450 counters): the first look costs 390 ms
+// included. Measured on the laptop (450 counters): the first look costs up to 390 ms
 // of one background thread, because Windows loads its counter tables, later
 // ones 1 to 2 ms. D3DKMTQueryStatistics costs 16 to 22 ms every time and is
 // refused for half of the processes.

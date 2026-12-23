@@ -34,8 +34,10 @@ names the other program with the busiest single part of the chip, from 10% up. V
 - **Where:** in the engine, on the housekeeping thread. The engine knows at once that frames are late, the
   answer stands in `engine.log` beside the numbers, and it works when the controller is hidden or gone. It
   waits for nothing on the render thread. `pdh.dll` is not even loaded before the first look.
-- **Cost** on the laptop with 450 counters: the first look 310 to 390 ms of that thread (Windows loads its counter
+- **Cost** on the laptop with 450 counters: the first look 220 to 390 ms of that thread (Windows loads its counter
   tables), about 1 ms for each later step. `D3DKMTQueryStatistics` took 16 to 22 ms every time and was
   refused for 194 of 379 processes.
+
+Checked with a test program that waited on the chip 34% of the time: it was named, with 28 and 29%.
 
 It is a guess: the busiest other program is the usual cause, not a proven one.
