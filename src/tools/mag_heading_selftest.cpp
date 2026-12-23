@@ -265,6 +265,14 @@ struct OwnerSim {
     // The field is foreign (+40%) in this interval.
     float disturbed_from = 1e9f;
     float disturbed_until = 1e9f;
+    // In this interval the compass repeats one reading, or the field has
+    // hardly any horizontal part left.
+    enum class Outage { none, repeats, weak } outage = Outage::none;
+    float outage_from = 1e9f;
+    float outage_until = 1e9f;
+    // The true bias (head right, forward, up) changes by this much at that moment.
+    Vec3 bias_step{};
+    float bias_step_at = 1e9f;
 
     float final_bias_error = 0.0f;   // about the vertical, deg/s
     float max_bias_error = 0.0f;     // from `settle_s` on
@@ -298,7 +306,7 @@ void run_owner(OwnerSim& sim) {
         noise = noise * 1664525u + 1013904223u;
         return static_cast<float>((noise >> 8) & 0xffff) / 65535.0f - 0.5f;
     };
-    const Vec3 bias_head{0.05f, 0.1f, sim.bias_up};
+    const Vec3 bias_before{0.05f, 0.1f, sim.bias_up};
     uint32_t tick = 1000;
     double yaw = 0.0;
     double yaw_at_start = 0.0;
@@ -311,13 +319,24 @@ void run_owner(OwnerSim& sim) {
         const float t = static_cast<float>(i) * dt;
         const float rate = sim.yaw_rate ? sim.yaw_rate(t) : 0.0f;
         yaw += rate * dt;
+        Vec3 bias_head = bias_before;
+        if (t >= sim.bias_step_at) {
+            bias_head.x += sim.bias_step.x;
+            bias_head.y += sim.bias_step.y;
+            bias_head.z += sim.bias_step.z;
+        }
+        const bool outage = t >= sim.outage_from && t < sim.outage_until;
         // R = Rz(yaw) Rx(pitch): a yaw rate is seen on the head's y and z axes.
         const Vec3 gyro{bias_head.x + rnd() * 0.8f, rate * ps + bias_head.y + rnd() * 0.8f,
                         rate * pc + bias_head.z + rnd() * 0.8f};
         const Vec3 accel{rnd() * 0.02f, 9.81f * ps + rnd() * 0.02f, 9.81f * pc + rnd() * 0.02f};
-        if (i % 5 == 0) {
+        if (i % 5 == 0 && !(outage && sim.outage == OwnerSim::Outage::repeats)) {
             const bool foreign = t >= sim.disturbed_from && t < sim.disturbed_until;
-            const Vec3 e = earth_field(0.3f - static_cast<float>(yaw) * kPi / 180.0f, foreign ? 72.0f : 51.5f);
+            Vec3 e = earth_field(0.3f - static_cast<float>(yaw) * kPi / 180.0f, foreign ? 72.0f : 51.5f);
+            if (outage) {
+                e.x *= 0.1f;
+                e.y *= 0.1f;
+            }
             const Vec3 head{e.x + rnd() * 0.8f, pc * e.y + ps * e.z + rnd() * 0.8f,
                             -ps * e.y + pc * e.z + rnd() * 0.8f};
             mag_hold = package_to_raw(to_sensor(head));
@@ -796,6 +815,48 @@ int main() {
         print_owner("7 s disturbance:", magnet);
         check(magnet.max_bias_error < 0.06f, "the learned bias survives a disturbance", magnet.max_bias_error, 0.06f);
         check(magnet.max_view_error < 0.6f, "and the view barely moves", magnet.max_view_error, 0.6f);
+
+        // A compass that stops saying anything new gives the bias back to rest
+        // adaptation, which then learns a change of 0.3 deg/s; once it works
+        // again the view returns to where it was.
+        for (const auto kind : {OwnerSim::Outage::repeats, OwnerSim::Outage::weak}) {
+            const char* what = kind == OwnerSim::Outage::repeats ? "compass repeats one reading:"
+                                                                 : "hardly any horizontal field:";
+            OwnerSim gone;
+            gone.outage = kind;
+            gone.outage_from = 100.0f;
+            gone.bias_step = {0.0f, 0.0f, 0.3f};
+            gone.bias_step_at = 105.0f;
+            gone.seconds = 260.0f;
+            OwnerSim back = gone;
+            back.outage_until = 200.0f;
+            back.seconds = 330.0f;
+            run_owner(gone);
+            run_owner(back);
+            print_owner(what, gone);
+            print_owner("  and it works again:", back);
+            check(std::fabs(gone.final_bias_error) < 0.05f, "rest adaptation takes over from a silent compass",
+                  std::fabs(gone.final_bias_error), 0.05f);
+            check(std::fabs(back.final_view_error) < 0.5f && std::fabs(back.final_bias_error) < 0.05f,
+                  "the compass takes over again", std::fabs(back.final_view_error), 0.5f);
+        }
+
+        // Head pitched 45 degrees, a magnet nearby, and one sensor axis runs
+        // into the bias limit while rest adaptation learns a change that has
+        // no vertical part. What the limit cuts off must not leak into the
+        // vertical, which the compass still owns.
+        OwnerSim limit;
+        limit.pitch_deg = 45.0f;
+        limit.bias_up = 1.4f;
+        limit.bias_step = {0.0f, -0.22f, 0.22f};
+        limit.bias_step_at = 100.0f;
+        limit.disturbed_from = 99.0f;
+        limit.settle_s = 99.0f;
+        limit.seconds = 125.0f;
+        run_owner(limit);
+        print_owner("one axis at the limit:", limit);
+        check(limit.max_bias_error < 0.01f, "the vertical bias stays what the compass taught", limit.max_bias_error,
+              0.01f);
 
         // Without a mag calibration the switch must not change a single bit.
         OwnerSim none_on;

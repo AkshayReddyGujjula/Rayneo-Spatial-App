@@ -1,6 +1,8 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <cstddef>
 
 namespace gt {
 
@@ -87,6 +89,39 @@ private:
     double rested_s_ = 0.0;
     double awake_until_s_ = 0.0;
     const char* reason_ = "";
+};
+
+// After a rest every screen still holds the picture from before it. A screen is
+// shown once its capture has answered: with a new picture, or with "nothing
+// changed". A capture that had to start again cannot know what changed, so it
+// has to deliver a picture first.
+class OldPictures {
+public:
+    // A capture that cannot deliver must not hide its screen for good.
+    static constexpr double kLongestHiddenS = 2.0;
+
+    void wake(double now_s) {
+        screens_.fill(State::Unknown);
+        until_s_ = now_s + kLongestHiddenS;
+    }
+    void updated(std::size_t screen) { set(screen, State::Current); }
+    void unchanged(std::size_t screen) {
+        if (screen < screens_.size() && screens_[screen] == State::Unknown) set(screen, State::Current);
+    }
+    void capture_restarted(std::size_t screen) {
+        if (screen < screens_.size() && screens_[screen] == State::Unknown) set(screen, State::NeedsPicture);
+    }
+    bool hidden(std::size_t screen, double now_s) const {
+        return screen < screens_.size() && screens_[screen] != State::Current && now_s < until_s_;
+    }
+
+private:
+    enum class State { Current, Unknown, NeedsPicture };
+    void set(std::size_t screen, State state) {
+        if (screen < screens_.size()) screens_[screen] = state;
+    }
+    std::array<State, 16> screens_{};
+    double until_s_ = 0.0;
 };
 
 }  // namespace gt

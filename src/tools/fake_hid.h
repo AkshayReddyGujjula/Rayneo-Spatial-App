@@ -26,6 +26,11 @@ constexpr size_t kReportCount = 1u << 16;  // the synthetic session repeats
 std::vector<std::array<uint8_t, 64>> g_reports;
 std::atomic<uint64_t> g_delivered{0};
 std::atomic<uint64_t> g_target{0};
+// What the sensor sends once g_target is reached: nothing (it has not measured
+// yet), its last report again and again (a stalled clock), or garbage.
+enum class Stall { silent, repeats, garbage };
+std::atomic<Stall> g_stall{Stall::silent};
+std::atomic<int> g_opened{0};
 int g_pending_ack = 0;
 bool g_streaming = false;
 
@@ -39,8 +44,10 @@ float noise(uint32_t& state, float amplitude) {
     return amplitude * (static_cast<float>(state >> 8) / 8388608.0f - 1.0f);
 }
 
-// Rest long enough to calibrate, then alternating pans and holds.
-void make_reports() {
+// Rest long enough to calibrate, then alternating pans and holds; or, on_table,
+// glasses that nobody touches.
+void make_reports(bool on_table = false) {
+    const float gyro_noise = on_table ? 0.1f : 0.5f;
     g_reports.resize(kReportCount);
     uint32_t seed = 12345u;
     for (size_t i = 0; i < kReportCount; ++i) {
@@ -51,7 +58,7 @@ void make_reports() {
         r[2] = gt::kBoardGt;
         const double t = static_cast<double>(i) / kRateHz;
         float pan = 0.0f;
-        if (t > 12.0) {
+        if (t > 12.0 && !on_table) {
             const double phase = std::fmod(t - 12.0, 8.0);
             if (phase < 1.0) {
                 pan = 30.0f;
@@ -62,9 +69,9 @@ void make_reports() {
         put_float(r, 4, noise(seed, 0.03f));
         put_float(r, 8, noise(seed, 0.03f));
         put_float(r, 12, 9.81f + noise(seed, 0.03f));
-        put_float(r, 16, 0.2f + noise(seed, 0.5f));
-        put_float(r, 20, -0.3f + noise(seed, 0.5f));
-        put_float(r, 24, 0.1f + pan + noise(seed, 0.5f));
+        put_float(r, 16, 0.2f + noise(seed, gyro_noise));
+        put_float(r, 20, -0.3f + noise(seed, gyro_noise));
+        put_float(r, 24, 0.1f + pan + noise(seed, gyro_noise));
         put_float(r, 28, 39.5f + noise(seed, 0.1f));
         put_float(r, 32, 11.0f + noise(seed, 0.4f));
         put_float(r, 36, 22.0f + noise(seed, 0.4f));
@@ -102,6 +109,7 @@ hid_device_info HID_API_EXPORT* HID_API_CALL hid_enumerate(unsigned short, unsig
 void HID_API_EXPORT HID_API_CALL hid_free_enumeration(hid_device_info*) {}
 HID_API_EXPORT hid_device* HID_API_CALL hid_open_path(const char*) {
     static int device = 0;
+    g_opened.fetch_add(1);
     return reinterpret_cast<hid_device*>(&device);
 }
 void HID_API_EXPORT HID_API_CALL hid_close(hid_device*) {}
@@ -122,7 +130,11 @@ int HID_API_EXPORT HID_API_CALL hid_read_timeout(hid_device*, unsigned char* dat
     const uint64_t index = g_delivered.load(std::memory_order_relaxed);
     if (!g_streaming || index >= g_target.load(std::memory_order_acquire)) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        return 0;
+        const Stall stall = g_stall.load();
+        if (!g_streaming || stall == Stall::silent || index == 0) return 0;
+        std::memcpy(data, report_at(index - 1).data(), 64);
+        if (stall == Stall::garbage) std::memset(data, 0x55, 64);
+        return 64;
     }
     std::memcpy(data, report_at(index).data(), 64);
     g_delivered.store(index + 1, std::memory_order_release);

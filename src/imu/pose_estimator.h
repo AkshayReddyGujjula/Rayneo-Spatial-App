@@ -217,8 +217,8 @@ public:
         // leaves that component alone. Without a mag calibration nothing
         // changes. false: the previous behaviour.
         bool compass_owns_bias = true;
-        // The compass keeps the ownership this long after losing the lock (a
-        // passing magnet); then rest adaptation gets the component back.
+        // The compass keeps the ownership this long after its last usable
+        // heading (a passing magnet, a reading that no longer changes); then rest adaptation gets the component back.
         float compass_owner_hold_s = 30.0f;
         // From this much locked time on, startup confirmation needs the
         // compass to agree about the vertical part: a wrong bias leaves a lag

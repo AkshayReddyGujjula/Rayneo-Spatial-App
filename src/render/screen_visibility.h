@@ -26,11 +26,11 @@ ViewCone make_view_cone(float fov_horizontal_deg, float aspect, float margin_deg
 bool screen_in_view(const std::array<ScreenGeometryVertex, 6>& quad, const Quat& head,
                     const CameraSigns& signs, const ViewCone& cone);
 
-// The screen the wearer looks at. `nearest` is the one whose centre is nearest
-// the view centre (comfort_focused_screen); a zoomed screen (-1: none) wins
-// wherever its own quad covers the view centre, because it hides the others.
-int looked_at_screen(int nearest, int zoomed,
-                     std::span<const std::array<ScreenGeometryVertex, 6>> quads, const Quat& head,
-                     const CameraSigns& signs);
+// The screen the wearer looks at: the one whose centre is nearest the middle of
+// the view, by the real camera, so it holds for stacked screens and a tilted
+// head too. A zoomed screen (-1: none) wins wherever its own quad covers the
+// middle, because it hides the others. -1 when there are no screens.
+int looked_at_screen(int zoomed, std::span<const std::array<ScreenGeometryVertex, 6>> quads,
+                     const Quat& head, const CameraSigns& signs);
 
 }  // namespace gt

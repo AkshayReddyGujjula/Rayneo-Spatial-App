@@ -46,6 +46,23 @@ Vec3 keep_component(const Vec3& v, const Vec3& from, const Vec3& axis) {
     return Vec3{v.x + d * axis.x, v.y + d * axis.y, v.z + d * axis.z};
 }
 
+// from + change, shortened until it fits into the bias limits. Cutting single
+// axes instead would turn the change, and what is meant for one direction would
+// leak into another.
+Vec3 changed_within(const Vec3& from, const Vec3& change, float limit) {
+    float part = 1.0f;
+    const auto fit = [&](float at, float step) {
+        const float to = at + step;
+        if (std::fabs(to) <= limit || step == 0.0f) return;
+        part = std::min(part, std::max(0.0f, (std::copysign(limit, step) - at) / step));
+    };
+    fit(from.x, change.x);
+    fit(from.y, change.y);
+    fit(from.z, change.z);
+    // The clamp only takes away rounding.
+    return clamp_bias(Vec3{from.x + part * change.x, from.y + part * change.y, from.z + part * change.z}, limit);
+}
+
 // Body-frame integration of one sample of (raw - bias): q is the rotation since
 // some earlier instant, composed on the right.
 Quat integrate_rate(const Quat& q, const Vec3& raw, const Vec3& bias, float dt) {
@@ -265,7 +282,8 @@ void PoseEstimator::step_bias(const Vec3& target, float k, float max_step) {
     }
     if (compass_owns_vertical()) {
         // Slow head turns at rest look like bias to the gyro; not to the compass.
-        bias_degs_ = clamp_bias(keep_component(bias_degs_, before, vertical_in_sensor()), cfg_.bias_limit_degs);
+        const Vec3 kept = keep_component(bias_degs_, before, vertical_in_sensor());
+        bias_degs_ = changed_within(before, vec_sub(kept, before), cfg_.bias_limit_degs);
     }
 }
 
@@ -681,8 +699,11 @@ bool PoseEstimator::add_sample(const ImuSample& sample) {
             escape_return_dwell_s_ += dt;
             if (escape_return_dwell_s_ >= cfg_.escape_return_dwell_s) {
                 bias_degs_ = compass_owns_vertical()
-                                 ? clamp_bias(keep_component(escape_snapshot_, bias_degs_, vertical_in_sensor()),
-                                              cfg_.bias_limit_degs)
+                                 ? changed_within(bias_degs_,
+                                                  vec_sub(keep_component(escape_snapshot_, bias_degs_,
+                                                                         vertical_in_sensor()),
+                                                          bias_degs_),
+                                                  cfg_.bias_limit_degs)
                                  : escape_snapshot_;
                 ++escape_rollbacks_;
                 escape_open_ = false;
@@ -831,9 +852,8 @@ void PoseEstimator::apply_mag_heading(const ImuSample& sample, float dt) {
         // A bias error about the vertical turns the heading at that rate, so
         // the lock's integral is the missing part of the bias on that axis.
         const Vec3 up = vertical_in_sensor();
-        bias_degs_ = clamp_bias(Vec3{bias_degs_.x + bias_step * up.x, bias_degs_.y + bias_step * up.y,
-                                     bias_degs_.z + bias_step * up.z},
-                                cfg_.bias_limit_degs);
+        bias_degs_ = changed_within(bias_degs_, Vec3{bias_step * up.x, bias_step * up.y, bias_step * up.z},
+                                    cfg_.bias_limit_degs);
     }
     if (yaw_rad != 0.0f) {
         const float h = 0.5f * yaw_rad;
@@ -844,7 +864,7 @@ void PoseEstimator::apply_mag_heading(const ImuSample& sample, float dt) {
 
 bool PoseEstimator::compass_owns_vertical() const {
     return cfg_.compass_owns_bias && mag_lock_active_ && !cfg_.mag_lock.observe_only && mag_lock_.was_locked() &&
-           mag_lock_.unlocked_s() <= cfg_.compass_owner_hold_s;
+           mag_lock_.silent_s() <= cfg_.compass_owner_hold_s;
 }
 
 Vec3 PoseEstimator::compass_checked_bias(const Vec3& proposed, float ratio) const {
@@ -857,8 +877,7 @@ Vec3 PoseEstimator::compass_checked_bias(const Vec3& proposed, float ratio) cons
     const float limit = ratio * mag_lock_.implied_rate_error_degs();
     const float allowed = std::max(std::min(limit, 0.0f), std::min(std::max(limit, 0.0f), wanted));
     const float k = allowed - wanted;
-    return clamp_bias(Vec3{proposed.x + k * up.x, proposed.y + k * up.y, proposed.z + k * up.z},
-                      cfg_.bias_limit_degs);
+    return changed_within(bias_degs_, Vec3{d.x + k * up.x, d.y + k * up.y, d.z + k * up.z}, cfg_.bias_limit_degs);
 }
 
 Vec3 PoseEstimator::vertical_in_sensor() const {

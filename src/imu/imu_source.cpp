@@ -180,6 +180,12 @@ void ImuSource::run() {
         int rate_window_samples = 0;
         const char* last_phase = nullptr;
         auto last_imu_time = SteadyClock::now();
+        // When the sensor last measured something new: a valid report with a
+        // later time stamp. Measured on the PC's clock, because everything that
+        // counts sensor time stands still with a sensor that has stopped.
+        auto last_new_sample = last_imu_time;
+        bool have_sample_tick = false;
+        uint32_t sample_tick = 0;
 
         // hold_startup(): warm-up served before the estimator got its first sample.
         const float full_warmup_s = estimator_config.warmup_s;
@@ -208,19 +214,29 @@ void ImuSource::run() {
                 has_pose_.store(false, std::memory_order_release);
                 break;
             }
-            if (n == 0) {
-                if (SteadyClock::now() - last_imu_time > std::chrono::seconds(2)) {
-                    set_status("IMU stream timed out, reconnecting");
-                    has_pose_.store(false, std::memory_order_release);
-                    break;
-                }
+            const Report r = n > 0 ? decode_report(buffer, static_cast<size_t>(n)) : Report{};
+            const bool measured = n > 0 && r.kind == ReportKind::Imu;
+            const auto now = SteadyClock::now();
+            if (measured && (!have_sample_tick || r.imu.tick_100us != sample_tick)) {
+                last_new_sample = now;
+                have_sample_tick = true;
+                sample_tick = r.imu.tick_100us;
+            }
+            if (now - last_new_sample > std::chrono::seconds(2)) {
+                set_status("IMU stream timed out, reconnecting");
+                has_pose_.store(false, std::memory_order_release);
+                break;
+            }
+            if (on_table() && now - last_new_sample > std::chrono::milliseconds(500)) {
+                // Nobody knows whether the glasses still lie there, and a
+                // stopped sensor would never notice them being picked up.
+                table.reset();
+                publish_table(false);
+            }
+            if (!measured) {
                 continue;
             }
-            const Report r = decode_report(buffer, static_cast<size_t>(n));
-            if (r.kind != ReportKind::Imu) {
-                continue;
-            }
-            last_imu_time = SteadyClock::now();
+            last_imu_time = now;
 
             // Stream-rate telemetry describes the device stream, including the
             // startup calibration phase. Counting only fused samples made a

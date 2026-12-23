@@ -122,7 +122,8 @@ bool read_open_session(const std::filesystem::path& log_dir, OpenSession& sessio
         const size_t separator = line.find('=');
         if (separator == std::string::npos) continue;
         const std::string key = line.substr(0, separator);
-        const std::string value = line.substr(separator + 1);
+        std::string value = line.substr(separator + 1);
+        if (!value.empty() && value.back() == '\r') value.pop_back();
         if (key == "started_unix") {
             read.started = static_cast<std::time_t>(std::strtoll(value.c_str(), nullptr, 10));
         } else if (key == "engine_pid") {
@@ -132,7 +133,9 @@ bool read_open_session(const std::filesystem::path& log_dir, OpenSession& sessio
         } else if (key == "windows_ending") {
             read.windows_ending = value == "1";
         } else if (key == "taskbar") {
-            read.taskbar = static_cast<int>(std::strtol(value.c_str(), nullptr, 10));
+            // One digit: auto-hide (1) and always on top (2). Anything else is
+            // a damaged file, not a setting.
+            if (value.size() == 1 && value[0] >= '0' && value[0] <= '3') read.taskbar = value[0] - '0';
         }
     }
     session = read;
@@ -227,8 +230,14 @@ bool save_recent_session(const std::filesystem::path& log_dir, const OpenSession
     std::filesystem::directory_iterator it(recent, fs_error);
     if (!fs_error) {
         for (const auto& entry : it) {
+            std::error_code type_error;
+            if (!entry.is_directory(type_error)) continue;
             names.push_back(utf8_from_path(entry.path().filename()));
-            if (names.back().rfind(kPartialPrefix, 0) == 0) doomed.push_back(names.back());  // a save cut short
+            const std::string& found = names.back();
+            const std::string prefix = kPartialPrefix;
+            if (found.rfind(prefix, 0) == 0 && is_recent_session_name(found.substr(prefix.size()))) {
+                doomed.push_back(found);  // a save cut short
+            }
         }
     }
     const std::vector<std::string> old = recent_sessions_to_prune(names, kRecentSessionsKeep);
@@ -242,15 +251,30 @@ bool save_recent_session(const std::filesystem::path& log_dir, const OpenSession
 int taskbar_state_left_behind(SessionEnding ending, int before, int live, std::time_t last_sign, std::time_t now) {
     constexpr int kAutoHide = 1;
     constexpr std::time_t kDay = 24 * 60 * 60;
+    constexpr std::time_t kClockStep = 5 * 60;  // Windows corrects its clock now and then
     if (ending != SessionEnding::Vanished && ending != SessionEnding::WindowsEnded) return -1;
-    if (before < 0 || (before & kAutoHide) == 0 || (live & kAutoHide) != 0 || now - last_sign > kDay) return -1;
+    if (before < 0 || (before & kAutoHide) == 0 || (live & kAutoHide) != 0 || now - last_sign > kDay ||
+        last_sign - now > kClockStep) {
+        return -1;
+    }
     return before;
 }
 
-std::time_t last_sign_of_life(const std::filesystem::path& log_dir, const OpenSession& session) {
+int take_taskbar_state_left_behind(const std::filesystem::path& log_dir, bool (*engine_runs)(unsigned long pid),
+                                   int live, std::time_t now) {
+    OpenSession session;
+    if (!read_open_session(log_dir, session) || engine_runs(session.engine_pid)) return -1;
+    std::string detail;
+    const SessionEnding ending = ending_from_disk(log_dir, session, detail);
     EngineStatusFile status;
-    const bool has_status = read_status(log_dir, status);
-    return std::max(session.started, has_status ? static_cast<std::time_t>(status.updated_unix) : 0);
+    const std::time_t reported = read_status(log_dir, status) ? static_cast<std::time_t>(status.updated_unix) : 0;
+    const int state =
+        taskbar_state_left_behind(ending, session.taskbar, live, std::max(session.started, reported), now);
+    if (state >= 0) {
+        session.taskbar = -1;
+        write_open_session(log_dir, session);
+    }
+    return state;
 }
 
 SessionEnding ending_from_disk(const std::filesystem::path& log_dir, const OpenSession& session,

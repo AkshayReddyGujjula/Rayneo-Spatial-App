@@ -235,6 +235,27 @@ void test_policy() {
         check(!rested && rest.level() == 1.0f, "switched off: never rests");
     }
     {
+        gt::OldPictures old;
+        check(!old.hidden(0, 1.0), "nothing is hidden before a rest");
+        old.wake(100.0);
+        check(old.hidden(0, 100.0) && old.hidden(1, 100.0) && old.hidden(2, 100.0),
+              "after a rest no screen shows its old picture");
+        old.updated(0);
+        old.unchanged(1);
+        old.capture_restarted(2);
+        old.unchanged(2);
+        check(!old.hidden(0, 100.01) && !old.hidden(1, 100.01),
+              "a new picture, or none because nothing changed, shows the screen");
+        check(old.hidden(2, 100.01), "a capture that started again has to deliver a picture first");
+        old.updated(2);
+        check(!old.hidden(2, 100.02), "then its screen is back");
+        old.capture_restarted(2);
+        check(!old.hidden(2, 100.03), "a restart in normal use hides nothing");
+        old.wake(200.0);
+        old.capture_restarted(0);
+        check(old.hidden(0, 201.9) && !old.hidden(0, 202.0), "a capture that never delivers hides it for 2 s at most");
+    }
+    {
         // Picked up in the middle of the fade: back up from where it was.
         gt::RestMode rest;
         rest.update(0.0, true, 500.0);

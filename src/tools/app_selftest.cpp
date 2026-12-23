@@ -1335,6 +1335,9 @@ void test_recent_sessions(const std::filesystem::path& directory) {
                   gt::taskbar_state_left_behind(E::Failed, 1, 0, before, now) == -1 &&
                   gt::taskbar_state_left_behind(E::Vanished, 1, 0, now - 2 * 86400, now) == -1,
               "a session that ended properly, or days ago, does not change the taskbar");
+        check(gt::taskbar_state_left_behind(E::Vanished, 1, 0, now + 30, now) == 1 &&
+                  gt::taskbar_state_left_behind(E::Vanished, 1, 0, now + 86400, now) == -1,
+              "a last sign from the future proves nothing");
     }
     // Killed from outside, engine and controller at once: the marker and the
     // last status are all that is left.
@@ -1354,6 +1357,19 @@ void test_recent_sessions(const std::filesystem::path& directory) {
     gt::OpenSession marker;
     check(gt::read_open_session(log_dir, marker) && marker.taskbar == 1 && marker.engine_pid == 4242,
           "the marker remembers the taskbar setting from before the session");
+    const std::time_t later = started + 600;
+    check(gt::take_taskbar_state_left_behind(log_dir, engine_still_runs, 0, later) == -1 &&
+              gt::take_taskbar_state_left_behind(log_dir, engine_gone, 0, later) == 1 &&
+              gt::take_taskbar_state_left_behind(log_dir, engine_gone, 0, later) == -1,
+          "it is handed back once the engine is gone, once, before any log is saved");
+    for (const char* value : {"1junk", "", "7", "-1", "99999999999"}) {
+        gt::OpenSession damaged;
+        check(write_text(log_dir / gt::kSessionOpenMarker,
+                         "started_unix=" + std::to_string(started) + "\ntaskbar=" + value + "\n") &&
+                  gt::read_open_session(log_dir, damaged) && damaged.taskbar == -1 && damaged.started == started,
+              ("a damaged setting is no setting: \"" + std::string(value) + "\"").c_str());
+    }
+    check(gt::write_open_session(log_dir, open), "a running session written");
     check(!gt::file_unfinished_session(log_dir, engine_still_runs, ending, name, error) &&
               std::filesystem::exists(log_dir / gt::kSessionOpenMarker, fs_error),
           "a session whose engine still runs is left alone");
@@ -1410,8 +1426,9 @@ void test_recent_sessions(const std::filesystem::path& directory) {
     long_log += "last line\n";
     check(write_text(log_dir / "engine.log", long_log) && write_text(log_dir / "engine-status.txt", "state=stopped\n") &&
               std::filesystem::create_directories(recent / "my notes", fs_error) &&
+              std::filesystem::create_directories(recent / ".partial-notes", fs_error) &&
               std::filesystem::create_directories(recent / ".partial-2026-01-01_00-00-00_normal", fs_error),
-          "a long session, a folder of the user's and an interrupted copy written");
+          "a long session, two folders of the user's and an interrupted copy written");
     for (int i = 1; i <= 6; ++i) {
         open.started = started + i * 3600;
         check(gt::save_recent_session(log_dir, open, i % 2 == 0 ? gt::SessionEnding::Failed : gt::SessionEnding::Normal,
@@ -1419,7 +1436,8 @@ void test_recent_sessions(const std::filesystem::path& directory) {
               "session saved");
     }
     const std::vector<std::string> kept = archive_listing(recent);
-    check(kept.size() == 6 && kept.back() == "my notes" && gt::is_recent_session_name(kept[0]) && kept[4] == name,
+    check(kept.size() == 7 && kept.front() == ".partial-notes" && kept.back() == "my notes" &&
+              gt::is_recent_session_name(kept[1]) && kept[5] == name,
           "the newest five stay, and folders that are not ours");
     const std::string shortened = read_text(recent / name / "engine.log");
     check(shortened.rfind("first line\n", 0) == 0 && shortened.find("KB in the middle") != std::string::npos &&
@@ -1838,12 +1856,6 @@ void test_view_comfort(const std::filesystem::path& directory) {
     check(warm.r == 1.0f && warm.g < 1.0f && warm.b < warm.g && warm.b > 0.2f,
           "full tint keeps red, cuts green a little and blue most");
     check(gt::comfort_tint(defaults).b == 1.0f, "tint off is neutral whatever its strength");
-    const std::vector<std::pair<float, float>> triple = {{-45.0f, 0.0f}, {0.0f, 0.0f}, {45.0f, 0.0f}};
-    check(gt::comfort_focused_screen(triple, 40.0f, 5.0f) == 2 &&
-              gt::comfort_focused_screen(triple, -3.0f, -10.0f) == 1 &&
-              gt::comfort_focused_screen(triple, -30.0f, 0.0f) == 0 &&
-              gt::comfort_focused_screen({}, 0.0f, 0.0f) == -1,
-          "focused screen is the nearest centre");
     check(gt::comfort_target_brightness(focus, 0, 1) == 0.25f &&
               gt::comfort_target_brightness(focus, 1, 1) == 1.0f &&
               gt::comfort_target_brightness(focus, 0, -1) == 1.0f,

@@ -7,7 +7,7 @@ running programs, not with a session on the glasses. "Live" marks what still has
 
 | What | Before | After | Printed by |
 |---|---:|---:|---|
-| End of the display takeover to head tracking | 5.76 s | 2.76 s | `imu_start_selftest` |
+| End of the display takeover to head tracking | 5.76 s | 3.8 s | `imu_start_selftest` |
 | Looking after the displays, per look | 3.0 ms | 0.23 ms | `loop_bench` |
 | Same, CPU cycles, virtual displays on | 6-17 million | 0.2-0.3 million | probe |
 | Sharper text at 50%, GPU per 1080p frame | 0.429 ms | 0.381 ms | probe, 579 paired frames |
@@ -18,9 +18,9 @@ running programs, not with a session on the glasses. "Live" marks what still has
 **Sensor and displays start together.** The takeover takes about 12 s and the sensor needs 4 s after its stream
 starts. They used to run one after the other. Now the stream starts before the takeover
 (`ImuSource::hold_startup`); its samples are counted, not used. Afterwards the estimator starts as always, with
-the warm-up shortened by the time served. One second always remains, so "Hold your head still" still comes with
+the warm-up shortened by the time served. Two seconds always remain, so "Hold your head still" still comes with
 notice. Every sample the estimator gets is consecutive, and the pose is bit-identical to the estimator alone on
-those samples. `imu_raw.csv` starts at the release: replay it with `imu_replay --warmup 1`. Preview mode and a
+those samples. `imu_raw.csv` starts at the release: replay it with `imu_replay --warmup 2`. Preview mode and a
 reconnect in the middle of a session keep the 4 s.
 
 **Display checks.** Finding a display by its monitor id lists everything Windows knows about displays. The
@@ -51,6 +51,6 @@ about 16 million (roughly 9% of the engine), and delay the first change on it by
 
 ## Live
 
-- `logs/engine.log`: `startup phase: hold_still` about 1 s after the first frame (was 4.2 s), `tracking` about 3 s
+- `logs/engine.log`: `startup phase: hold_still` about 2 s after the first frame (was 4.2 s), `tracking` about 4 s
   (was 6.0 s).
 - Per-thread cycles: the background thread well below 10 million/s in the first 30 s (was 40-77).

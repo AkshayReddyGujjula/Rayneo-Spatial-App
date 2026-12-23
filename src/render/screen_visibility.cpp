@@ -78,13 +78,30 @@ bool screen_in_view(const std::array<ScreenGeometryVertex, 6>& quad, const Quat&
     return true;
 }
 
-int looked_at_screen(int nearest, int zoomed,
-                     std::span<const std::array<ScreenGeometryVertex, 6>> quads, const Quat& head,
-                     const CameraSigns& signs) {
-    if (zoomed < 0 || static_cast<size_t>(zoomed) >= quads.size()) return nearest;
+int looked_at_screen(int zoomed, std::span<const std::array<ScreenGeometryVertex, 6>> quads,
+                     const Quat& head, const CameraSigns& signs) {
     constexpr ViewCone kStraightAhead{1e-4f, 1e-4f};
-    return screen_in_view(quads[static_cast<size_t>(zoomed)], head, signs, kStraightAhead) ? zoomed
-                                                                                          : nearest;
+    if (zoomed >= 0 && static_cast<size_t>(zoomed) < quads.size() &&
+        screen_in_view(quads[static_cast<size_t>(zoomed)], head, signs, kStraightAhead)) {
+        return zoomed;
+    }
+    DirectX::XMFLOAT4X4 view;
+    DirectX::XMStoreFloat4x4(&view, camera_view_matrix(head, signs));
+    int nearest = -1;
+    float best = -2.0f;
+    for (size_t i = 0; i < quads.size(); ++i) {
+        // Twice the centre: bottom left plus top right (see make_screen_quad).
+        const float x = quads[i][0].x + quads[i][2].x;
+        const float y = quads[i][0].y + quads[i][2].y;
+        const float z = quads[i][0].z + quads[i][2].z;
+        const float ahead = x * view._13 + y * view._23 + z * view._33;
+        const float cosine = ahead / std::sqrt(x * x + y * y + z * z);
+        if (cosine > best) {
+            best = cosine;
+            nearest = static_cast<int>(i);
+        }
+    }
+    return nearest;
 }
 
 }  // namespace gt

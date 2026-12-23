@@ -1834,6 +1834,7 @@ int wmain(int argc, wchar_t** argv) {
     uint64_t frames = 0;
     uint64_t frames_at_stat = 0;
     double next_stat = 1.0;
+    double last_stat = 0.0;
     const gt::CameraSigns signs;
 
     std::error_code layout_time_error;
@@ -2001,9 +2002,6 @@ int wmain(int argc, wchar_t** argv) {
     double prev_elapsed = -1.0;
     // Late-pose telemetry (1 Hz line): how old the frame-start pose would
     // have been at render time, and how far the view moved in that interval.
-    // Reused every frame for the focus-dimming screen search (no per-frame
-    // allocation once it has grown to the layout size).
-    std::vector<std::pair<float, float>> screen_centres;
     double late_gap_ms_sum = 0.0;
     double late_diff_deg_sum = 0.0;
     int late_samples = 0;
@@ -2133,6 +2131,7 @@ int wmain(int argc, wchar_t** argv) {
     gt::set_deadline_thread(true);
     gt::CapturedDesktop captured;  // reused: keeps its cursor buffer
     gt::RestMode rest;
+    gt::OldPictures old_pictures;
     constexpr DWORD kRestTickMs = 250;  // keeps the once-a-second status fresh
     const auto step_done = [&](gt::LoopStep step) {
         stutter.done(step, std::chrono::duration<double>(SteadyClock::now() - start).count());
@@ -2174,7 +2173,10 @@ int wmain(int argc, wchar_t** argv) {
             // Every screen is captured again in this very frame, and the view
             // starts at the pose of now instead of gliding there.
             std::fill(capture_states.begin(), capture_states.end(), gt::CaptureTier{});
-            if (was_dark) state.view_smoother.reset();
+            if (was_dark) {
+                state.view_smoother.reset();
+                old_pictures.wake(elapsed);
+            }
             std::printf("[%.1fs] rest: awake after %.0f s (%s)\n", elapsed, rest.rested_s(),
                         rest.wake_reason());
         } else if (rest_event == gt::RestMode::Event::Resting) {
@@ -2439,10 +2441,21 @@ int wmain(int argc, wchar_t** argv) {
                                 layout.screens[screen_index].id.c_str(), capture_error.c_str());
                     next_capture_error_log = elapsed + 1.0;
                 }
+                old_pictures.capture_restarted(screen_index);
+                continue;
+            }
+            if (result == gt::CapturePollResult::Reinitialized) {
+                old_pictures.capture_restarted(screen_index);
                 continue;
             }
             if (result != gt::CapturePollResult::Frame) {
+                old_pictures.unchanged(screen_index);
                 continue;
+            }
+            if (captured.desktop_updated || captured.protected_content_masked) {
+                old_pictures.updated(screen_index);
+            } else {
+                old_pictures.unchanged(screen_index);
             }
             if (captured.protected_content_masked) {
                 // The driver masks protected content to black; blank the screen
@@ -2554,14 +2567,7 @@ int wmain(int argc, wchar_t** argv) {
         {
             const float comfort_dt =
                 (prev_elapsed < 0.0) ? (1.0f / 60.0f) : static_cast<float>(elapsed - prev_elapsed);
-            const gt::Euler view = gt::camera_applied_euler(head, signs);
-            screen_centres.clear();
-            for (const gt::ScreenLayout& screen : layout.screens) {
-                screen_centres.emplace_back(screen.yaw_deg, screen.pitch_deg);
-            }
-            const int focused = gt::looked_at_screen(
-                gt::comfort_focused_screen(screen_centres, view.yaw_deg, view.pitch_deg),
-                zoom.screen(), screen_quads, head, signs);
+            const int focused = gt::looked_at_screen(zoom.screen(), screen_quads, head, signs);
             if (state.toggle_zoom) {
                 state.toggle_zoom = false;
                 zoom.toggle(focused);
@@ -2578,7 +2584,7 @@ int wmain(int argc, wchar_t** argv) {
             for (size_t i = 0; i < count; ++i) {
                 const float goal = gt::comfort_target_brightness(state.comfort, i, focused);
                 state.shown_brightness[i] = gt::comfort_fade(state.shown_brightness[i], goal, comfort_dt);
-                const float b = state.shown_brightness[i];
+                const float b = old_pictures.hidden(i, elapsed) ? 0.0f : state.shown_brightness[i];
                 renderer.set_screen_color(i, b * tint.r, b * tint.g, b * tint.b);
             }
         }
@@ -2654,7 +2660,7 @@ int wmain(int argc, wchar_t** argv) {
 
         if (elapsed >= next_stat) {
             const gt::Euler e = gt::camera_applied_euler(head, signs);
-            const double fps = static_cast<double>(frames - frames_at_stat) / (elapsed - (next_stat - 1.0));
+            const double fps = static_cast<double>(frames - frames_at_stat) / std::max(elapsed - last_stat, 1e-3);
             if (opt.no_imu) {
                 std::printf("[%.0fs] fps=%.1f  no-imu\n", elapsed, fps);
             } else {
@@ -2723,7 +2729,8 @@ int wmain(int argc, wchar_t** argv) {
                 g_status.phase_progress = imu.start_progress();
             }
             publish_status_async(housekeeper, g_status);
-            next_stat += 1.0;
+            last_stat = elapsed;
+            next_stat = gt::next_due_s(next_stat, 1.0, elapsed);
         }
     }
     // The display restore below is long, ordered work: back to normal

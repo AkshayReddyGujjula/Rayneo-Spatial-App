@@ -23,8 +23,8 @@ Delaying the compass sample by 35 ms was tried and dropped: it cleans up the rea
 ## What changed
 
 - While the lock is active, its integral goes into the gyro bias along the vertical (one owner of steady error).
-  Rest adaptation, the slow escape and its rollback keep the other two axes. After 30 s without a lock, rest adaptation
-  gets the vertical back.
+  Rest adaptation, the slow escape and its rollback keep the other two axes. After 30 s without a
+  usable compass heading (disturbed, silent or too weak), rest adaptation gets the vertical back.
 - The lock starts quick (time constant 4 s) and settles to 20 s after about two minutes (it was 10 s throughout).
   Returning to the remembered reference makes the heading part quick again, not the bias part.
 - Once locked for 8 s, a startup reseed may move the vertical bias only as far as the lock's lag supports, and a revert

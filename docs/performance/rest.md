@@ -43,7 +43,7 @@ then switch it off and keep the log.
   picture fades out in 1.5 s.
 - **Wake:** movement above 4 deg/s or 0.5 m/s2 (10 ms averages), or movement like a pulse for three windows in
   a row, or any of the app's hotkeys, or anything changed in the controller, or a changed layout file, or a
-  lost sensor.
+  sensor that has measured nothing new for half a second (unplugged, stalled or sending garbage).
 - **Keyboard and mouse only delay a rest.** The laptop panel is off while the workspace runs, so somebody may
   be looking at the glasses on the table. They do not end a rest: a mouse on a shaking table reports movement,
   and that would light the picture all night.
@@ -51,8 +51,9 @@ then switch it off and keep the log.
 - The sensor thread, the pose estimator, the heading lock and the virtual displays are untouched. `imu_bench`
   prints the same pose hash before and after (`cd162b9c9acef897` with `--samples 600000 --mag`).
 
-On waking, all screens are captured again in the first frame and the picture appears from the second one, so an
-old desktop image is never shown. The view starts at the current pose instead of gliding there.
+On waking, all screens are captured again in the first frame and the picture appears from the second one. A
+screen whose capture had to start again stays dark until its first new picture, for 2 s at most. So an old
+desktop image is never shown. The view starts at the current pose instead of gliding there.
 
 ## Timing (replayed or simulated, not measured on the glasses)
 

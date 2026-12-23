@@ -834,7 +834,7 @@ void MagHeadingLock::reset() {
     bias_taught_degs_ = 0.0f;
     locked_age_s_ = 0.0f;
     settle_age_s_ = 0.0f;
-    unlocked_s_ = 0.0f;
+    silent_s_ = 0.0f;
     was_locked_ = false;
     field_ut_ = 0.0f;
     dip_deg_ = 0.0f;
@@ -892,6 +892,7 @@ void MagHeadingLock::note_recenter() {
 
 float MagHeadingLock::update(const Vec3& b, bool fresh, float head_rate_degs, float dt) {
     since_fresh_s_ += dt;
+    silent_s_ += dt;
     if (fresh) {
         const float horizontal = std::sqrt(b.x * b.x + b.y * b.y);
         field_ut_ = std::sqrt(horizontal * horizontal + b.z * b.z);
@@ -921,6 +922,7 @@ float MagHeadingLock::update(const Vec3& b, bool fresh, float head_rate_degs, fl
             error_deg_ = wrap_pi(heading - ref_heading_rad_) * kDegPerRad;
             error_mean_deg_ = error_deg_;
             have_error_ = usable;
+            silent_s_ = 0.0f;
             // The bias is still known, the heading is not: only the proportional
             // schedule starts again.
             settle_age_s_ = 0.0f;
@@ -940,6 +942,7 @@ float MagHeadingLock::update(const Vec3& b, bool fresh, float head_rate_degs, fl
                     ref_field_ut_ = acq_field_ / static_cast<float>(acq_n_);
                     ref_dip_deg_ = acq_dip_ / static_cast<float>(acq_n_);
                     state_ = State::locked;
+                    silent_s_ = 0.0f;
                     rejected_s_ = 0.0f;
                     integral_degs_ = 0.0f;
                     error_mean_deg_ = 0.0f;
@@ -954,10 +957,12 @@ float MagHeadingLock::update(const Vec3& b, bool fresh, float head_rate_degs, fl
                 std::fabs(dip_deg_ - ref_dip_deg_) <= cfg_.dip_tolerance_deg;
             const float err = wrap_pi(heading - ref_heading_rad_) * kDegPerRad;
             if (usable && field_ok && std::fabs(err) <= cfg_.max_plausible_error_deg) {
-                // Back from a disturbance the old mean says nothing.
+                // Back from a disturbance, or after a silence, the old mean
+                // says nothing.
                 const float blend =
-                    state_ == State::locked ? std::min(1.0f, sample_dt / kErrorMeanTauS) : 1.0f;
+                    state_ == State::locked ? std::min(1.0f, silent_s_ / kErrorMeanTauS) : 1.0f;
                 state_ = State::locked;
+                silent_s_ = 0.0f;
                 rejected_s_ = 0.0f;
                 home_match_s_ = 0.0f;
                 error_deg_ = err;
@@ -1020,11 +1025,11 @@ float MagHeadingLock::update(const Vec3& b, bool fresh, float head_rate_degs, fl
 
     if (state_ == State::locked) {
         was_locked_ = true;
-        unlocked_s_ = 0.0f;
         locked_age_s_ += dt;
         settle_age_s_ += dt;
-    } else {
-        unlocked_s_ += dt;
+        if (silent_s_ > cfg_.error_valid_s) {
+            have_error_ = false;
+        }
     }
 
     // While the hard-iron tracker confirms a field step the field is suspect:

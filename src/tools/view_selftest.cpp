@@ -1217,11 +1217,56 @@ void run_zoom_checks(const gt::Layout& layout, const gt::CameraSigns& signs) {
           "a zoomed screen counts as in view where only its grown edge shows");
     const gt::Quat at_grown_edge = head_from_applied_euler(18.0f, 0.0f, 0.0f);
     const gt::Quat straight = head_from_applied_euler(0.0f, 0.0f, 0.0f);
-    check(gt::looked_at_screen(1, -1, plain, at_grown_edge, signs) == 1 &&
-              gt::looked_at_screen(1, 2, near_right, at_grown_edge, signs) == 2 &&
-              gt::looked_at_screen(1, 2, near_right, straight, signs) == 1 &&
-              gt::looked_at_screen(1, 7, near_right, straight, signs) == 1,
+    const gt::Quat at_right = head_from_applied_euler(40.0f, 5.0f, 0.0f);
+    check(gt::looked_at_screen(-1, plain, at_grown_edge, signs) == 1 &&
+              gt::looked_at_screen(2, near_right, at_grown_edge, signs) == 2 &&
+              gt::looked_at_screen(2, near_right, straight, signs) == 1 &&
+              gt::looked_at_screen(7, near_right, straight, signs) == 1,
           "a zoomed screen is the looked-at one wherever it covers the middle of the view");
+    check(gt::looked_at_screen(-1, plain, at_right, signs) == 2 &&
+              gt::looked_at_screen(-1, plain, head_from_applied_euler(-30.0f, 0.0f, 0.0f), signs) == 0 &&
+              gt::looked_at_screen(-1, {}, straight, signs) == -1,
+          "without a zoom it is the one with the nearest centre");
+
+    // Screens above and below the centre. Head X points right, so a positive
+    // turn about it looks up; a tilted head must not change the answer.
+    std::vector<std::array<gt::ScreenGeometryVertex, 6>> stacked;
+    for (const float pitch : {0.0f, 25.0f, -25.0f}) {
+        gt::ScreenLayout screen = layout.screens[1];
+        screen.yaw_deg = 0.0f;
+        screen.pitch_deg = pitch;
+        stacked.push_back(gt::make_screen_quad(screen));
+    }
+    bool right_one = true;
+    for (const float tilt : {0.0f, 30.0f, -30.0f}) {
+        const gt::Quat roll = quat_axis(0.0f, 1.0f, 0.0f, tilt);
+        const auto looks_at = [&](float up_deg) {
+            return gt::looked_at_screen(-1, stacked, quat_mul(quat_axis(1.0f, 0.0f, 0.0f, up_deg), roll), signs);
+        };
+        right_one = right_one && looks_at(22.0f) == 1 && looks_at(-22.0f) == 2 && looks_at(4.0f) == 0;
+    }
+    check(right_one, "looking up finds the screen above, looking down the one below");
+}
+
+void run_next_due_checks() {
+    std::printf("\n== once a second, also after the PC slept ==\n");
+    double due = 1.0;
+    int turns = 0;
+    for (double now = 0.0; now < 10.0; now += 1.0 / 120.0) {
+        if (now < due) continue;
+        due = gt::next_due_s(due, 1.0, now);
+        ++turns;
+    }
+    check(turns == 9 && std::fabs(due - 10.0) < 1e-9, "whole intervals, no drift");
+    const double woke = 3 * 3600.0;
+    turns = 0;
+    for (double now = woke; now < woke + 2.5; now += 1.0 / 120.0) {
+        if (now < due) continue;
+        due = gt::next_due_s(due, 1.0, now);
+        ++turns;
+    }
+    std::printf("  %d turns in the 2.5 s after 3 hours of sleep\n", turns);
+    check(turns == 3, "missed seconds are not caught up on");
 }
 
 int main(int argc, char** argv) {
@@ -1413,6 +1458,7 @@ int main(int argc, char** argv) {
     run_capture_state_checks();
     run_frame_loop_checks(layout, signs, out_dir);
     run_zoom_checks(layout, signs);
+    run_next_due_checks();
 
     std::printf("\nview_selftest: %s (%d failures)\n", g_failures == 0 ? "PASS" : "FAIL", g_failures);
     return g_failures == 0 ? 0 : 1;

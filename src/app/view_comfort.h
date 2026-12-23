@@ -71,11 +71,6 @@ Rgb night_tint_rgb(int pct);
 // The tint the renderer applies when night tint is enabled, else neutral.
 Rgb comfort_tint(const ViewComfort& comfort);
 
-// Index of the screen whose centre is nearest the view direction, by angular
-// distance on the sphere; -1 when there are no screens.
-int comfort_focused_screen(const std::vector<std::pair<float, float>>& screen_yaw_pitch_deg,
-                           float view_yaw_deg, float view_pitch_deg);
-
 // Steady-state brightness (0..1) for a screen. Focus mode with no focused
 // screen (focused_index < 0) keeps every screen bright.
 float comfort_target_brightness(const ViewComfort& comfort, size_t screen_index,

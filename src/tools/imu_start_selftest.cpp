@@ -81,7 +81,7 @@ void run_case(const char* label, double held_s, float expected_warmup_s, double 
         source.start();
         if (release > 0) {
             check(deliver_until(release), "the sensor streams while held");
-            const double shown = std::min(held_s, 3.0) / 4.0;
+            const double shown = std::min(held_s, 2.0) / 4.0;
             check(!source.has_pose() && !source.calibrated() &&
                       source.start_phase() == gt::ImuStartPhase::warmup &&
                       std::fabs(source.start_progress() - shown) < 0.01,
@@ -109,13 +109,54 @@ void run_case(const char* label, double held_s, float expected_warmup_s, double 
     std::filesystem::remove(log, ignored);
 }
 
+// Waits up to `seconds` for `done`; returns how long it took, or -1.
+template <typename Done>
+double wait_for(double seconds, Done&& done) {
+    const auto from = std::chrono::steady_clock::now();
+    for (;;) {
+        const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count();
+        if (done()) return took;
+        if (took > seconds) return -1.0;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+}
+
+// Glasses at rest on a table keep the picture dark. A sensor that stops
+// measuring must not: nobody could wake them by picking them up.
+void run_stall(const char* label, Stall stall) {
+    std::printf("\n== on the table, then %s ==\n", label);
+    g_delivered = 0;
+    g_target = 0;
+    g_stall = Stall::silent;
+    std::atomic<int> picked_up{0};
+    gt::ImuSource source;
+    source.set_sensor_to_head({1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f});
+    source.set_picked_up_callback([&] { ++picked_up; });
+    source.start();
+    check(deliver_until(static_cast<uint64_t>(70.0 * kRateHz)) && source.on_table() && source.has_pose(),
+          "70 s untouched: on the table");
+    const int opened = g_opened.load();
+    g_stall = stall;
+    const double woke = wait_for(4.0, [&] { return !source.on_table() && picked_up.load() == 1; });
+    const double again = wait_for(4.0, [&] { return g_opened.load() > opened; });
+    std::printf("  awake after %.2f s, reconnected %.2f s later\n", woke, again);
+    check(woke >= 0.0 && woke < 1.0, "the engine is woken within a second");
+    check(again >= 0.0 && woke + again < 3.5, "and the sensor is connected again");
+    source.stop();
+    g_stall = Stall::silent;
+}
+
 }  // namespace
 
 int main() {
     make_reports();
     run_case("not held", 0.0, 4.0f, 6.0);
-    run_case("held for 8 s, like a takeover", 8.0, 1.0f, 3.0);
+    run_case("held for 8 s, like a takeover", 8.0, 2.0f, 4.0);
     run_case("released after 1.5 s", 1.5, 4.0f - 713.0f / 476.0f, 4.5);
+    make_reports(true);
+    run_stall("silence", Stall::silent);
+    run_stall("the same report again and again", Stall::repeats);
+    run_stall("garbage", Stall::garbage);
     std::printf("imu_start_selftest: %s (%d failures)\n", g_failures == 0 ? "PASS" : "FAIL", g_failures);
     return g_failures == 0 ? 0 : 1;
 }

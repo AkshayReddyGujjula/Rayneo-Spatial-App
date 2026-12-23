@@ -407,7 +407,7 @@ int main(int argc, char** argv) {
         } else if (!std::strcmp(a, "--cal-window") && i + 1 < argc) {
             cal_window = static_cast<float>(std::atof(argv[++i]));
         } else if (std::strcmp(a, "--warmup") == 0 && i + 1 < argc) {
-            // The engine's workspace starts use 1 (ImuSource::hold_startup).
+            // The engine's workspace starts use 2 (ImuSource::hold_startup).
             warmup = static_cast<float>(std::atof(argv[++i]));
         } else if (!std::strcmp(a, "--episode") && i + 1 < argc) {
             episode_min_s = static_cast<float>(std::atof(argv[++i]));

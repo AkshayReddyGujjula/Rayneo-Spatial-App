@@ -336,6 +336,9 @@ public:
         // An error this large while the field passes every gate means the
         // reference is stale; re-acquire rather than slide.
         float max_plausible_error_deg = 25.0f;
+        // The last error is applied between two readings, but not for longer
+        // than this: afterwards it says nothing about the heading of now.
+        float error_valid_s = 1.0f;
         // Diagnostic: measure the heading error but apply no correction.
         bool observe_only = false;
         // Online hard-iron tracking (see MagHardIronTracker).
@@ -388,8 +391,10 @@ public:
         bias_step_degs_ = 0.0f;
         return step;
     }
-    // Seconds since the lock was last locked (0 while locked).
-    float unlocked_s() const { return unlocked_s_; }
+    // Seconds since the compass last gave a heading the lock could use: about 0
+    // while it works, growing while it is disturbed, repeats one reading or
+    // sees too little horizontal field.
+    float silent_s() const { return silent_s_; }
     // Total time locked since reset().
     float locked_age_s() const { return locked_age_s_; }
     // The rate error (deg/s about earth Z) that would leave the lag the lock
@@ -447,7 +452,7 @@ private:
     float bias_taught_degs_ = 0.0f;
     float locked_age_s_ = 0.0f;   // schedule of the integral (what is known of the bias)
     float settle_age_s_ = 0.0f;   // schedule of the proportional term (heading)
-    float unlocked_s_ = 0.0f;
+    float silent_s_ = 0.0f;
     bool was_locked_ = false;
     float field_ut_ = 0.0f;
     float dip_deg_ = 0.0f;

@@ -49,7 +49,7 @@ public:
     // served; kWarmupAfterHoldS of it always remains, so that "hold still" never
     // comes without notice. No effect once a connection's estimator has started.
     void hold_startup(bool held) { startup_held_.store(held, std::memory_order_relaxed); }
-    static constexpr float kWarmupAfterHoldS = 1.0f;
+    static constexpr float kWarmupAfterHoldS = 2.0f;
 
     bool has_pose() const { return has_pose_.load(std::memory_order_relaxed); }
     Quat orientation() const;

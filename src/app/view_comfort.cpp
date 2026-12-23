@@ -112,25 +112,6 @@ Rgb comfort_tint(const ViewComfort& comfort) {
     return comfort.night_tint ? night_tint_rgb(comfort.night_tint_pct) : Rgb{};
 }
 
-int comfort_focused_screen(const std::vector<std::pair<float, float>>& screen_yaw_pitch_deg,
-                           float view_yaw_deg, float view_pitch_deg) {
-    int best = -1;
-    float best_cos = -2.0f;
-    const float vy = view_yaw_deg * kDegToRad;
-    const float vp = view_pitch_deg * kDegToRad;
-    for (size_t i = 0; i < screen_yaw_pitch_deg.size(); ++i) {
-        const float sy = screen_yaw_pitch_deg[i].first * kDegToRad;
-        const float sp = screen_yaw_pitch_deg[i].second * kDegToRad;
-        // Cosine of the angle between two directions given as yaw/pitch.
-        const float c = std::sin(vp) * std::sin(sp) + std::cos(vp) * std::cos(sp) * std::cos(vy - sy);
-        if (c > best_cos) {
-            best_cos = c;
-            best = static_cast<int>(i);
-        }
-    }
-    return best;
-}
-
 float comfort_target_brightness(const ViewComfort& comfort, size_t screen_index,
                                 int focused_index) {
     switch (comfort.dim_mode) {
