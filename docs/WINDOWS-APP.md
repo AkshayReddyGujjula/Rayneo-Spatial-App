@@ -176,6 +176,8 @@ Hold `Ctrl+Shift+Z` to see all of them in the glasses: a panel in the middle of 
 there while you turn your head and goes away when you let go of any of the three keys. A shortcut that
 another program already owns is dimmed there and marked "used by another app". While the workspace
 runs, other apps do not receive `Ctrl+Shift+Z` (many use it for redo; `Ctrl+Y` usually does the same).
+While a program that runs as administrator has the focus, Windows hides the keyboard state from the engine and
+the panel does not appear.
 The list itself lives in `src/app/shortcuts.h`; the engine, the panel and the Settings page share it.
 
 ### View comfort

@@ -15,12 +15,14 @@ namespace gt {
 bool shortcut_keys_down(HotkeyId id) {
     const auto down = [](UINT key) { return (GetAsyncKeyState(static_cast<int>(key)) & 0x8000) != 0; };
     for (const Shortcut& shortcut : kShortcuts) {
-        if (shortcut.id != id) continue;
-        return down(shortcut.key) && ((shortcut.modifiers & MOD_CONTROL) == 0 || down(VK_CONTROL)) &&
-               ((shortcut.modifiers & MOD_SHIFT) == 0 || down(VK_SHIFT)) &&
-               ((shortcut.modifiers & MOD_ALT) == 0 || down(VK_MENU));
+        if (shortcut.id == id) return shortcut_held(shortcut, down);
     }
     return false;
+}
+
+void ShortcutOverlay::hide(Renderer& renderer) {
+    hold_.cancel();
+    renderer.set_panel_look(0.0f, 1.0f, 1.0f, 1.0f);
 }
 
 void ShortcutOverlay::update(double now_s, bool keys_down, const Rgb& tint, Renderer& renderer,
@@ -28,8 +30,7 @@ void ShortcutOverlay::update(double now_s, bool keys_down, const Rgb& tint, Rend
     const bool built = build_ && build_->width == renderer.width() && build_->height == renderer.height();
     const bool done = built && build_->done.load(std::memory_order_acquire);
     if (done && !build_->panel) {  // it could not be made: said once, not tried again
-        hold_.cancel();
-        renderer.set_panel_look(0.0f, tint.r, tint.g, tint.b);
+        hide(renderer);
         return;
     }
     if (done) renderer.set_panel(build_->panel);

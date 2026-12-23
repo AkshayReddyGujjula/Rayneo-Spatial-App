@@ -2597,7 +2597,10 @@ int wmain(int argc, wchar_t** argv) {
         ++frames;
         renderer.set_output_level(rest.level());
         renderer.set_sharp_text(state.comfort.sharp_text, state.comfort.sharp_text_pct);
-        if (state.shortcut_overlay.active()) {
+        if (state.shortcut_overlay.active() && state.quit) {
+            // The last frame stays on the glasses while the displays are restored.
+            state.shortcut_overlay.hide(renderer);
+        } else if (state.shortcut_overlay.active()) {
             state.shortcut_overlay.update(elapsed, gt::shortcut_keys_down(kHotkeyShowShortcuts),
                                           gt::comfort_tint(state.comfort), renderer, housekeeper);
         }

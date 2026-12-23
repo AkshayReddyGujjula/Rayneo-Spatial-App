@@ -1,50 +1,58 @@
 # Sharing the graphics chip
 
-## The session that started this
+## What happened
 
-2026-12-23, worn, installed version 1.1.0. From second 78 to 255 the picture froze about four times a second,
-mostly for 50 ms (six refreshes at 120 Hz). While the head turned, that was one freeze every 12 degrees. Before
-and after it ran at 119 frames per second. The recording shows:
+While the wearer dictated with a speech program (Murmur), the picture in the glasses froze four to five times a
+second for 40 to 60 ms. Turning the head makes that visible. Two worn sessions on 2026-12-23 show it; in the
+second one the engine named the step that was held up: waiting for the display, 1191 times out of 1191.
 
-- The freezes began within 0.1 s of a dictation program (Murmur) having loaded its speech model, and came once
-  per decode: 514 groups of freezes for 501 decodes. 97% of the groups start with a gap of 5 to 7 refreshes.
-- They do not depend on head speed, on where the wearer looked, or on whether the program was typing. Turning
-  the head only makes them visible.
-- The sensor thread was never late (5 ms at most), so the processor was not the bottleneck. The desktop copies
-  took 0.2 ms. The render loop was therefore waiting for the graphics chip or the display.
+## Cause
 
-## Not reproduced
+- A frame needs about 0.5 ms on the graphics chip. In a freeze it **started** 35 to 50 ms late.
+- Only one program at a time may interrupt long graphics jobs of others: the one whose window is active.
+  Everybody else waits until the job ends. The speech model's jobs take about 47 ms each.
+- The glasses' picture is nearly always in the background: the active window is the one being typed into.
 
-The glasses lay on a table, every frame was drawn, and the longest gap was 35 ms in all of these:
+So it is not about one program. A small test window showed the same gaps on any display and with almost nothing
+to draw. Made the active window, it ran without a gap, and a test job in the background got the 50 ms instead.
+Copying and clearing are never delayed, only work on the shader cores.
 
-| Load beside the engine | Longest gap |
-|---|---:|
-| `gpu_load`: compute and 3D jobs of 50 to 90 ms | 10-28 ms |
-| Matrix products with the same GPU library (ggml, Vulkan) | 10-28 ms |
-| The same speech model, 2.5 and 4.5 s of speech every 360 ms, and without a pause | 22-32 ms |
-| Murmur's own worker transcribing a file (it uses its smaller model for files), also with 91% of memory in use | 26-35 ms |
-| Moving caption window, simulated typing, scrolling, video | 28 ms |
+An earlier version of this page said the freezes could not be reproduced. The model had been started from a test
+program, and its jobs could be interrupted. Murmur's own worker, started by a small driver with the same 3.5 s of
+speech every 360 ms, shows them at once.
 
-So the speech model alone is not the whole explanation. What was not tested is a live dictation while the
-glasses are worn. The engine log now names the step that was held up (waiting for the display, copying,
-drawing, handing over the picture, other work), so the next real session answers it.
+## Fix
 
-## Priority on the graphics chip
+`src/render/gpu_priority.*` puts the engine into the **realtime** graphics class
+(`D3DKMTSetProcessSchedulingPriorityClass`) when the renderer starts. It needs no administrator. The log says
+which class was granted:
 
-`IDXGIDevice::SetGPUThreadPriority(7)`, set once when the renderer starts; it needs no administrator. One run
-with the speech model working every 360 ms, ten seconds each, in this order:
+```
+graphics chip priority: realtime (hardware scheduling on)
+```
 
-| Priority | Late frames | Longest gap |
+Measured live, the class switched back and forth within one run:
+
+| Beside the engine | Class normal | Class realtime |
 |---|---:|---:|
-| 0 | 8 | 23 ms |
-| 7 | 0 | 10 ms |
-| 7, and the process in the "high" class | 0 | 10 ms |
-| 0 | 1 | 20 ms |
-| 7 | 0 | 10 ms |
-| 7, and "high" | 0 | 10 ms |
+| Murmur's speech worker | 83 to 87 fps, 7 to 8 freezes/s | **120 fps, no freeze**, at most one late frame per second (6 times) |
+| Heavy game (40 fps) as the active window | 40 fps, 19 freezes/s | **80 to 120 fps**, single freezes of 25 ms, mostly while the game starts (5 runs) |
+| Game and speech worker together | 20 fps, 17 freezes/s, up to 150 ms | **66 to 109 fps**, about 3 freezes/s, up to 33 ms (3 runs) |
 
-Three earlier runs point the same way (8 to 0, 5 to 0, 48 in 19 s to 13 in 15 s). The engine needs the chip for
-well under a millisecond per frame, so others lose next to nothing. The process class added nothing and is not used.
-**This is not shown to cure the freezes of that session**, because they could not be reproduced.
+- **Not enough:** the high class, `SetGPUThreadPriority(7)` alone (still set), the multimedia scheduler classes,
+  a third buffer.
+- **Others lose little:** the engine needs about 5% of the chip's time. The speech worker took 254 ms for a piece
+  of speech instead of 236 and kept the same pace (one run, switched five times).
+- **NVIDIA with hardware scheduling on:** the engine stops at the high class there, because realtime can hang
+  those drivers (known from streaming programs, not tested here). Freezes may remain on such a PC.
+- **Limit, a game on a virtual screen:** the engine copies that screen, and the copy waits until the game's own
+  picture is finished. This can cost one refresh per picture of the game (17 ms, not a freeze). Only a second
+  graphics device for the copying would avoid it.
+- **Limit:** a single drawing step that takes longer than a refresh cannot be interrupted. Games draw in
+  thousands of short steps.
 
-`gpu_load` (never shipped) keeps the chip busy on purpose: `gpu_load --queue compute|3d --ms 50 --period 135`.
+## Trying it again
+
+`gpu_load` (never shipped) keeps the chip busy: `gpu_load --queue compute|3d --ms 50 --period 135`. Its jobs can be
+interrupted, so it does **not** show these freezes. Use a real program with long jobs, keep another window active,
+and read the `late frames` lines in `engine.log`.

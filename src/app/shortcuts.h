@@ -72,6 +72,14 @@ inline constexpr Shortcut kShortcuts[] = {
      L"Close the workspace (same as Ctrl+Alt+Q)", ShortcutGroup::Workspace},
 };
 
+// Every key of it is down. down: whether one key is down right now.
+template <class KeyDown>
+bool shortcut_held(const Shortcut& shortcut, const KeyDown& down) {
+    return down(shortcut.key) && ((shortcut.modifiers & MOD_CONTROL) == 0 || down(VK_CONTROL)) &&
+           ((shortcut.modifiers & MOD_SHIFT) == 0 || down(VK_SHIFT)) &&
+           ((shortcut.modifiers & MOD_ALT) == 0 || down(VK_MENU));
+}
+
 // A set of shortcuts, one bit per id.
 using ShortcutSet = uint32_t;
 inline constexpr ShortcutSet shortcut_bit(HotkeyId id) { return ShortcutSet{1} << id; }

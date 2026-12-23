@@ -28,6 +28,8 @@ public:
     void set_refused(ShortcutSet refused) { refused_ = refused; }
     void press() { hold_.press(); }
     bool active() const { return hold_.active(); }
+    // At once, without a fade.
+    void hide(Renderer& renderer);
     // Once per frame while active(), before the frame is drawn.
     void update(double now_s, bool keys_down, const Rgb& tint, Renderer& renderer,
                 Housekeeper& housekeeper);

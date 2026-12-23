@@ -11,7 +11,7 @@ written before that, without glasses or GPU: their numbers come from tests and c
 | [gpu.md](gpu.md) | Partial capture copies, depth buffer, constants, picture comparison |
 | [refresh.md](refresh.md) | Virtual monitors and glasses at 120 Hz |
 | [stutter-report.md](stutter-report.md) | Late-frame counter, and who was busy on the graphics chip |
-| [shared-gpu.md](shared-gpu.md) | Freezes while another program uses the graphics chip: what is known, what is not, priority |
+| [shared-gpu.md](shared-gpu.md) | Freezes while another program uses the graphics chip: the cause, the realtime class, measurements |
 | [controller-imu.md](controller-imu.md) | Controller painting and sleep, IMU thread |
 | [rest.md](rest.md) | Picture off while the glasses lie on a table: detector, rules, estimate |
 | [heading-drift.md](heading-drift.md) | Why the centre screen drifted while worn, and what the compass owns now |

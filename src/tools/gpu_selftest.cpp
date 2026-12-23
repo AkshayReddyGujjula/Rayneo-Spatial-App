@@ -1782,6 +1782,11 @@ void test_shortcut_panel() {
     overlay.press();
     turn(true, white);
     check(turn(true, white), "shortcuts panel: the second time it is there at once");
+    for (int i = 0; i < 20; ++i) turn(true, white);
+    const bool was_shown = snap(r) != snap(plain);
+    overlay.hide(r);
+    check(was_shown && !overlay.active() && r.picture_changes(pose, 46.0f) && snap(r) == snap(plain),
+          "shortcuts panel: gone at once when the workspace closes, with the keys still down");
     keeper.stop();
 
     constexpr gt::ShortcutSet kAllRefused = ~gt::ShortcutSet{0};

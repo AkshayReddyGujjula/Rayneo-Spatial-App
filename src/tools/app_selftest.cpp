@@ -3100,6 +3100,24 @@ void test_shortcut_table() {
     check(texts, "shortcuts: every entry has its keys, a label, a description and a group");
     check(names_match, "shortcuts: the written keys are the registered ones");
     check(groups_together, "shortcuts: each group stands together");
+
+    bool held = true;
+    bool ends = true;
+    for (const gt::Shortcut& s : gt::kShortcuts) {
+        std::vector<UINT> keys{s.key};
+        if ((s.modifiers & MOD_CONTROL) != 0) keys.push_back(VK_CONTROL);
+        if ((s.modifiers & MOD_SHIFT) != 0) keys.push_back(VK_SHIFT);
+        if ((s.modifiers & MOD_ALT) != 0) keys.push_back(VK_MENU);
+        for (size_t up = 0; up <= keys.size(); ++up) {  // the last round: none is up
+            const bool now = gt::shortcut_held(s, [&](UINT key) {
+                const auto at = std::find(keys.begin(), keys.end(), key);
+                return at != keys.end() && static_cast<size_t>(at - keys.begin()) != up;
+            });
+            (up == keys.size() ? held : ends) &= now == (up == keys.size());
+        }
+    }
+    check(held, "shortcuts: held while all its keys are down");
+    check(ends, "shortcuts: any single key up ends the hold");
 }
 
 void test_hold_to_show() {
