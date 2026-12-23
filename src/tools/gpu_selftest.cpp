@@ -501,6 +501,7 @@ struct DesktopImage {
     ComPtr<ID3D11ShaderResourceView> original;  // on each renderer's own device
     ComPtr<ID3D11ShaderResourceView> reference;
     ComPtr<ID3D11ShaderResourceView> current;
+    ComPtr<ID3D11ShaderResourceView> shipping;
 };
 
 ComPtr<ID3D11ShaderResourceView> upload(ID3D11Device* device, const DesktopImage& image) {
@@ -546,21 +547,53 @@ struct Difference {
     }
 };
 
-// Three renderers get the same calls:
+// How far apart the two nearest screens are in the direction of a pixel,
+// relative to their distance. A pixel on a screen's outline counts both ways.
+double nearest_gap(const gt::Layout& layout, const gt::Quat& head, float fov, int px, int py,
+                   int width, int height) {
+    DirectX::XMFLOAT4X4 view;
+    DirectX::XMStoreFloat4x4(&view, gt::camera_view_matrix(head, gt::CameraSigns{}));
+    const double tan_x = std::tan(fov * 3.14159265358979 / 360.0);
+    const double tan_y = tan_x * height / width;
+    const double cx = ((px + 0.5) / width * 2.0 - 1.0) * tan_x;
+    const double cy = (1.0 - (py + 0.5) / height * 2.0) * tan_y;
+    // The view matrix is a pure rotation: its transpose turns the ray back.
+    const double x = cx * view._11 + cy * view._12 + view._13;
+    const double y = cx * view._21 + cy * view._22 + view._23;
+    const double z = cx * view._31 + cy * view._32 + view._33;
+    std::vector<double> hits;
+    for (const gt::ScreenLayout& s : layout.screens) {
+        const gt::ScreenPlane p = gt::screen_plane(gt::make_screen_quad(s));
+        const double along = p.x * x + p.y * y + p.z * z;
+        if (along <= 0.0) continue;
+        gt::ScreenLayout grown = s;  // include the outline pixels
+        grown.width_m *= 1.003f;
+        grown.height_m *= 1.003f;
+        if (quad_contains(gt::make_screen_quad(grown), x, y, z)) hits.push_back(p.distance / along);
+    }
+    std::sort(hits.begin(), hits.end());
+    return hits.size() < 2 ? 1.0 : (hits[1] - hits[0]) / hits[0];
+}
+
+// Four renderers get the same calls:
 //   original   the untouched draw path
-//   reference  the same, except for the two deliberate changes whose effect
-//              depends on the rasteriser: the vertex colour (always 1) is gone, and
-//              layouts without overlapping screens leave the depth buffer
-//              unbound
-//   current    must equal the reference exactly
+//   reference  the same without the vertex colour (a factor of exactly 1 that
+//              software rasterisers interpolate to 0.9999999)
+//   current    must equal the reference; a depth buffer stays bound (unused)
+//              so that both run through the same path of the D3D11 emulation
+//   shipping   as the engine uses it, without a depth buffer where possible
 struct RenderRig {
     gt::legacy::Renderer original;
     gt::legacy::Renderer reference;
     gt::Renderer current;
+    gt::Renderer shipping;
+    gt::Layout layout;
+    int equally_near = 0;  // differing pixels where two screens tie for nearest
     std::vector<DesktopImage> images;
     std::vector<uint32_t> a;
     std::vector<uint32_t> b;
     std::vector<uint32_t> c;
+    std::vector<uint32_t> d;
     int frames = 0;
     int not_blank = 0;
     Difference from_reference;
@@ -584,16 +617,17 @@ struct RenderRig {
         image.original = upload(original.device(), image);
         image.reference = upload(reference.device(), image);
         image.current = upload(current.device(), image);
+        image.shipping = upload(shipping.device(), image);
         images.push_back(std::move(image));
     }
 
-    bool set_layout(const gt::Layout& layout,
+    bool set_layout(const gt::Layout& next,
                     const std::vector<std::optional<size_t>>& sources = {}) {
-        const bool ok = original.set_layout(layout, error, sources) &&
-                        reference.set_layout(layout, error, sources) &&
-                        current.set_layout(layout, error, sources);
-        reference.set_depth_unbound(!current.uses_depth());
-        return ok;
+        layout = next;
+        return original.set_layout(next, error, sources) &&
+               reference.set_layout(next, error, sources) &&
+               current.set_layout(next, error, sources) &&
+               shipping.set_layout(next, error, sources);
     }
     bool set_texture(size_t screen, int image, gt::DesktopRotation rotation) {
         const DesktopImage* chosen = image < 0 ? nullptr : &images[static_cast<size_t>(image)];
@@ -602,7 +636,9 @@ struct RenderRig {
                reference.set_screen_texture(screen, chosen ? chosen->reference.Get() : nullptr,
                                             error, rotation) &&
                current.set_screen_texture(screen, chosen ? chosen->current.Get() : nullptr, error,
-                                          rotation);
+                                          rotation) &&
+               shipping.set_screen_texture(screen, chosen ? chosen->shipping.Get() : nullptr,
+                                           error, rotation);
     }
     bool set_cursor(size_t screen, const gt::CursorUpdate& u) {
         gt::legacy::CursorUpdate old;
@@ -621,24 +657,30 @@ struct RenderRig {
         old.shape_bytes = u.shape_bytes;
         return original.update_screen_cursor(screen, old, error) &&
                reference.update_screen_cursor(screen, old, error) &&
-               current.update_screen_cursor(screen, u, error);
+               current.update_screen_cursor(screen, u, error) &&
+               shipping.update_screen_cursor(screen, u, error);
     }
     void set_color(size_t screen, float r, float g, float b_value) {
         original.set_screen_color(screen, r, g, b_value);
         reference.set_screen_color(screen, r, g, b_value);
         current.set_screen_color(screen, r, g, b_value);
+        shipping.set_screen_color(screen, r, g, b_value);
     }
 
     bool compare(const gt::Quat& head, float fov) {
         original.render(head, fov, 0.0f);
         reference.render(head, fov, 0.0f);
         current.render(head, fov, 0.0f);
+        shipping.render(head, fov, 0.0f);
         UINT width = 0;
         UINT height = 0;
         if (!read_texture(original.device(), original.context(), original.target(), a, width, height) ||
             !read_texture(reference.device(), reference.context(), reference.target(), b, width,
                           height) ||
-            !read_texture(current.device(), current.context(), current.target(), c, width, height)) {
+            !read_texture(current.device(), current.context(), current.target(), c, width,
+                          height) ||
+            !read_texture(shipping.device(), shipping.context(), shipping.target(), d, width,
+                          height)) {
             return false;
         }
         ++frames;
@@ -646,8 +688,22 @@ struct RenderRig {
         for (size_t i = 0; i < a.size(); ++i) {
             lit += a[i] != a[0];
         }
+        if (current.uses_seams()) {
+            // Where two screens are equally near, the original's choice was
+            // depth-buffer rounding. Such pixels are counted, not compared.
+            for (size_t i = 0; i < b.size(); ++i) {
+                if (b[i] == c[i]) continue;
+                const double gap = nearest_gap(layout, head, fov, static_cast<int>(i % width),
+                                               static_cast<int>(i / width), static_cast<int>(width),
+                                               static_cast<int>(height));
+                if (gap < 1e-5) {
+                    ++equally_near;
+                    c[i] = b[i];
+                }
+            }
+        }
         from_reference.add(b, c);
-        from_original.add(a, c);
+        from_original.add(a, d);
         not_blank += lit > 1000;
         return true;
     }
@@ -712,38 +768,45 @@ gt::ScreenLayout screen(const char* id, int index, float yaw, float pitch, float
 struct Scene {
     const char* name;
     gt::Layout layout;
-    bool depth;                                 // expected: overlapping screens
+    char hiding;  // expected: '-' no overlap, 's' seams, 'd' depth buffer
     std::vector<gt::DesktopRotation> rotation;  // per screen, default upright
 };
 
 std::vector<Scene> scenes() {
     using R = gt::DesktopRotation;
     std::vector<Scene> list;
-    const auto add = [&](const char* name, std::vector<gt::ScreenLayout> screens, bool depth,
+    const auto add = [&](const char* name, std::vector<gt::ScreenLayout> screens, char hiding,
                          std::vector<R> rotation = {}) {
-        Scene s{name, gt::Layout{}, depth, std::move(rotation)};
+        Scene s{name, gt::Layout{}, hiding, std::move(rotation)};
         s.layout.screens = std::move(screens);
         s.rotation.resize(s.layout.screens.size(), R::Identity);
         list.push_back(std::move(s));
     };
-    add("built-in default (1.6 m)", gt::default_layout().screens, false);
+    add("built-in default (1.6 m)", gt::default_layout().screens, '-');
     add("shipped default (1.7 m, screens cross at the seams)",
         {screen("left", 1, -45, 0, 2, 1.7f, 0.95625f), screen("centre", 2, 0, 0, 2, 1.7f, 0.95625f),
          screen("right", 3, 45, 0, 2, 1.7f, 0.95625f)},
-        true);
+        's');
+    add("four screens crossing deeply",
+        {screen("a", 1, -40, 0, 2, 1.7f, 0.95625f), screen("b", 2, 0, 0, 2, 1.7f, 0.95625f),
+         screen("c", 3, 40, 0, 2, 1.7f, 0.95625f), screen("d", 4, 80, 0, 2, 1.7f, 0.95625f)},
+        's', {R::Identity, R::Rotate180, R::Rotate180, R::Identity});
+    add("two rows crossing",
+        {screen("top", 1, 0, 26, 2, 1.7f, 0.95625f), screen("centre", 2, 0, 0, 2, 1.7f, 0.95625f)},
+        's');
     add("portrait beside the centre",
         {screen("left", 1, -36, 0, 2, 0.9f, 1.6f), screen("centre", 2, 0, 0, 2, 1.6f, 0.9f),
          screen("right", 3, 36, 0, 2, 0.9f, 1.6f)},
-        false, {R::Rotate90, R::Identity, R::Rotate270});
-    add("upside down", {screen("only", 1, 5, -4, 2, 1.6f, 0.9f)}, false, {R::Rotate180});
+        '-', {R::Rotate90, R::Identity, R::Rotate270});
+    add("upside down", {screen("only", 1, 5, -4, 2, 1.6f, 0.9f)}, '-', {R::Rotate180});
     add("overlapping at different distances",
         {screen("far", 1, -8, 3, 3, 1.7f, 0.95f), screen("near", 2, 6, -4, 1.5f, 0.8f, 0.45f),
          screen("middle", 3, 14, 6, 2, 1.2f, 0.7f)},
-        true);
+        'd');
     add("stacked",
         {screen("centre", 1, 0, 0, 2, 1.6f, 0.9f), screen("top", 2, 0, 30, 2, 1.6f, 0.9f),
          screen("side", 3, 47, 0, 2, 1.6f, 0.9f)},
-        false);
+        '-');
     return list;
 }
 
@@ -753,7 +816,8 @@ void test_renderer() {
     rig.reference.set_no_vertex_colour();
     if (!rig.original.init_offscreen(1280, 720, rig.error) ||
         !rig.reference.init_offscreen(1280, 720, rig.error) ||
-        !rig.current.init_offscreen(1280, 720, rig.error)) {
+        !rig.current.init_offscreen(1280, 720, rig.error, true) ||
+        !rig.shipping.init_offscreen(1280, 720, rig.error)) {
         check(false, "renderer: offscreen start: " + rig.error);
         return;
     }
@@ -785,29 +849,34 @@ void test_renderer() {
     };
     const auto report = [&](const std::string& name, bool ran) {
         const int64_t pixels = static_cast<int64_t>(rig.frames) * 1280 * 720;
-        std::printf("  %s: %d frames of 1280x720\n    against the reference: %s\n"
-                    "    against the original:  %s\n",
-                    name.c_str(), rig.frames, rig.from_reference.text().c_str(),
+        std::printf("  %s: %d frames of 1280x720\n    against the reference: %s; %d pixels where "
+                    "two screens are equally near\n    against the original:  %s\n",
+                    name.c_str(), rig.frames, rig.from_reference.text().c_str(), rig.equally_near,
                     rig.from_original.text().c_str());
         check(ran && rig.not_blank > 0 && rig.from_reference.any == 0,
               "renderer: " + name + ": identical to the reference");
-        // Rounding of a colour factor of 0.9999999 (up to 1/255), and corner
-        // pixels where a driver emulates a missing depth buffer differently.
+        check(rig.equally_near < 10 * rig.frames,
+              "renderer: " + name + ": at most 10 equally-near seam pixels per frame");
+        // Rounding of a colour factor of 0.9999999 (up to 1/255), and single
+        // pixels where an emulation layer handles a missing depth buffer
+        // differently (seen on wined3d; D3D11 itself makes no difference).
         check(rig.from_original.any * 100 < pixels && rig.from_original.large * 100000 < pixels,
               "renderer: " + name + ": original within 1/255 except < 0.001% of the pixels");
-        rig.frames = rig.not_blank = 0;
+        rig.frames = rig.not_blank = rig.equally_near = 0;
         rig.from_reference = rig.from_original = Difference{};
     };
 
     for (const Scene& scene : scenes()) {
         bool ran = rig.set_layout(scene.layout);
         const size_t count = scene.layout.screens.size();
-        check(rig.current.uses_depth() == scene.depth,
-              std::string("renderer: depth buffer ") + (scene.depth ? "kept" : "dropped") + " for " +
-                  scene.name);
+        const char hiding =
+            rig.shipping.uses_depth() ? 'd' : (rig.shipping.uses_seams() ? 's' : '-');
+        check(hiding == scene.hiding,
+              std::string("renderer: ") + scene.name + ": " +
+                  (hiding == 'd' ? "depth buffer" : hiding == 's' ? "seam planes" : "no overlap"));
         for (const gt::Quat& pose : poses) ran = ran && rig.compare(pose, 46.0f);  // labels
         for (size_t s = 0; s < count; ++s) {
-            ran = ran && rig.set_texture(s, static_cast<int>(s), scene.rotation[s]);
+            ran = ran && rig.set_texture(s, static_cast<int>(s % 3), scene.rotation[s]);
         }
         for (const gt::Quat& pose : poses) ran = ran && rig.compare(pose, 46.0f);
         // Cursors of all three kinds, one per screen, inside and across edges.
@@ -886,6 +955,7 @@ void test_renderer() {
     rig.original.shutdown();
     rig.reference.shutdown();
     rig.current.shutdown();
+    rig.shipping.shutdown();
 }
 
 }  // namespace

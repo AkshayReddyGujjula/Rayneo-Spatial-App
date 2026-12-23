@@ -702,7 +702,7 @@ void Renderer::render(const Quat& head, float fov_horizontal_deg, float time_s) 
     context_->ClearDepthStencilView(depth_view_.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
 
     ID3D11RenderTargetView* targets[] = {render_target_.Get()};
-    context_->OMSetRenderTargets(1, targets, depth_unbound_ ? nullptr : depth_view_.Get());  // legacy seam
+    context_->OMSetRenderTargets(1, targets, depth_view_.Get());
     context_->OMSetDepthStencilState(depth_state_.Get(), 0);
 
     D3D11_VIEWPORT viewport{};

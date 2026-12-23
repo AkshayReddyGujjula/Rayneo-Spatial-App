@@ -47,10 +47,15 @@ class Renderer {
 public:
     bool init(HWND hwnd, uint32_t width, uint32_t height, std::string& error);
     // Test and benchmark seam: renders into target() instead of a swapchain.
-    bool init_offscreen(uint32_t width, uint32_t height, std::string& error);
+    // bind_unused_depth keeps a depth buffer bound (never tested or written)
+    // where the layout needs none: some D3D11 emulation layers rasterise
+    // slightly differently without one, which would hide real differences.
+    bool init_offscreen(uint32_t width, uint32_t height, std::string& error,
+                        bool bind_unused_depth = false);
     ID3D11Texture2D* target() const { return offscreen_.Get(); }
-    // Whether the current layout has screens that can overlap (screen_overlap.h).
-    bool uses_depth() const { return depth_view_.Get() != nullptr; }
+    // How the current layout resolves overlapping screens (screen_overlap.h).
+    bool uses_depth() const { return depth_test_; }
+    bool uses_seams() const { return seams_; }
     void shutdown();
     bool set_layout(const Layout& layout, std::string& error,
                     std::span<const std::optional<size_t>> capture_sources = {});
@@ -96,9 +101,13 @@ private:
     Microsoft::WRL::ComPtr<IDXGISwapChain2> swapchain_;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> offscreen_;
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> render_target_;
-    // Present only while the layout has overlapping screens.
+    // Present only while the layout needs a depth test.
     Microsoft::WRL::ComPtr<ID3D11DepthStencilView> depth_view_;
     Microsoft::WRL::ComPtr<ID3D11VertexShader> vertex_shader_;
+    // Variants for screens that cross a neighbour (plane test instead of depth).
+    Microsoft::WRL::ComPtr<ID3D11VertexShader> seam_vertex_shader_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> seam_pixel_shader_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> seam_cursor_pixel_shader_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> pixel_shader_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> rotated_pixel_shader_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> cursor_pixel_shader_;
@@ -143,9 +152,16 @@ private:
         Microsoft::WRL::ComPtr<ID3D11Buffer> constants;
         std::optional<ScreenConstants> uploaded_constants;
         Microsoft::WRL::ComPtr<ID3D11Buffer> cursor_constants;
+        // Planes of the neighbours that can hide this screen / its cursor.
+        Microsoft::WRL::ComPtr<ID3D11Buffer> seam_planes;
+        Microsoft::WRL::ComPtr<ID3D11Buffer> cursor_seam_planes;
         bool in_view = false;  // this frame
     };
     std::vector<ScreenDraw> screen_draws_;
+    std::vector<size_t> draw_order_;
+    bool depth_test_ = false;
+    bool seams_ = false;
+    bool bind_unused_depth_ = false;
 
     // Screens with a drawable cursor, in cursor vertex buffer order. Rebuilt
     // only when a cursor, a live texture or the layout changed.

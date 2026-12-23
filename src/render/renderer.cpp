@@ -45,6 +45,11 @@ cbuffer ScreenColor : register(b2) {
     float4 g_surface_v;
 };
 
+// Planes of neighbouring screens that this one crosses: (normal, distance).
+cbuffer SeamPlanes : register(b3) {
+    float4 g_seams[4];
+};
+
 struct VSInput {
     float3 pos : POSITION;
     float2 uv : TEXCOORD;
@@ -107,6 +112,38 @@ float4 ps_cursor_raw(PSInput input) {
 float4 ps_cursor(PSInput input) : SV_TARGET {
     float4 c = ps_cursor_raw(input);
     return float4(c.rgb * g_screen_color.rgb, c.a);
+}
+
+// Seam variants: drop what lies behind a neighbour's plane. The camera is at
+// the origin, so "behind the plane" is what a depth test would reject.
+struct SeamInput {
+    PSInput base;
+    float3 world : TEXCOORD1;
+};
+
+SeamInput vs_seam(VSInput input) {
+    SeamInput output;
+    output.base = vs_main(input);
+    output.world = input.pos;
+    return output;
+}
+
+void clip_seams(float3 world) {
+    float4 front = float4(g_seams[0].w - dot(g_seams[0].xyz, world),
+                          g_seams[1].w - dot(g_seams[1].xyz, world),
+                          g_seams[2].w - dot(g_seams[2].xyz, world),
+                          g_seams[3].w - dot(g_seams[3].xyz, world));
+    if (any(front < 0.0f)) discard;
+}
+
+float4 ps_seam(SeamInput input) : SV_TARGET {
+    clip_seams(input.world);
+    return ps_rotated(input.base);
+}
+
+float4 ps_cursor_seam(SeamInput input) : SV_TARGET {
+    clip_seams(input.world);
+    return ps_cursor(input.base);
 }
 )";
 
@@ -180,6 +217,34 @@ bool outside_view(const ScreenQuad& quad, const DirectX::XMFLOAT4X4& matrix) {
         behind += w < 0.0f;
     }
     return left == 4 || right == 4 || below == 4 || above == 4 || behind == 4;
+}
+
+// Mirrors cbuffer SeamPlanes (b3). Unused planes have no normal and a positive
+// distance: everything is in front of them.
+struct SeamConstants {
+    float planes[ScreenOcclusion::kMaxSeams][4];
+};
+static_assert(sizeof(SeamConstants) == 64);
+
+bool create_seam_planes(ID3D11Device* device, const std::vector<ScreenQuad>& quads,
+                        const std::vector<size_t>& neighbours, ComPtr<ID3D11Buffer>& buffer) {
+    buffer.Reset();
+    if (neighbours.empty()) return true;
+    SeamConstants constants{};
+    for (auto& plane : constants.planes) plane[3] = 1.0f;
+    for (size_t i = 0; i < neighbours.size(); ++i) {
+        const ScreenPlane p = screen_plane(quads[neighbours[i]]);
+        constants.planes[i][0] = static_cast<float>(p.x);
+        constants.planes[i][1] = static_cast<float>(p.y);
+        constants.planes[i][2] = static_cast<float>(p.z);
+        constants.planes[i][3] = static_cast<float>(p.distance);
+    }
+    D3D11_BUFFER_DESC desc{};
+    desc.ByteWidth = sizeof(constants);
+    desc.Usage = D3D11_USAGE_IMMUTABLE;
+    desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    D3D11_SUBRESOURCE_DATA data{&constants, 0, 0};
+    return SUCCEEDED(device->CreateBuffer(&desc, &data, &buffer));
 }
 
 std::wstring widen(const std::string& text) {
@@ -425,9 +490,11 @@ bool Renderer::init(HWND hwnd, uint32_t width, uint32_t height, std::string& err
     return create_pipeline(error);
 }
 
-bool Renderer::init_offscreen(uint32_t width, uint32_t height, std::string& error) {
+bool Renderer::init_offscreen(uint32_t width, uint32_t height, std::string& error,
+                              bool bind_unused_depth) {
     width_ = width;
     height_ = height;
+    bind_unused_depth_ = bind_unused_depth;
     if (!create_device(true, error)) return false;
     D3D11_TEXTURE2D_DESC desc{};
     desc.Width = width;
@@ -471,18 +538,30 @@ bool Renderer::create_pipeline(std::string& error) {
     ComPtr<ID3DBlob> ps_blob;
     ComPtr<ID3DBlob> rotated_ps_blob;
     ComPtr<ID3DBlob> cursor_ps_blob;
+    ComPtr<ID3DBlob> seam_vs_blob;
+    ComPtr<ID3DBlob> seam_ps_blob;
+    ComPtr<ID3DBlob> seam_cursor_ps_blob;
     if (!compiler.compile("vs_main", "vs_5_0", vs_blob, error) ||
         !compiler.compile("ps_main", "ps_5_0", ps_blob, error) ||
         !compiler.compile("ps_rotated", "ps_5_0", rotated_ps_blob, error) ||
-        !compiler.compile("ps_cursor", "ps_5_0", cursor_ps_blob, error)) {
+        !compiler.compile("ps_cursor", "ps_5_0", cursor_ps_blob, error) ||
+        !compiler.compile("vs_seam", "vs_5_0", seam_vs_blob, error) ||
+        !compiler.compile("ps_seam", "ps_5_0", seam_ps_blob, error) ||
+        !compiler.compile("ps_cursor_seam", "ps_5_0", seam_cursor_ps_blob, error)) {
         return false;
     }
+    const auto create_vertex_shader = [&](ID3DBlob* blob, ComPtr<ID3D11VertexShader>& shader) {
+        return SUCCEEDED(device_->CreateVertexShader(
+            blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &shader));
+    };
     const auto create_pixel_shader = [&](ID3DBlob* blob, ComPtr<ID3D11PixelShader>& shader) {
         return SUCCEEDED(device_->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(),
                                                     nullptr, &shader));
     };
-    if (FAILED(device_->CreateVertexShader(vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), nullptr,
-                                           &vertex_shader_)) ||
+    if (!create_vertex_shader(vs_blob.Get(), vertex_shader_) ||
+        !create_vertex_shader(seam_vs_blob.Get(), seam_vertex_shader_) ||
+        !create_pixel_shader(seam_ps_blob.Get(), seam_pixel_shader_) ||
+        !create_pixel_shader(seam_cursor_ps_blob.Get(), seam_cursor_pixel_shader_) ||
         !create_pixel_shader(ps_blob.Get(), pixel_shader_) ||
         !create_pixel_shader(rotated_ps_blob.Get(), rotated_pixel_shader_) ||
         !create_pixel_shader(cursor_ps_blob.Get(), cursor_pixel_shader_)) {
@@ -636,8 +715,24 @@ bool Renderer::set_layout(const Layout& layout, std::string& error,
         quads.push_back(geometry);
         new_draws.push_back(std::move(draw));
     }
-    const bool needs_depth = any_screens_may_overlap(quads);
-    if (needs_depth && !depth_view_ && !create_depth_buffer(error)) {
+    const ScreenOcclusion occlusion = plan_screen_occlusion(quads);
+    std::vector<size_t> drawn;
+    for (const size_t index : occlusion.order) {
+        const std::vector<size_t>& neighbours = occlusion.seams[index];
+        std::vector<size_t> earlier;
+        for (const size_t n : neighbours) {
+            if (std::find(drawn.begin(), drawn.end(), n) != drawn.end()) earlier.push_back(n);
+        }
+        drawn.push_back(index);
+        if (!create_seam_planes(device_.Get(), quads, earlier, new_draws[index].seam_planes) ||
+            !create_seam_planes(device_.Get(), quads, neighbours,
+                                new_draws[index].cursor_seam_planes)) {
+            error = "seam constant buffer creation failed";
+            return false;
+        }
+    }
+    const bool keep_depth_buffer = occlusion.needs_depth || bind_unused_depth_;
+    if (keep_depth_buffer && !depth_view_ && !create_depth_buffer(error)) {
         return false;
     }
 
@@ -651,7 +746,10 @@ bool Renderer::set_layout(const Layout& layout, std::string& error,
 
     screen_draws_ = std::move(new_draws);
     cursor_batch_dirty_ = true;
-    if (!needs_depth && depth_view_) {
+    draw_order_ = occlusion.order;
+    depth_test_ = occlusion.needs_depth;
+    seams_ = occlusion.has_seams();
+    if (!keep_depth_buffer && depth_view_) {
         ID3D11RenderTargetView* targets[] = {render_target_.Get()};
         context_->OMSetRenderTargets(1, targets, nullptr);  // drops the context's reference
         depth_view_.Reset();
@@ -716,6 +814,9 @@ void Renderer::shutdown() {
     render_target_.Reset();
     depth_view_.Reset();
     vertex_shader_.Reset();
+    seam_vertex_shader_.Reset();
+    seam_pixel_shader_.Reset();
+    seam_cursor_pixel_shader_.Reset();
     pixel_shader_.Reset();
     rotated_pixel_shader_.Reset();
     cursor_pixel_shader_.Reset();
@@ -826,15 +927,13 @@ void Renderer::render(const Quat& head, float fov_horizontal_deg, float time_s) 
     (void)time_s;
     const float clear_color[4] = {0.02f, 0.02f, 0.03f, 1.0f};
     context_->ClearRenderTargetView(render_target_.Get(), clear_color);
-    // No depth buffer without overlapping screens (see set_layout).
-    const bool depth = depth_view_.Get() != nullptr;
-    if (depth) {
+    if (depth_test_) {
         context_->ClearDepthStencilView(depth_view_.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
     }
 
     ID3D11RenderTargetView* targets[] = {render_target_.Get()};
     context_->OMSetRenderTargets(1, targets, depth_view_.Get());
-    context_->OMSetDepthStencilState(depth ? depth_state_.Get() : no_depth_state_.Get(), 0);
+    context_->OMSetDepthStencilState(depth_test_ ? depth_state_.Get() : no_depth_state_.Get(), 0);
 
     D3D11_VIEWPORT viewport{};
     viewport.Width = static_cast<float>(width_);
@@ -848,7 +947,6 @@ void Renderer::render(const Quat& head, float fov_horizontal_deg, float time_s) 
     ID3D11Buffer* buffers[] = {vertex_buffer_.Get()};
     context_->IASetVertexBuffers(0, 1, buffers, &stride, &offset);
     context_->IASetInputLayout(input_layout_.Get());
-    context_->VSSetShader(vertex_shader_.Get(), nullptr, 0);
     ID3D11SamplerState* samplers[] = {sampler_.Get()};
     context_->PSSetSamplers(0, 1, samplers);
     ID3D11Buffer* cb_buffers[] = {constant_buffer_.Get()};
@@ -870,38 +968,46 @@ void Renderer::render(const Quat& head, float fov_horizontal_deg, float time_s) 
 
     context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ID3D11PixelShader* bound_shader = nullptr;
-    for (ScreenDraw& screen : screen_draws_) {
+    for (const size_t index : draw_order_) {
+        ScreenDraw& screen = screen_draws_[index];
         screen.in_view = !outside_view(screen.geometry, matrix);
         if (!screen.in_view) continue;
         upload_screen_constants(screen);
-        ID3D11PixelShader* shader = screen.live_rotation == DesktopRotation::Identity
+        ID3D11PixelShader* shader = screen.seam_planes ? seam_pixel_shader_.Get()
+                                    : screen.live_rotation == DesktopRotation::Identity
                                         ? pixel_shader_.Get()
                                         : rotated_pixel_shader_.Get();
         if (shader != bound_shader) {
+            context_->VSSetShader(
+                screen.seam_planes ? seam_vertex_shader_.Get() : vertex_shader_.Get(), nullptr, 0);
             context_->PSSetShader(shader, nullptr, 0);
             bound_shader = shader;
         }
         ID3D11ShaderResourceView* texture[] = {
             screen.live_texture ? screen.live_texture.Get() : screen.label_texture.Get()};
         context_->PSSetShaderResources(0, 1, texture);
-        ID3D11Buffer* constants[] = {screen.constants.Get()};
-        context_->PSSetConstantBuffers(2, 1, constants);
+        ID3D11Buffer* constants[] = {screen.constants.Get(), screen.seam_planes.Get()};
+        context_->PSSetConstantBuffers(2, 2, constants);
         context_->Draw(6, screen.vertex_start);
     }
 
     if (!update_cursor_batch() || cursor_count_ == 0) return;
     ID3D11Buffer* cursor_buffers[] = {cursor_vertex_buffer_.Get()};
     context_->IASetVertexBuffers(0, 1, cursor_buffers, &stride, &offset);
-    context_->PSSetShader(cursor_pixel_shader_.Get(), nullptr, 0);
-    if (depth) context_->OMSetDepthStencilState(cursor_depth_state_.Get(), 0);
+    if (depth_test_) context_->OMSetDepthStencilState(cursor_depth_state_.Get(), 0);
     const float blend_factor[4] = {};
     context_->OMSetBlendState(cursor_blend_state_.Get(), blend_factor, 0xFFFFFFFFu);
     for (size_t cursor_index = 0; cursor_index < cursor_count_; ++cursor_index) {
         const ScreenDraw& screen = screen_draws_[cursor_screens_[cursor_index]];
         if (!screen.in_view) continue;
         // The screen's own draw above uploaded its colour and rotation.
-        ID3D11Buffer* constants[] = {screen.cursor_constants.Get(), screen.constants.Get()};
-        context_->PSSetConstantBuffers(1, 2, constants);
+        const bool seam = screen.cursor_seam_planes.Get() != nullptr;
+        context_->VSSetShader(seam ? seam_vertex_shader_.Get() : vertex_shader_.Get(), nullptr, 0);
+        context_->PSSetShader(
+            seam ? seam_cursor_pixel_shader_.Get() : cursor_pixel_shader_.Get(), nullptr, 0);
+        ID3D11Buffer* constants[] = {screen.cursor_constants.Get(), screen.constants.Get(),
+                                     screen.cursor_seam_planes.Get()};
+        context_->PSSetConstantBuffers(1, 3, constants);
         ID3D11ShaderResourceView* textures[] = {screen.cursor_view.Get(),
                                                 screen.live_texture.Get()};
         context_->PSSetShaderResources(0, 2, textures);

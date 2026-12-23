@@ -28,7 +28,9 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
@@ -347,6 +349,8 @@ int run(int frames, std::FILE* json) {
     memory.cb = sizeof(memory);
     GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory),
                          sizeof(memory));
+    // The same number under two names on Windows; Wine fills only the second.
+    if (memory.PrivateUsage == 0) memory.PrivateUsage = memory.PagefileUsage;
     const bool compiler = GetModuleHandleW(L"d3dcompiler_47.dll") != nullptr;
     std::printf("  memory: private %.1f MB, working set %.1f MB, shader compiler DLL %s\n",
                 static_cast<double>(memory.PrivateUsage) / 1e6,
@@ -375,7 +379,7 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
             frames = (std::max)(1, std::atoi(argv[++i]));
         } else if (std::strcmp(argv[i], "--json") == 0 && i + 1 < argc && json == nullptr) {
-            json = std::fopen(argv[++i], "w");
+            if (fopen_s(&json, argv[++i], "w") != 0) json = nullptr;
         } else {
             std::printf("usage: perf_bench [--legacy] [--frames N] [--json FILE]\n");
             return 2;

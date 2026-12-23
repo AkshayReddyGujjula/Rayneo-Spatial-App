@@ -187,7 +187,7 @@ target_link_libraries(vdd_selftest PRIVATE rayneo_vdd)
 add_test(NAME vdd_selftest COMMAND vdd_selftest)
 
 add_executable(capture_smoketest src/tools/capture_smoketest.cpp)
-target_link_libraries(capture_smoketest PRIVATE rayneo_capture)
+target_link_libraries(capture_smoketest PRIVATE rayneo_capture dwmapi)
 
 # Informational timing of the engine's background jobs (no pass/fail).
 add_executable(loop_bench src/tools/loop_bench.cpp src/app/housekeeping.cpp)
