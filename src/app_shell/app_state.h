@@ -73,6 +73,7 @@ enum UiId : int {
     kUiNightTintStrength = 1332,
     kUiCursorToCenter = 1333,
     kUiSharpText = 1334,
+    kUiRestOnTable = 1340,
     // Redesigned shell (sidebar pages, setup guide, in-app calibration).
     kUiNavBase = 1400,    // + AppPage: sidebar navigation
     kUiGoBase = 1410,     // + AppPage: in-page "go to" links

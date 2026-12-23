@@ -99,6 +99,13 @@ void ImuSource::set_status(const std::string& text) {
     status_ = text;
 }
 
+void ImuSource::publish_table(bool on_table) {
+    const bool before = on_table_.exchange(on_table, std::memory_order_relaxed);
+    if (before && !on_table && picked_up_) {
+        picked_up_();
+    }
+}
+
 void ImuSource::run() {
     if (hid_init() != 0) {
         set_status("hidapi initialization failed");
@@ -115,6 +122,7 @@ void ImuSource::run() {
         // waiting on the glasses, not on the estimator.
         start_phase_.store(static_cast<int>(ImuStartPhase::connecting), std::memory_order_relaxed);
         start_progress_.store(0.0f, std::memory_order_relaxed);
+        publish_table(false);
         GtHidDevice device;
         if (!device.open_first()) {
             set_status("waiting for RayNeo device");
@@ -136,6 +144,7 @@ void ImuSource::run() {
         }
 
         set_status("streaming, calibrating");
+        TableDetector table;  // reads the samples only; never touches the pose
         PoseEstimator estimator;
         PoseEstimator::Config estimator_config;
         estimator_config.sensor_to_head = sensor_to_head_;
@@ -222,6 +231,10 @@ void ImuSource::run() {
                 std::fwrite(row, 1, format_raw_log_row(row, static_cast<long long>(host_us), r.imu), raw_log);
             }
             const bool ready = estimator.add_sample(r.imu);
+            table.add_sample(r.imu.accel_mps2, r.imu.gyro_degs, r.imu.tick_100us);
+            if (table.on_table() != on_table()) {
+                publish_table(table.on_table());
+            }
             temp_c_.store(r.imu.temp_c, std::memory_order_relaxed);
             {
                 const MagHeadingLock& lock = estimator.mag_lock();

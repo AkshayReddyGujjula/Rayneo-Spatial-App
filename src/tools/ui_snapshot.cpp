@@ -984,6 +984,17 @@ std::vector<Shot> shots() {
                         s.page = AppPage::Comfort;
                         s.config.comfort.sharp_text = true;
                     }});
+    list.push_back({"comfort-rest-1280x1500", 1280, 1500, 96, true, [](AppState& s) {
+                        base_state(s, true);
+                        running_state(s);
+                        s.page = AppPage::Comfort;
+                    }});
+    list.push_back({"home-resting-1280x800-light", 1280, 800, 96, false, [](AppState& s) {
+                        base_state(s, false);
+                        running_state(s);
+                        s.engine_status.resting = true;
+                        s.engine_status.fps = 4.0;
+                    }});
     list.push_back({"tracking-calibrating-1280x800", 1280, 800, 96, true, [](AppState& s) {
                         base_state(s, true);
                         s.page = AppPage::Tracking;

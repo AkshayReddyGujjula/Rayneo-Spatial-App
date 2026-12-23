@@ -64,6 +64,7 @@ struct EngineStatusFile {
     std::string mag;
     double mag_error_deg = 0.0;
     double mag_offset_ut = 0.0;
+    bool resting = false;  // the glasses lie on a table, picture off (optional key)
     // Startup phase (optional keys "phase" / "phase_progress"; empty phase and
     // a negative progress = not reported, e.g. an older engine).
     std::string phase;

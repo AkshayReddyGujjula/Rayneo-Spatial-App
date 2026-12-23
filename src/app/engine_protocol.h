@@ -41,6 +41,7 @@ inline constexpr unsigned kEngineMessageReloadLayout = kEngineMessageBase + 0x10
 //   SetScreenBrightness wParam = screen index, lParam = brightness %
 //   SetNightTint        wParam = strength %, 0 = off
 //   SetSharpText        wParam = 0 or 1
+//   SetRestOnTable      wParam = 0 or 1
 //   CursorToCenter      no payload: cursor to the middle of the centre screen
 inline constexpr unsigned kEngineMessageSetStabilise = kEngineMessageBase + 0x107u;
 inline constexpr unsigned kEngineMessageSetDimMode = kEngineMessageBase + 0x108u;
@@ -48,6 +49,7 @@ inline constexpr unsigned kEngineMessageSetScreenBrightness = kEngineMessageBase
 inline constexpr unsigned kEngineMessageSetNightTint = kEngineMessageBase + 0x10Au;
 inline constexpr unsigned kEngineMessageCursorToCenter = kEngineMessageBase + 0x10Bu;
 inline constexpr unsigned kEngineMessageSetSharpText = kEngineMessageBase + 0x10Cu;
+inline constexpr unsigned kEngineMessageSetRestOnTable = kEngineMessageBase + 0x110u;
 
 // Reply bits returned by kEngineMessageQuery. The low bits are engine state
 // flags, the next byte is the layout screen count.
@@ -122,6 +124,9 @@ inline constexpr const char* kStatusKeyError = "error";
 inline constexpr const char* kStatusKeyMag = "mag";
 inline constexpr const char* kStatusKeyMagError = "mag_error_deg";
 inline constexpr const char* kStatusKeyMagOffset = "mag_offset_ut";
+// 1 while the glasses lie on a table and the picture is off (optional key; see
+// app/rest_mode.h). fps then counts the few loop turns per second.
+inline constexpr const char* kStatusKeyResting = "resting";
 
 // Startup phase (optional keys, added 2026-11-13; older controllers ignore
 // them, and a controller reading an older engine sees no phase and keeps its

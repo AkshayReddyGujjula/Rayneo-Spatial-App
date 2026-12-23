@@ -274,6 +274,8 @@ bool parse_engine_status(const std::string& text, EngineStatusFile& status, std:
             parse_double(value, parsed.mag_error_deg);
         } else if (key == kStatusKeyMagOffset) {
             parse_double(value, parsed.mag_offset_ut);
+        } else if (key == kStatusKeyResting) {
+            parse_flag(value, parsed.resting);
         } else if (key == kStatusKeyPhase) {
             parsed.phase = value;
         } else if (key == kStatusKeyPhaseProgress) {
@@ -325,6 +327,9 @@ std::string engine_status_summary(const EngineStatusFile& status) {
     if (status.screens > 0) {
         summary += " | " + std::to_string(status.screens) + " screens";
     }
+    if (status.resting) {
+        summary += " | resting";
+    }
     if (status.fps > 0.0) {
         summary += " | " + number_text(status.fps) + " fps";
     }
@@ -372,7 +377,9 @@ std::string engine_status_display_summary(const EngineStatusFile& status) {
         if (status.screens > 0) {
             parts.push_back(std::to_string(status.screens) + (status.screens == 1 ? " screen" : " screens"));
         }
-        if (status.fps > 0.0) {
+        if (status.resting) {
+            parts.push_back("resting");
+        } else if (status.fps > 0.0) {
             char fps[32];
             std::snprintf(fps, sizeof(fps), "%.0f fps", status.fps);
             parts.push_back(fps);

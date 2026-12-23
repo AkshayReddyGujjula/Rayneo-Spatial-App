@@ -1,6 +1,7 @@
 #include "app/capture_schedule.h"
 #include "app/engine_protocol.h"
 #include "app/housekeeping.h"
+#include "app/rest_mode.h"
 #include "app/view_comfort.h"
 #include "capture/desktop_duplication.h"
 #include "imu/imu_source.h"
@@ -81,6 +82,7 @@ struct StatusReport {
     // Startup phase (gt::kPhase*) and its progress, see engine_protocol.h.
     std::string phase = gt::kPhasePreparing;
     float phase_progress = 0.0f;
+    bool resting = false;
 };
 
 StatusReport g_status;
@@ -134,6 +136,8 @@ struct AppState {
     std::array<float, gt::kComfortMaxScreens> shown_brightness{1.0f, 1.0f, 1.0f, 1.0f,
                                                                 1.0f, 1.0f, 1.0f, 1.0f};
     bool cursor_to_center = false;
+    // Set by hotkeys and controller messages: ends a rest (app/rest_mode.h).
+    const char* wake_reason = nullptr;
     bool yaw_tracking = true;
     bool pitch_tracking = true;
     bool capture_yaw_hold = false;
@@ -201,6 +205,7 @@ void write_status_file(const StatusReport& report) {
     std::snprintf(progress, sizeof(progress), "%.2f",
                   static_cast<double>(std::clamp(report.phase_progress, 0.0f, 1.0f)));
     text += std::string(gt::kStatusKeyPhaseProgress) + "=" + progress + "\n";
+    text += std::string(gt::kStatusKeyResting) + "=" + (report.resting ? "1" : "0") + "\n";
 
     // UTF-8 in, wide API out: the status path may live under a non-ASCII
     // profile directory, where the ANSI file APIs silently fail.
@@ -357,6 +362,14 @@ BOOL CALLBACK monitor_enum_proc(HMONITOR handle, HDC, LPRECT, LPARAM data) {
 }
 
 LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
+    // The controller asks for the state (Query) all the time; everything else
+    // is something a person just did.
+    if (g_app != nullptr && message == WM_HOTKEY) {
+        g_app->wake_reason = "a hotkey";
+    } else if (g_app != nullptr && message > gt::kEngineMessageQuery &&
+               message <= gt::kEngineMessageSetRestOnTable) {
+        g_app->wake_reason = "the controller";
+    }
     switch (message) {
         case WM_CLOSE:
         case WM_DESTROY:
@@ -486,6 +499,12 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
                 std::printf("  sharper text %s\n", g_app->comfort.sharp_text ? "on" : "off");
             }
             return 0;
+        case gt::kEngineMessageSetRestOnTable:
+            if (g_app != nullptr && wparam <= 1) {
+                g_app->comfort.rest_on_table = wparam == 1;
+                std::printf("  rest on the table %s\n", g_app->comfort.rest_on_table ? "on" : "off");
+            }
+            return 0;
         case gt::kEngineMessageCursorToCenter:
             if (g_app != nullptr) {
                 g_app->cursor_to_center = true;
@@ -553,6 +572,7 @@ void print_usage() {
         "  --focus-dim P   focus mode: brightness %% of screens you are not looking at\n"
         "  --night-tint P  warm night tint strength %% (0 = off)\n"
         "  --sharp-text S  sharper filter for the screens on|off (default off)\n"
+        "  --rest S        picture off while the glasses lie still on a table on|off (default on)\n"
         "  --no-mag        disable the magnetometer heading lock even if calibrated\n"
         "  --mag-track-hard-iron  (experimental) follow head-worn magnets such as earbuds\n"
         "                  going in or out, instead of letting them rotate the workspace\n"
@@ -687,6 +707,16 @@ void enable_dpi_awareness() {
         }
     }
     SetProcessDPIAware();
+}
+
+// Seconds since the last keyboard or mouse input of any program.
+double input_idle_s() {
+    LASTINPUTINFO info{};
+    info.cbSize = sizeof(info);
+    if (!GetLastInputInfo(&info)) {
+        return 0.0;  // unknown: never go to rest on it
+    }
+    return static_cast<double>(static_cast<DWORD>(GetTickCount64()) - info.dwTime) * 1e-3;
 }
 
 float wrap_deg(float degrees) {
@@ -1701,7 +1731,11 @@ int wmain(int argc, wchar_t** argv) {
     }
     std::vector<gt::CaptureTier> capture_states(captures.size());
 
+    // Set on the sensor thread when resting glasses are picked up. Declared
+    // before the sensor, which uses it until it is stopped.
+    const UniqueHandle glasses_moved(CreateEventW(nullptr, FALSE, FALSE, nullptr));
     gt::ImuSource imu;
+    imu.set_picked_up_callback([event = glasses_moved.get()] { SetEvent(event); });
     AppState state;
     state.imu = opt.no_imu ? nullptr : &imu;
     g_app = &state;
@@ -1989,7 +2023,13 @@ int wmain(int argc, wchar_t** argv) {
     // deadline every frame; under load they must run before batch work.
     gt::set_deadline_thread(true);
     gt::CapturedDesktop captured;  // reused: keeps its cursor buffer
+    gt::RestMode rest;
+    constexpr DWORD kRestTickMs = 250;  // keeps the once-a-second status fresh
     while (!state.quit) {
+        if (rest.dark()) {
+            const HANDLE moved = glasses_moved.get();
+            MsgWaitForMultipleObjects(1, &moved, FALSE, kRestTickMs, QS_ALLINPUT);
+        }
         // Wait for the swapchain first: everything after this line (messages,
         // desktop capture, head pose) is then as fresh as it can be when the
         // frame is drawn. The capture used to run before the wait, so the
@@ -2005,6 +2045,30 @@ int wmain(int argc, wchar_t** argv) {
         const double elapsed = std::chrono::duration<double>(SteadyClock::now() - start).count();
         if (opt.seconds > 0.0 && elapsed >= opt.seconds) {
             state.quit = true;
+        }
+
+        rest.set_enabled(state.comfort.rest_on_table);
+        if (state.wake_reason != nullptr) {
+            rest.wake(elapsed, state.wake_reason);
+            state.wake_reason = nullptr;
+        }
+        const bool was_dark = rest.level() <= 0.0f;
+        const bool on_table = imu.on_table();
+        const auto rest_event = rest.update(elapsed, on_table, on_table ? input_idle_s() : 0.0);
+        if (rest_event == gt::RestMode::Event::Awake) {
+            // Every screen is captured again in this very frame, and the view
+            // starts at the pose of now instead of gliding there.
+            std::fill(capture_states.begin(), capture_states.end(), gt::CaptureTier{});
+            if (was_dark) state.view_smoother.reset();
+            std::printf("[%.1fs] rest: awake after %.0f s (%s)\n", elapsed, rest.rested_s(),
+                        rest.wake_reason());
+        } else if (rest_event == gt::RestMode::Event::Resting) {
+            std::printf("[%.1fs] rest: the glasses lie still, picture off\n", elapsed);
+        }
+        if (rest_event != gt::RestMode::Event::None) {
+            g_status.resting = rest.resting();
+            g_status.elapsed_s = elapsed;
+            publish_status_async(housekeeper, g_status);
         }
 
         const bool force_layout_reload = state.reload_layout;
@@ -2044,6 +2108,7 @@ int wmain(int argc, wchar_t** argv) {
             const bool mtime_changed =
                 !time_error && (layout_time_error || write_time != layout_write_time);
             if (mtime_changed || force_layout_reload) {
+                rest.wake(elapsed, "the layout changed");
                 gt::Layout candidate;
                 std::string reload_error;
                 std::string rollback_error;
@@ -2229,7 +2294,8 @@ int wmain(int argc, wchar_t** argv) {
                                4.0f + 2.0f * drawn_offset_deg);
 
         bool frame_capture_failed = false;
-        for (size_t screen_index = 0; screen_index < captures.size(); ++screen_index) {
+        for (size_t screen_index = 0; !rest.dark() && screen_index < captures.size();
+             ++screen_index) {
             const float yaw_delta = std::fabs(
                 wrap_deg(view_yaw_deg - layout.screens[screen_index].yaw_deg));
             const bool in_view =
@@ -2393,8 +2459,9 @@ int wmain(int argc, wchar_t** argv) {
         // movement is drawn as soon as before.
         ++frames;
         renderer.set_sharp_text(state.comfort.sharp_text);
+        renderer.set_output_level(rest.level());
         const bool draw = renderer.needs_render(head, opt.fov) ||
-                          elapsed - last_drawn_s >= kLongestUndrawnS;
+                          elapsed - last_drawn_s >= (rest.dark() ? 1.0 : kLongestUndrawnS);
         if (draw) {
             last_drawn_s = elapsed;
             ++drawn_frames;

@@ -60,6 +60,7 @@ enum class HelpTopic {
     ComfortBrightness,
     ComfortFocusDim,
     ComfortSharpText,
+    ComfortRestOnTable,
     ComfortNightTint,
     ComfortNightStrength,
     ComfortCursorCenter,
@@ -250,6 +251,11 @@ inline const wchar_t* help_text(HelpTopic topic) {
             return L"Draws screens more sharply so small text stays crisp between pixels. Adds a little "
                    L"work for the graphics chip; edges can look harsher and fine detail may shimmer as "
                    L"you move. Try it while reading and keep whichever looks better. Applies live.";
+        case HelpTopic::ComfortRestOnTable:
+            return L"After about 50 seconds without any movement of the glasses and 2 minutes without "
+                   L"keyboard or mouse, the picture fades out and the app nearly stops working. Your "
+                   L"windows stay where they are. Pick up the glasses or press any of the app's "
+                   L"shortcuts to bring the picture back at once. Applies live.";
         case HelpTopic::ComfortNightTint:
             return L"Warms all screens by cutting blue (and some green) light, for evening "
                    L"use. Applies live.";
