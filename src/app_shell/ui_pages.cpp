@@ -450,6 +450,21 @@ int comfort_card_stabilise(Ui& ui, int left, int top, int width) {
     return frame.bottom;
 }
 
+int comfort_card_sharp(Ui& ui, int left, int top, int width) {
+    const int pad = ui.px(space::xl);
+    const std::wstring description = L"Keeps small text crisper; can look harsher or shimmer.";
+    const int inner_w = width - pad * 2;
+    // Measure the row with the same text width switch_row uses.
+    const int text_w = inner_w - ui.px(size::switch_w) - help_mark_width(ui.dpi) - ui.px(space::lg) * 2;
+    const int row_h = std::max(ui.px(44), ui.px(24) + wrapped_text_height(ui.c.dc(), ui.f.small, text_w, description));
+    RECT frame = rect_of(left, top, width, pad * 2 + row_h);
+    card(ui, frame);
+    switch_row(ui, kUiSharpText, left + pad, top + pad, inner_w, L"Sharper text", description,
+               ui.s.config.comfort.sharp_text, true, kHelpEngine, kRowSharpText,
+               HelpTopic::ComfortSharpText);
+    return frame.bottom;
+}
+
 int comfort_card_dimming(Ui& ui, int left, int top, int width) {
     AppState& s = ui.s;
     const ViewComfort& comfort = s.config.comfort;
@@ -1253,6 +1268,7 @@ void paint_comfort(Ui& ui, const RECT& body) {
         const int gap = ui.px(space::xl);
         const int column_w = std::min(width, ui.px(880));
         int y = comfort_card_stabilise(ui, left, top, column_w) + gap;
+        y = comfort_card_sharp(ui, left, y, column_w) + gap;
         y = comfort_card_dimming(ui, left, y, column_w) + gap;
         y = comfort_card_tint(ui, left, y, column_w) + gap;
         return comfort_card_cursor(ui, left, y, column_w);

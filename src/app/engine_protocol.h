@@ -40,12 +40,14 @@ inline constexpr unsigned kEngineMessageReloadLayout = kEngineMessageBase + 0x10
 //   SetDimMode          wParam = DimMode, lParam = focus-dim brightness %
 //   SetScreenBrightness wParam = screen index, lParam = brightness %
 //   SetNightTint        wParam = strength %, 0 = off
+//   SetSharpText        wParam = 0 or 1
 //   CursorToCenter      no payload: cursor to the middle of the centre screen
 inline constexpr unsigned kEngineMessageSetStabilise = kEngineMessageBase + 0x107u;
 inline constexpr unsigned kEngineMessageSetDimMode = kEngineMessageBase + 0x108u;
 inline constexpr unsigned kEngineMessageSetScreenBrightness = kEngineMessageBase + 0x109u;
 inline constexpr unsigned kEngineMessageSetNightTint = kEngineMessageBase + 0x10Au;
 inline constexpr unsigned kEngineMessageCursorToCenter = kEngineMessageBase + 0x10Bu;
+inline constexpr unsigned kEngineMessageSetSharpText = kEngineMessageBase + 0x10Cu;
 
 // Reply bits returned by kEngineMessageQuery. The low bits are engine state
 // flags, the next byte is the layout screen count.

@@ -97,7 +97,7 @@ void test_engine_protocol() {
         gt::kEngineMessageTogglePitch, gt::kEngineMessageReloadLayout,
         gt::kEngineMessageSetStabilise, gt::kEngineMessageSetDimMode,
         gt::kEngineMessageSetScreenBrightness, gt::kEngineMessageSetNightTint,
-        gt::kEngineMessageCursorToCenter,
+        gt::kEngineMessageCursorToCenter, gt::kEngineMessageSetSharpText,
     };
     std::set<unsigned> seen;
     bool all_private = true;
@@ -1503,8 +1503,8 @@ void test_view_comfort(const std::filesystem::path& directory) {
     const gt::ViewComfort defaults;
     check(gt::validate_view_comfort(defaults, error), "default view comfort validates");
     check(defaults.stabilise_level == 2 && defaults.dim_mode == gt::DimMode::Off &&
-              !defaults.night_tint,
-          "defaults: medium stabilisation, dimming and night tint off");
+              !defaults.night_tint && !defaults.sharp_text,
+          "defaults: medium stabilisation, dimming, night tint and sharper text off");
     std::vector<std::string> args;
     gt::append_view_comfort_args(defaults, args);
     check(args.empty(), "default comfort adds no engine switches (historical command line)");
@@ -1548,6 +1548,7 @@ void test_view_comfort(const std::filesystem::path& directory) {
     manual.screen_brightness_pct = {60, 100, 35, 100, 100, 100, 100, 10};
     manual.night_tint = true;
     manual.night_tint_pct = 70;
+    manual.sharp_text = true;
     gt::ViewComfort parsed;
     check(round_trip(manual, parsed) && parsed == manual,
           "ultra + manual dimming + night tint round-trip through the engine switches");
@@ -1567,6 +1568,13 @@ void test_view_comfort(const std::filesystem::path& directory) {
         gt::ViewComfort target;
         check(!gt::parse_view_comfort_arg(2, argv, index, target, handled, error) && handled,
               "malformed brightness list is rejected");
+        char sharp[] = "--sharp-text";
+        char maybe[] = "maybe";
+        char* bad_argv[] = {sharp, maybe};
+        index = 0;
+        check(!gt::parse_view_comfort_arg(2, bad_argv, index, target, handled, error) && handled &&
+                  !target.sharp_text,
+              "sharper text accepts only on and off");
     }
 
     // Maths the renderer uses.

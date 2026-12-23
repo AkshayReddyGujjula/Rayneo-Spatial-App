@@ -26,6 +26,8 @@ const char* engine_message_name(unsigned message) {
             return "set-screen-brightness";
         case kEngineMessageSetNightTint:
             return "set-night-tint";
+        case kEngineMessageSetSharpText:
+            return "set-sharp-text";
         case kEngineMessageCursorToCenter:
             return "cursor-to-center";
         default:

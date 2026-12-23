@@ -1,3 +1,4 @@
+#include "imu/pose_smoother.h"
 #include "render/renderer.h"
 #include "render/screen_geometry.h"
 #include "render/screen_overlap.h"
@@ -7,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -87,6 +89,42 @@ float4 ps_rotated(PSInput input) : SV_TARGET {
     return float4(texel.rgb * g_screen_color.rgb, texel.a);
 }
 
+// Catmull-Rom filter in five bilinear reads (the four corner texels, which weigh
+// next to nothing, are left out). Bilinear averages neighbouring texels
+// whenever the head is between two pixel positions, which softens small text.
+float4 sample_sharp(float2 uv) {
+    float2 size;
+    g_texture.GetDimensions(size.x, size.y);
+    float2 position = uv * size;
+    float2 centre = floor(position - 0.5f) + 0.5f;
+    float2 f = position - centre;
+    float2 w0 = f * (-0.5f + f * (1.0f - 0.5f * f));
+    float2 w1 = 1.0f + f * f * (-2.5f + 1.5f * f);
+    float2 w2 = f * (0.5f + f * (2.0f - 1.5f * f));
+    float2 w3 = f * f * (-0.5f + 0.5f * f);
+    float2 w12 = w1 + w2;
+    float2 at0 = (centre - 1.0f) / size;
+    float2 at3 = (centre + 2.0f) / size;
+    float2 at12 = (centre + w2 / w12) / size;
+    float4 sum = g_texture.SampleLevel(g_sampler, float2(at12.x, at0.y), 0) * (w12.x * w0.y) +
+                 g_texture.SampleLevel(g_sampler, float2(at0.x, at12.y), 0) * (w0.x * w12.y) +
+                 g_texture.SampleLevel(g_sampler, at12, 0) * (w12.x * w12.y) +
+                 g_texture.SampleLevel(g_sampler, float2(at3.x, at12.y), 0) * (w3.x * w12.y) +
+                 g_texture.SampleLevel(g_sampler, float2(at12.x, at3.y), 0) * (w12.x * w3.y);
+    float weight = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+    return saturate(sum / weight);
+}
+
+float4 ps_sharp(PSInput input) : SV_TARGET {
+    float4 texel = sample_sharp(input.uv);
+    return float4(texel.rgb * g_screen_color.rgb, texel.a);
+}
+
+float4 ps_rotated_sharp(PSInput input) : SV_TARGET {
+    float4 texel = sample_sharp(surface_uv(input.uv));
+    return float4(texel.rgb * g_screen_color.rgb, texel.a);
+}
+
 float4 ps_cursor_raw(PSInput input) {
     float4 cursor = g_texture.Sample(g_sampler, input.uv);
     float2 desktop_uv = g_cursor_rect.xy + input.uv * g_cursor_rect.zw;
@@ -139,6 +177,11 @@ void clip_seams(float3 world) {
 float4 ps_seam(SeamInput input) : SV_TARGET {
     clip_seams(input.world);
     return ps_rotated(input.base);
+}
+
+float4 ps_seam_sharp(SeamInput input) : SV_TARGET {
+    clip_seams(input.world);
+    return ps_rotated_sharp(input.base);
 }
 
 float4 ps_cursor_seam(SeamInput input) : SV_TARGET {
@@ -434,10 +477,16 @@ bool Renderer::create_device(bool allow_warp, std::string& error) {
     D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
     for (const D3D_DRIVER_TYPE type : {D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP}) {
         if (type == D3D_DRIVER_TYPE_WARP && !allow_warp) break;
-        if (SUCCEEDED(D3D11CreateDevice(nullptr, type, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                                        levels, 2, D3D11_SDK_VERSION, &device_, &level,
-                                        &context_))) {
-            return true;
+        // The driver's own worker threads pay off for heavy scenes. A frame
+        // here is a handful of draw calls, and handing those over cost more
+        // than drawing: half of the engine's CPU time on an Intel Arc 140V.
+        for (const UINT threading :
+             {static_cast<UINT>(D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS), 0u}) {
+            if (SUCCEEDED(D3D11CreateDevice(nullptr, type, nullptr,
+                                            D3D11_CREATE_DEVICE_BGRA_SUPPORT | threading, levels, 2,
+                                            D3D11_SDK_VERSION, &device_, &level, &context_))) {
+                return true;
+            }
         }
     }
     error = "D3D11CreateDevice failed";
@@ -541,13 +590,19 @@ bool Renderer::create_pipeline(std::string& error) {
     ComPtr<ID3DBlob> seam_vs_blob;
     ComPtr<ID3DBlob> seam_ps_blob;
     ComPtr<ID3DBlob> seam_cursor_ps_blob;
+    ComPtr<ID3DBlob> sharp_ps_blob;
+    ComPtr<ID3DBlob> sharp_rotated_ps_blob;
+    ComPtr<ID3DBlob> sharp_seam_ps_blob;
     if (!compiler.compile("vs_main", "vs_5_0", vs_blob, error) ||
         !compiler.compile("ps_main", "ps_5_0", ps_blob, error) ||
         !compiler.compile("ps_rotated", "ps_5_0", rotated_ps_blob, error) ||
         !compiler.compile("ps_cursor", "ps_5_0", cursor_ps_blob, error) ||
         !compiler.compile("vs_seam", "vs_5_0", seam_vs_blob, error) ||
         !compiler.compile("ps_seam", "ps_5_0", seam_ps_blob, error) ||
-        !compiler.compile("ps_cursor_seam", "ps_5_0", seam_cursor_ps_blob, error)) {
+        !compiler.compile("ps_cursor_seam", "ps_5_0", seam_cursor_ps_blob, error) ||
+        !compiler.compile("ps_sharp", "ps_5_0", sharp_ps_blob, error) ||
+        !compiler.compile("ps_rotated_sharp", "ps_5_0", sharp_rotated_ps_blob, error) ||
+        !compiler.compile("ps_seam_sharp", "ps_5_0", sharp_seam_ps_blob, error)) {
         return false;
     }
     const auto create_vertex_shader = [&](ID3DBlob* blob, ComPtr<ID3D11VertexShader>& shader) {
@@ -564,7 +619,10 @@ bool Renderer::create_pipeline(std::string& error) {
         !create_pixel_shader(seam_cursor_ps_blob.Get(), seam_cursor_pixel_shader_) ||
         !create_pixel_shader(ps_blob.Get(), pixel_shader_) ||
         !create_pixel_shader(rotated_ps_blob.Get(), rotated_pixel_shader_) ||
-        !create_pixel_shader(cursor_ps_blob.Get(), cursor_pixel_shader_)) {
+        !create_pixel_shader(cursor_ps_blob.Get(), cursor_pixel_shader_) ||
+        !create_pixel_shader(sharp_ps_blob.Get(), sharp_pixel_shader_) ||
+        !create_pixel_shader(sharp_rotated_ps_blob.Get(), sharp_rotated_pixel_shader_) ||
+        !create_pixel_shader(sharp_seam_ps_blob.Get(), sharp_seam_pixel_shader_)) {
         error = "shader creation failed";
         return false;
     }
@@ -744,6 +802,7 @@ bool Renderer::set_layout(const Layout& layout, std::string& error,
     std::memcpy(mapped.pData, vertices.data(), vertices.size() * sizeof(Vertex));
     context_->Unmap(vertex_buffer_.Get(), 0);
 
+    picture_changed_ = true;
     screen_draws_ = std::move(new_draws);
     cursor_batch_dirty_ = true;
     draw_order_ = occlusion.order;
@@ -766,6 +825,7 @@ bool Renderer::set_screen_texture(size_t screen_index, ID3D11ShaderResourceView*
     ScreenDraw& screen = screen_draws_[screen_index];
     // The cursor is drawn only over a live desktop.
     if ((screen.live_texture.Get() != nullptr) != (texture != nullptr)) cursor_batch_dirty_ = true;
+    picture_changed_ = true;  // the caller copied a new desktop image into it
     screen.live_texture = texture;
     screen.live_rotation = texture != nullptr ? rotation : DesktopRotation::Identity;
     return true;
@@ -778,7 +838,10 @@ bool Renderer::update_screen_cursor(size_t screen_index, const CursorUpdate& upd
         return false;
     }
     ScreenDraw& screen = screen_draws_[screen_index];
-    if (update.position_updated || update.shape_updated) cursor_batch_dirty_ = true;
+    if (update.position_updated || update.shape_updated) {
+        cursor_batch_dirty_ = true;
+        picture_changed_ = true;
+    }
     if (update.position_updated) {
         if (update.desktop_width == 0 || update.desktop_height == 0) {
             error = "cursor position update requires non-zero desktop dimensions";
@@ -925,6 +988,9 @@ bool Renderer::update_cursor_batch() {
 
 void Renderer::render(const Quat& head, float fov_horizontal_deg, float time_s) {
     (void)time_s;
+    picture_changed_ = false;
+    drawn_head_ = head;
+    drawn_fov_ = fov_horizontal_deg;
     const float clear_color[4] = {0.02f, 0.02f, 0.03f, 1.0f};
     context_->ClearRenderTargetView(render_target_.Get(), clear_color);
     if (depth_test_) {
@@ -973,10 +1039,13 @@ void Renderer::render(const Quat& head, float fov_horizontal_deg, float time_s) 
         screen.in_view = !outside_view(screen.geometry, matrix);
         if (!screen.in_view) continue;
         upload_screen_constants(screen);
-        ID3D11PixelShader* shader = screen.seam_planes ? seam_pixel_shader_.Get()
-                                    : screen.live_rotation == DesktopRotation::Identity
-                                        ? pixel_shader_.Get()
-                                        : rotated_pixel_shader_.Get();
+        const auto& seam_shader = sharp_text_ ? sharp_seam_pixel_shader_ : seam_pixel_shader_;
+        const auto& upright_shader = sharp_text_ ? sharp_pixel_shader_ : pixel_shader_;
+        const auto& rotated_shader = sharp_text_ ? sharp_rotated_pixel_shader_ : rotated_pixel_shader_;
+        ID3D11PixelShader* shader =
+            screen.seam_planes                                  ? seam_shader.Get()
+            : screen.live_rotation == DesktopRotation::Identity ? upright_shader.Get()
+                                                                : rotated_shader.Get();
         if (shader != bound_shader) {
             context_->VSSetShader(
                 screen.seam_planes ? seam_vertex_shader_.Get() : vertex_shader_.Get(), nullptr, 0);
@@ -1019,15 +1088,43 @@ void Renderer::render(const Quat& head, float fov_horizontal_deg, float time_s) 
 }
 
 void Renderer::wait_for_frame() {
-    if (frame_latency_waitable_ != nullptr) {
-        WaitForSingleObjectEx(frame_latency_waitable_, 1000, FALSE);
+    if (!frame_slot_free_) {
+        if (frame_latency_waitable_ != nullptr) {
+            WaitForSingleObjectEx(frame_latency_waitable_, 1000, FALSE);
+        }
+        frame_slot_free_ = true;
+        return;
     }
+    const auto before = std::chrono::steady_clock::now();
+    if (output_ && SUCCEEDED(output_->WaitForVBlank())) {
+        // A display that is switched off can return at once: draw every frame
+        // again rather than spin.
+        const bool early =
+            std::chrono::steady_clock::now() - before < std::chrono::microseconds(300);
+        early_vblanks_ = early ? early_vblanks_ + 1 : 0;
+        if (early_vblanks_ < 8) return;
+    }
+    output_.Reset();
+    early_vblanks_ = 0;
+}
+
+void Renderer::refresh_output() {
+    output_.Reset();
+    if (swapchain_ && FAILED(swapchain_->GetContainingOutput(&output_))) output_.Reset();
+}
+
+bool Renderer::picture_changes(const Quat& head, float fov_horizontal_deg) const {
+    if (picture_changed_ || fov_horizontal_deg != drawn_fov_ || width_ == 0) return true;
+    constexpr float kInvisiblePixels = 0.1f;
+    const float moved_deg = quat_angle_deg(quat_multiply(quat_conjugate(drawn_head_), head));
+    return !(moved_deg < kInvisiblePixels * fov_horizontal_deg / static_cast<float>(width_));
 }
 
 bool Renderer::present() {
     if (!swapchain_) {
         return false;
     }
+    frame_slot_free_ = false;
     return SUCCEEDED(swapchain_->Present(1, 0));
 }
 

@@ -73,13 +73,34 @@ public:
     ID3D11DeviceContext* context() const { return context_.Get(); }
 
     void render(const Quat& head, float fov_horizontal_deg, float time_s);
+    // Waits until the next frame can start: for the swapchain after a present,
+    // for the display's next refresh when the last frame was not drawn.
     void wait_for_frame();
     bool present();
+    // False when drawing now would show the same picture: nothing on the
+    // screens changed and the view moved less than a tenth of a pixel since
+    // the frame on the display. Always true when the display's refresh cannot
+    // be waited for.
+    bool needs_render(const Quat& head, float fov_horizontal_deg) const {
+        return !output_ || picture_changes(head, fov_horizontal_deg);
+    }
+    // The part of needs_render() that does not depend on a display.
+    bool picture_changes(const Quat& head, float fov_horizontal_deg) const;
+    // Sharper filter for the desktop images (small text between two pixel
+    // positions keeps its edges). Off: plain bilinear.
+    void set_sharp_text(bool on) {
+        if (sharp_text_ != on) picture_changed_ = true;
+        sharp_text_ = on;
+    }
+    // Looks up the display the window is on (it can move between displays and
+    // modes). Cheap; call it about once a second.
+    void refresh_output();
     void set_signs(const CameraSigns& signs) { signs_ = signs; }
     // Colour multiplier for one screen and its cursor (brightness x tint).
     void set_screen_color(size_t screen_index, float r, float g, float b) {
         if (screen_index < screen_draws_.size()) {
             float* c = screen_draws_[screen_index].color;
+            if (c[0] != r || c[1] != g || c[2] != b) picture_changed_ = true;
             c[0] = r;
             c[1] = g;
             c[2] = b;
@@ -111,6 +132,10 @@ private:
     Microsoft::WRL::ComPtr<ID3D11PixelShader> pixel_shader_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> rotated_pixel_shader_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> cursor_pixel_shader_;
+    // The three desktop shaders with the sharper filter.
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> sharp_pixel_shader_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> sharp_rotated_pixel_shader_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> sharp_seam_pixel_shader_;
     Microsoft::WRL::ComPtr<ID3D11InputLayout> input_layout_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> vertex_buffer_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> constant_buffer_;
@@ -172,6 +197,16 @@ private:
     uint32_t width_ = 0;
     uint32_t height_ = 0;
     HANDLE frame_latency_waitable_ = nullptr;
+    // The swapchain signals once per present: after a frame that was not
+    // drawn its slot is still ours, and waiting again would block.
+    bool frame_slot_free_ = false;
+    Microsoft::WRL::ComPtr<IDXGIOutput> output_;
+    int early_vblanks_ = 0;
+    // What the frame on the display was drawn from.
+    bool picture_changed_ = true;
+    bool sharp_text_ = false;
+    Quat drawn_head_;
+    float drawn_fov_ = 0.0f;
     CameraSigns signs_;
 };
 

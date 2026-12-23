@@ -979,6 +979,11 @@ std::vector<Shot> shots() {
                         s.config.comfort.dim_mode = gt::DimMode::Manual;
                         s.config.comfort.night_tint = true;
                     }});
+    list.push_back({"comfort-sharp-1280x900-light", 1280, 900, 96, false, [](AppState& s) {
+                        base_state(s, false);
+                        s.page = AppPage::Comfort;
+                        s.config.comfort.sharp_text = true;
+                    }});
     list.push_back({"tracking-calibrating-1280x800", 1280, 800, 96, true, [](AppState& s) {
                         base_state(s, true);
                         s.page = AppPage::Tracking;
@@ -1182,7 +1187,7 @@ std::vector<Shot> shots() {
                         check_status_dot(name, 1280, 800, 96, bits, gt::ui::current_theme(s).text_faint, "faint");
                     }});
     // Slider knobs at both ends and the middle sit where a press maps.
-    list.push_back({"comfort-slider-ends-1280x800", 1280, 800, 96, true,
+    list.push_back({"comfort-slider-ends-1280x900", 1280, 900, 96, true,
                     [](AppState& s) {
                         base_state(s, true);
                         s.page = AppPage::Comfort;

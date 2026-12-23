@@ -1931,6 +1931,11 @@ void AppWindow::execute(int id, int arg) {
             save_comfort(state_);
             push_comfort_setting(state_, kUiNightTint);
             break;
+        case kUiSharpText:
+            state_.config.comfort.sharp_text = !state_.config.comfort.sharp_text;
+            save_comfort(state_);
+            push_comfort_setting(state_, kUiSharpText);
+            break;
         case kUiCursorToCenter:
             if (!state_.engine.send_command(kEngineMessageCursorToCenter, engine_error)) {
                 state_.set_banner(L"Cursor to centre needs a running workspace: " +

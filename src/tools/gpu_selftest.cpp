@@ -9,6 +9,7 @@
 
 #include "capture/desktop_duplication.h"
 #include "capture/dirty_rects.h"
+#include "imu/pose_smoother.h"
 #include "layout/layout.h"
 #include "render/renderer.h"
 #include "render/screen_overlap.h"
@@ -494,6 +495,34 @@ void test_capture_control(ID3D11Device* device, ID3D11DeviceContext* context) {
 
 // Windows blacks out protected content in the surface it hands out. When that
 // starts or stops the image changes without any rect: the copy must be whole.
+// A surface that changes size on a live duplication gets a new, empty copy
+// texture: copying only the changed rectangles into it left the rest black.
+void test_capture_new_size(ID3D11Device* device, ID3D11DeviceContext* context) {
+    gt::fake::Desktop desktop;
+    desktop.device = device;
+    desktop.context = context;
+    desktop.width = 64;
+    desktop.height = 64;
+    desktop.pixels.assign(64 * 64, 0xFF102030u);
+    gt::DesktopDuplicator capture;
+    std::string error;
+    gt::CapturedDesktop frame;
+    std::vector<uint32_t> texture;
+    const auto source = [&](IDXGIOutputDuplication** out) {
+        return gt::fake::Duplication::create(desktop, out);
+    };
+    bool ok = capture.initialize_for_test(device, context, source, error);
+    ok = ok && capture.poll(frame, error) == gt::CapturePollResult::Frame;
+    desktop.resize_quietly(96, 48);
+    desktop.pixels.assign(96 * 48, 0xFF405060u);
+    desktop.pixels[5] = 0xFFFFFFFFu;
+    desktop.dirty.push_back(RECT{5, 0, 6, 1});
+    desktop.image_pending = true;
+    ok = ok && capture.poll(frame, error) == gt::CapturePollResult::Frame && frame.desktop_updated &&
+         read_view(device, context, frame.texture.Get(), texture);
+    check(ok && texture == desktop.pixels, "a new surface size is copied whole, not only its changed part");
+}
+
 void test_capture_masking(ID3D11Device* device, ID3D11DeviceContext* context) {
     gt::fake::Desktop desktop;
     desktop.device = device;
@@ -886,6 +915,143 @@ std::vector<Scene> scenes() {
     return list;
 }
 
+// Skipping a frame must be invisible, and nothing that changes the picture may
+// be skipped.
+void test_unchanged_frames() {
+    Rng rng(77);
+    RenderRig rig;
+    if (!rig.original.init_offscreen(1280, 720, rig.error) ||
+        !rig.reference.init_offscreen(1280, 720, rig.error) ||
+        !rig.current.init_offscreen(1280, 720, rig.error, true) ||
+        !rig.shipping.init_offscreen(1280, 720, rig.error)) {
+        check(false, "unchanged frames: offscreen start: " + rig.error);
+        return;
+    }
+    gt::Renderer& r = rig.shipping;
+    const auto drawn = [&](const gt::Quat& pose) { r.render(pose, 46.0f, 0.0f); };
+    const gt::Quat pose = head_pose(3.0f, -1.0f, 0.5f);
+    const float pixel_deg = 46.0f / 1280.0f;
+    rig.set_layout(gt::default_layout());
+    check(r.picture_changes(pose, 46.0f), "unchanged frames: a new layout is drawn");
+    drawn(pose);
+    check(!r.picture_changes(pose, 46.0f), "unchanged frames: the same view again is not");
+    check(!r.picture_changes(head_pose(3.0f + 0.05f * pixel_deg, -1.0f, 0.5f), 46.0f) &&
+              r.picture_changes(head_pose(3.0f + 0.2f * pixel_deg, -1.0f, 0.5f), 46.0f) &&
+              r.picture_changes(head_pose(3.0f, -1.0f + 0.2f * pixel_deg, 0.5f), 46.0f),
+          "unchanged frames: a twentieth of a pixel is skipped, a fifth is drawn");
+    check(r.picture_changes(pose, 45.0f), "unchanged frames: a new field of view is drawn");
+    int slow_steps = 0;
+    int slow_drawn = 0;
+    float worst = 0.0f;
+    gt::Quat shown = pose;
+    for (; slow_steps < 400; ++slow_steps) {  // a creep of 0.03 px per frame
+        const gt::Quat now = head_pose(3.0f + 0.03f * pixel_deg * static_cast<float>(slow_steps), -1.0f, 0.5f);
+        if (r.picture_changes(now, 46.0f)) {
+            drawn(now);
+            shown = now;
+            ++slow_drawn;
+        }
+        worst = std::max(worst, gt::quat_angle_deg(gt::quat_multiply(gt::quat_conjugate(shown), now)));
+    }
+    std::printf("  a creep of 0.03 px/frame: %d of %d frames drawn, at most %.3f px behind\n",
+                slow_drawn, slow_steps, worst / pixel_deg);
+    check(slow_drawn > 80 && slow_drawn < 140 && worst < 0.11f * pixel_deg,
+          "unchanged frames: a slow creep is followed within a tenth of a pixel");
+    const auto redraws = [&](const char* what, auto&& change) {
+        drawn(shown);
+        const bool before = r.picture_changes(shown, 46.0f);
+        change();
+        check(!before && r.picture_changes(shown, 46.0f), std::string("unchanged frames: ") + what + " is drawn");
+    };
+    rig.add_image(rng, 480, 270);
+    redraws("a new desktop image", [&] { rig.set_texture(0, 0, gt::DesktopRotation::Identity); });
+    redraws("the same texture with new content", [&] { rig.set_texture(0, 0, gt::DesktopRotation::Identity); });
+    CursorShape shape = make_cursor(rng, gt::CursorShapeMode::Color);
+    gt::CursorUpdate u = shape.update;
+    u.shape_pixels = shape.pixels.data();
+    u.shape_bytes = shape.pixels.size();
+    u.position_updated = true;
+    u.visible = true;
+    u.desktop_width = 480;
+    u.desktop_height = 270;
+    redraws("a cursor move", [&] { rig.set_cursor(0, u); });
+    redraws("a brightness change", [&] { r.set_screen_color(1, 0.5f, 0.5f, 0.5f); });
+    redraws("the sharper filter", [&] { r.set_sharp_text(true); });
+    drawn(shown);
+    r.set_screen_color(1, 0.5f, 0.5f, 0.5f);
+    r.set_sharp_text(true);
+    check(!r.picture_changes(shown, 46.0f), "unchanged frames: setting the same values again is not");
+}
+
+// The sharper filter: flat areas stay exact, edges get more contrast, and
+// switching it off gives back the plain picture.
+void test_sharp_text() {
+    gt::Renderer r;
+    std::string error;
+    if (!r.init_offscreen(1280, 720, error)) {
+        check(false, "sharper text: offscreen start: " + error);
+        return;
+    }
+    gt::Layout layout = gt::default_layout();
+    r.set_layout(layout, error);
+    const auto upload_to = [&](DesktopImage& image) { return upload(r.device(), image); };
+    DesktopImage flat;
+    flat.width = 1920;
+    flat.height = 1080;
+    flat.pixels.assign(1920 * 1080, 0xFF6E5A3Cu);
+    DesktopImage text = flat;
+    for (UINT y = 0; y < text.height; ++y) {
+        for (UINT x = 0; x < text.width; ++x) {
+            text.pixels[static_cast<size_t>(y) * text.width + x] =
+                (x % 7 == 0 || y % 11 == 0) ? 0xFF101010u : 0xFFF0F0F0u;
+        }
+    }
+    const auto flat_view = upload_to(flat);
+    const auto text_view = upload_to(text);
+    const auto shot = [&](const auto& view, bool sharp, gt::DesktopRotation rotation) {
+        std::vector<uint32_t> pixels;
+        UINT w = 0;
+        UINT h = 0;
+        for (size_t s = 0; s < layout.screens.size(); ++s) {
+            r.set_screen_texture(s, view.Get(), error, rotation);
+        }
+        r.set_sharp_text(sharp);
+        r.render(head_pose(0.013f, 0.007f, 0.0f), 46.0f, 0.0f);
+        read_texture(r.device(), r.context(), r.target(), pixels, w, h);
+        return pixels;
+    };
+    const auto contrast = [](const std::vector<uint32_t>& p) {
+        double sum = 0.0;
+        for (size_t y = 200; y < 500; ++y) {
+            for (size_t x = 300; x < 980; ++x) {
+                sum += std::abs(static_cast<int>(p[y * 1280 + x] & 255u) -
+                                static_cast<int>(p[y * 1280 + x + 1] & 255u));
+            }
+        }
+        return sum / (300.0 * 680.0);
+    };
+    for (const auto rotation : {gt::DesktopRotation::Identity, gt::DesktopRotation::Rotate180}) {
+        const auto plain = shot(text_view, false, rotation);
+        const auto sharp = shot(text_view, true, rotation);
+        const auto again = shot(text_view, false, rotation);
+        const std::string name = rotation == gt::DesktopRotation::Identity ? "upright" : "rotated";
+        std::printf("  %s: mean edge contrast %.1f plain, %.1f sharper\n", name.c_str(),
+                    contrast(plain), contrast(sharp));
+        check(contrast(sharp) > contrast(plain) * 1.08, "sharper text: more edge contrast, " + name);
+        check(plain == again, "sharper text: off gives the plain picture back, " + name);
+        const auto a = shot(flat_view, false, rotation);
+        const auto b = shot(flat_view, true, rotation);
+        int worst = 0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            for (int shift = 0; shift < 24; shift += 8) {
+                worst = std::max(worst, std::abs(static_cast<int>((a[i] >> shift) & 255u) -
+                                                 static_cast<int>((b[i] >> shift) & 255u)));
+            }
+        }
+        check(worst <= 1, "sharper text: flat areas keep their colour, " + name);
+    }
+}
+
 void test_renderer() {
     Rng rng(20);
     RenderRig rig;
@@ -1064,6 +1230,9 @@ int main() {
     test_capture(device.Get(), context.Get(), true);
     test_capture_control(device.Get(), context.Get());
     test_capture_masking(device.Get(), context.Get());
+    test_capture_new_size(device.Get(), context.Get());
+    test_unchanged_frames();
+    test_sharp_text();
     test_renderer();
     std::printf("gpu_selftest: %s (%d failures)\n", g_failures == 0 ? "PASS" : "FAIL", g_failures);
     return g_failures == 0 ? 0 : 1;

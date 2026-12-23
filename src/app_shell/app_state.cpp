@@ -469,6 +469,9 @@ void push_comfort_setting(AppState& state, int ui_id) {
         sent = state.engine.send_command(
             kEngineMessageSetNightTint,
             static_cast<WPARAM>(comfort.night_tint ? comfort.night_tint_pct : 0), 0, error);
+    } else if (ui_id == kUiSharpText) {
+        sent = state.engine.send_command(kEngineMessageSetSharpText,
+                                         static_cast<WPARAM>(comfort.sharp_text ? 1 : 0), 0, error);
     }
     if (!sent) {
         state.add_event(L"view comfort not applied live (" + wide_from_utf8(error) +

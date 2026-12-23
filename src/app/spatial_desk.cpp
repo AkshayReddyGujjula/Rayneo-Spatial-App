@@ -479,6 +479,12 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
                 }
             }
             return 0;
+        case gt::kEngineMessageSetSharpText:
+            if (g_app != nullptr && wparam <= 1) {
+                g_app->comfort.sharp_text = wparam == 1;
+                std::printf("  sharper text %s\n", g_app->comfort.sharp_text ? "on" : "off");
+            }
+            return 0;
         case gt::kEngineMessageCursorToCenter:
             if (g_app != nullptr) {
                 g_app->cursor_to_center = true;
@@ -545,6 +551,7 @@ void print_usage() {
         "  --screen-brightness a,b,..  manual brightness %% per screen (10..100)\n"
         "  --focus-dim P   focus mode: brightness %% of screens you are not looking at\n"
         "  --night-tint P  warm night tint strength %% (0 = off)\n"
+        "  --sharp-text S  sharper filter for the screens on|off (default off)\n"
         "  --no-mag        disable the magnetometer heading lock even if calibrated\n"
         "  --mag-track-hard-iron  (experimental) follow head-worn magnets such as earbuds\n"
         "                  going in or out, instead of letting them rotate the workspace\n"
@@ -852,18 +859,14 @@ bool bind_desktop_captures(
 // window stays put rather than follow a stale name onto another display
 // (possibly a captured virtual one: invariant 8).
 //
-// Reads only (safe on any thread): true, with the display's rectangle, when
-// the window is not exactly on its display. `attached` (optional) tells whether
-// that display is there at all.
-bool window_off_display(HWND hwnd, const std::wstring& monitor_id, RECT& target,
-                        bool* attached = nullptr) {
-    if (attached != nullptr) {
-        *attached = true;
-    }
+// Live GDI name and rectangle of the display with this monitor id. False when
+// it is not part of the desktop now (unplugged, or known to Windows but
+// disconnected). Reads only (safe on any thread).
+bool find_display_by_id(const std::wstring& monitor_id, std::wstring& device_name, RECT& rect) {
     if (monitor_id.empty()) {
-        return false;  // no verified identity: never trust a possibly renumbered name
+        return false;
     }
-    std::wstring device_name;
+    device_name.clear();
     for (const auto& [name, id] : gt::live_device_identities()) {
         if (id == monitor_id) {
             device_name = name;
@@ -871,9 +874,6 @@ bool window_off_display(HWND hwnd, const std::wstring& monitor_id, RECT& target,
         }
     }
     if (device_name.empty()) {
-        if (attached != nullptr) {
-            *attached = false;
-        }
         return false;
     }
     struct Search {
@@ -896,11 +896,35 @@ bool window_off_display(HWND hwnd, const std::wstring& monitor_id, RECT& target,
             return TRUE;
         },
         reinterpret_cast<LPARAM>(&search));
-    RECT current{};
-    if (!search.found || !GetWindowRect(hwnd, &current) || EqualRect(&current, &search.rect)) {
+    rect = search.rect;
+    return search.found;
+}
+
+// Reads only (safe on any thread): true, with the display's rectangle, when
+// the window is not exactly on its display. `attached` (optional) tells whether
+// that display is there at all.
+bool window_off_display(HWND hwnd, const std::wstring& monitor_id, RECT& target,
+                        bool* attached = nullptr) {
+    if (attached != nullptr) {
+        *attached = true;
+    }
+    if (monitor_id.empty()) {
+        return false;  // no verified identity: never trust a possibly renumbered name
+    }
+    std::wstring device_name;
+    RECT rect{};
+    if (!find_display_by_id(monitor_id, device_name, rect)) {
+        // Gone, or still listed by Windows but not part of the desktop.
+        if (attached != nullptr) {
+            *attached = false;
+        }
         return false;
     }
-    target = search.rect;
+    RECT current{};
+    if (!GetWindowRect(hwnd, &current) || EqualRect(&current, &rect)) {
+        return false;
+    }
+    target = rect;
     return true;
 }
 
@@ -1411,13 +1435,50 @@ int wmain(int argc, wchar_t** argv) {
         }
         return 1;
     }
-    const MonitorEntry& target = monitors[selected];
-    const std::wstring render_device = target.name;
-    // Preview mode, or glasses that only came back during the wait above.
-    if (target.glasses && !opt.monitor_explicit && !glasses_rate.attempted()) {
-        glasses_rate.apply(opt.refresh_hz);
+    MonitorEntry target = monitors[selected];
+    // Stable identity of the render target, taken before any further mode
+    // change: GDI names renumber (bug 15), and a renumbered one can belong to
+    // a virtual display.
+    std::wstring render_monitor_id;
+    for (const auto& [name, id] : gt::live_device_identities()) {
+        if (_wcsicmp(name.c_str(), target.name.c_str()) == 0) {
+            render_monitor_id = id;
+            break;
+        }
     }
-    const int render_hz = gt::current_refresh_rate(render_device);
+    if (render_monitor_id.empty()) {
+        std::printf("warning: the render display has no monitor id; the render window will not "
+                    "follow it if Windows moves it\n");
+    }
+    // Name and rectangle again after something that can change them. Keeps the
+    // old ones while the display is away.
+    const auto refresh_target = [&] {
+        std::wstring name;
+        RECT rect{};
+        if (find_display_by_id(render_monitor_id, name, rect)) {
+            target.name = name;
+            target.rect = rect;
+        }
+    };
+    if (target.glasses && !opt.monitor_explicit) {
+        if (!glasses_rate.attempted()) {
+            // Preview mode, or glasses that only came back during the wait.
+            glasses_rate.apply(opt.refresh_hz);
+        } else {
+            // They dropped out during the switch and came back at Windows'
+            // stored rate: ask again before the rate decides the desktops'.
+            glasses_rate.reassert();
+        }
+        // The switch can blink the link: the window needs a display to open on.
+        for (int waited = 0; waited < 50 && !render_monitor_id.empty(); ++waited) {
+            std::wstring name;
+            RECT rect{};
+            if (find_display_by_id(render_monitor_id, name, rect)) break;
+            Sleep(100);
+        }
+        refresh_target();
+    }
+    const int render_hz = gt::current_refresh_rate(target.name);
     const int planned_hz = session_hz;
     session_hz = gt::session_refresh_target(opt.refresh_hz, render_hz);
     // Every later mode set of the virtual displays goes through here: the same
@@ -1437,6 +1498,7 @@ int wmain(int argc, wchar_t** argv) {
         std::printf("refresh: the render display runs at %d Hz, not the planned %d; "
                     "setting the virtual displays to match\n",
                     render_hz, planned_hz);
+        glasses_rate.accept_current();  // decided: the re-pin must not switch them again
         // Live names: a glasses link that dropped out meanwhile renumbers them.
         std::map<int, std::wstring> names;
         std::vector<gt::VirtualDisplayInfo> live_vdds;
@@ -1455,21 +1517,10 @@ int wmain(int argc, wchar_t** argv) {
         } else {
             std::printf("warning: the virtual displays keep their rate: %s\n", rate_error.c_str());
         }
+        refresh_target();  // the commit can rename or move the glasses
     }
     std::printf("refresh: target %d Hz, render display %d Hz, virtual displays target %d Hz\n",
                 opt.refresh_hz, render_hz, session_hz);
-    // Stable identity of the render target (GDI names renumber, bug 15).
-    std::wstring render_monitor_id;
-    for (const auto& [name, id] : gt::live_device_identities()) {
-        if (_wcsicmp(name.c_str(), render_device.c_str()) == 0) {
-            render_monitor_id = id;
-            break;
-        }
-    }
-    if (render_monitor_id.empty()) {
-        std::printf("warning: the render display has no monitor id; the render window will not "
-                    "follow it if Windows moves it\n");
-    }
     const int width = target.rect.right - target.rect.left;
     const int height = target.rect.bottom - target.rect.top;
     std::printf("rendering on [%d] %dx%d\n", selected, width, height);
@@ -1605,14 +1656,6 @@ int wmain(int argc, wchar_t** argv) {
     double next_stat = 1.0;
     const gt::CameraSigns signs;
 
-    gt::Housekeeper housekeeper;
-    if (!opt.log_path.empty()) {
-        housekeeper.open_log(gt::path_from_utf8(opt.log_path),
-                             "elapsed_s,tick_100us,gx_raw,gy_raw,gz_raw,bias_x,bias_y,bias_z,"
-                             "view_yaw_deg,view_pitch_deg,view_roll_deg,still,"
-                             "rest,adapt_state,corrected_rate_degs,stillness_degs,"
-                             "accel_dev_mps2,escape_rollbacks\n");
-    }
     std::error_code layout_time_error;
     auto layout_write_time =
         std::filesystem::last_write_time(gt::path_from_utf8(opt.layout_path), layout_time_error);
@@ -1631,6 +1674,15 @@ int wmain(int argc, wchar_t** argv) {
     watch.layout_time = layout_time_error
                             ? kNoLayoutTime
                             : static_cast<long long>(layout_write_time.time_since_epoch().count());
+    // Declared after everything its thread reads: destroyed (and joined) first.
+    gt::Housekeeper housekeeper;
+    if (!opt.log_path.empty()) {
+        housekeeper.open_log(gt::path_from_utf8(opt.log_path),
+                             "elapsed_s,tick_100us,gx_raw,gy_raw,gz_raw,bias_x,bias_y,bias_z,"
+                             "view_yaw_deg,view_pitch_deg,view_roll_deg,still,"
+                             "rest,adapt_state,corrected_rate_degs,stillness_degs,"
+                             "accel_dev_mps2,escape_rollbacks\n");
+    }
     // Windows re-attaches the detached laptop panel whenever a reload adds or
     // removes a virtual display (measured live 2026-11-18: it lands right of
     // the workspace and shoves the glasses further right), sometimes a moment
@@ -1785,10 +1837,9 @@ int wmain(int argc, wchar_t** argv) {
     // The render loop rewrites the status itself from here on.
     status_heartbeat.stop();
     double next_phase_publish = 0.0;
-    int display_check_countdown = 0;
-    bool glasses_missing = false;  // housekeeping thread only
     housekeeper.start(
-        [&, layout_path = gt::path_from_utf8(opt.layout_path)] {
+        [&, layout_path = gt::path_from_utf8(opt.layout_path), display_check_countdown = 0,
+         glasses_missing = false]() mutable {
             const double now_s = std::chrono::duration<double>(SteadyClock::now() - start).count();
             if (opt.virtual_displays) {
                 // Explorer's "toolbar already hidden on this side" notice
@@ -1844,10 +1895,18 @@ int wmain(int argc, wchar_t** argv) {
     // The pose the previous frame was drawn with, and the last frame period.
     gt::Quat drawn_head{};
     bool have_drawn_head = false;
+    // A frame is drawn this often even if nothing changed: it repairs whatever
+    // a display event did to the picture without telling the engine.
+    constexpr double kLongestUndrawnS = 0.25;
+    double last_drawn_s = -1.0;
+    uint64_t drawn_frames = 0;
+    uint64_t drawn_at_stat = 0;
+    renderer.refresh_output();
     double frame_period_s = 1.0 / 60.0;
     // This thread and the IMU thread sleep almost all the time but have a
     // deadline every frame; under load they must run before batch work.
     gt::set_deadline_thread(true);
+    gt::CapturedDesktop captured;  // reused: keeps its cursor buffer
     while (!state.quit) {
         // Wait for the swapchain first: everything after this line (messages,
         // desktop capture, head pose) is then as fresh as it can be when the
@@ -2087,7 +2146,6 @@ int wmain(int argc, wchar_t** argv) {
                 continue;
             }
 
-            gt::CapturedDesktop captured;
             std::string capture_error;
             const gt::CapturePollResult result =
                 captures[screen_index].duplicator->poll(captured, capture_error);
@@ -2237,8 +2295,19 @@ int wmain(int argc, wchar_t** argv) {
         prev_elapsed = elapsed;
         drawn_head = head;
         have_drawn_head = true;
-        renderer.render(head, opt.fov, static_cast<float>(elapsed));
-        if (!renderer.present()) {
+        // Most frames of a reading wearer would repeat the picture on the
+        // display. The pose is still checked at every refresh, so the first
+        // movement is drawn as soon as before.
+        ++frames;
+        renderer.set_sharp_text(state.comfort.sharp_text);
+        const bool draw = renderer.needs_render(head, opt.fov) ||
+                          elapsed - last_drawn_s >= kLongestUndrawnS;
+        if (draw) {
+            last_drawn_s = elapsed;
+            ++drawn_frames;
+            renderer.render(head, opt.fov, static_cast<float>(elapsed));
+        }
+        if (draw && !renderer.present()) {
             std::printf("present failed, exiting\n");
             engine_failed = true;
             fatal_detail = "present failed";
@@ -2247,7 +2316,6 @@ int wmain(int argc, wchar_t** argv) {
             publish_status(g_status);
             break;
         }
-        ++frames;
 
         if (housekeeper.log_open()) {
             const gt::Euler le = gt::camera_applied_euler(head, signs);
@@ -2322,15 +2390,18 @@ int wmain(int argc, wchar_t** argv) {
                                 imu.temperature_c());
                 }
                 if (late_samples > 0) {
-                    std::printf("  view: stabilise=%s late-pose gain %.1f ms, %.3f deg/frame\n",
+                    std::printf("  view: stabilise=%s late-pose gain %.1f ms, %.3f deg/frame drawn=%llu\n",
                                 opt.smoothing ? gt::reading_hold_name(state.comfort.stabilise_level) : "raw",
-                                late_gap_ms_sum / late_samples, late_diff_deg_sum / late_samples);
+                                late_gap_ms_sum / late_samples, late_diff_deg_sum / late_samples,
+                                static_cast<unsigned long long>(drawn_frames - drawn_at_stat));
                     late_gap_ms_sum = 0.0;
                     late_diff_deg_sum = 0.0;
                     late_samples = 0;
                 }
             }
             frames_at_stat = frames;
+            drawn_at_stat = drawn_frames;
+            renderer.refresh_output();
             g_status.fps = fps;
             g_status.elapsed_s = elapsed;
             if (!opt.no_imu && imu.mag_lock_active()) {

@@ -35,7 +35,7 @@ bool operator==(const ViewComfort& a, const ViewComfort& b) {
     return a.stabilise_level == b.stabilise_level && a.dim_mode == b.dim_mode &&
            a.screen_brightness_pct == b.screen_brightness_pct &&
            a.focus_dim_pct == b.focus_dim_pct && a.night_tint == b.night_tint &&
-           a.night_tint_pct == b.night_tint_pct;
+           a.night_tint_pct == b.night_tint_pct && a.sharp_text == b.sharp_text;
 }
 
 const char* stabilise_level_name(int level) {
@@ -173,6 +173,10 @@ void append_view_comfort_args(const ViewComfort& comfort, std::vector<std::strin
         arguments.push_back("--night-tint");
         arguments.push_back(std::to_string(comfort.night_tint_pct));
     }
+    if (comfort.sharp_text) {
+        arguments.push_back("--sharp-text");
+        arguments.push_back("on");
+    }
 }
 
 bool parse_view_comfort_arg(int argc, char** argv, int& index, ViewComfort& comfort,
@@ -181,7 +185,7 @@ bool parse_view_comfort_arg(int argc, char** argv, int& index, ViewComfort& comf
     const std::string name = argv[index];
     const bool known = name == "--stabilise" || name == "--dim-mode" ||
                        name == "--screen-brightness" || name == "--focus-dim" ||
-                       name == "--night-tint";
+                       name == "--night-tint" || name == "--sharp-text";
     if (!known) {
         return true;
     }
@@ -230,6 +234,14 @@ bool parse_view_comfort_arg(int argc, char** argv, int& index, ViewComfort& comf
             start = comma + 1;
         }
         comfort.screen_brightness_pct = parsed;
+        return true;
+    }
+    if (name == "--sharp-text") {
+        if (value != "on" && value != "off") {
+            error = "--sharp-text expects on or off";
+            return false;
+        }
+        comfort.sharp_text = value == "on";
         return true;
     }
     if (name == "--focus-dim") {

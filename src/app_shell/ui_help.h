@@ -59,6 +59,7 @@ enum class HelpTopic {
     ComfortDimMode,
     ComfortBrightness,
     ComfortFocusDim,
+    ComfortSharpText,
     ComfortNightTint,
     ComfortNightStrength,
     ComfortCursorCenter,
@@ -245,6 +246,10 @@ inline const wchar_t* help_text(HelpTopic topic) {
         case HelpTopic::ComfortFocusDim:
             return L"In Focus dimming, how bright the screens you are not looking at stay. "
                    L"Lower makes the looked-at screen stand out more.";
+        case HelpTopic::ComfortSharpText:
+            return L"Draws screens more sharply so small text stays crisp between pixels. Adds a little "
+                   L"work for the graphics chip; edges can look harsher and fine detail may shimmer as "
+                   L"you move. Try it while reading and keep whichever looks better. Applies live.";
         case HelpTopic::ComfortNightTint:
             return L"Warms all screens by cutting blue (and some green) light, for evening "
                    L"use. Applies live.";

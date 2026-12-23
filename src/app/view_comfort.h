@@ -36,6 +36,7 @@ struct ViewComfort {
     int focus_dim_pct = 40;  // Focus mode: brightness of the screens you are not looking at
     bool night_tint = false;
     int night_tint_pct = 50;  // warmth strength, 0..100
+    bool sharp_text = false;  // sharper filter for the desktop images
 };
 
 bool operator==(const ViewComfort& a, const ViewComfort& b);
