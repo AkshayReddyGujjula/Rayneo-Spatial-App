@@ -1020,6 +1020,21 @@ void test_glasses_rate() {
         check(fake.hz() == 60 && fake.changes == before,
               "once 60 Hz is accepted nothing switches them again");
     }
+    for (const bool link_down : {false, true}) {
+        // Asked to stop while they run at the session rate, or while the link
+        // is down: a commit that drops them to 60 Hz is not undone any more.
+        FakeGlasses fake;
+        gt::GlassesRateSession session(fake.ops());
+        session.plan(120);
+        session.apply(120);
+        fake.attached = !link_down;
+        session.accept_current();
+        fake.attached = true;
+        fake.live = fake.stored;
+        session.reassert();
+        check(fake.hz() == 60, link_down ? "no more rate requests after a stop with the link down"
+                                         : "no more rate requests after a stop at 120 Hz");
+    }
     {
         FakeGlasses fake;
         gt::GlassesRateSession session(fake.ops());

@@ -110,6 +110,7 @@ private:
     int original_hz_ = 0;  // as Windows reported it (59 stays 59)
     int applied_hz_ = 0;   // nominal
     int reassert_failures_ = 0;
+    bool reassert_stopped_ = false;
     bool attempted_ = false;
     bool changed_ = false;
 };

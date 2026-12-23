@@ -54,7 +54,8 @@ The controller window costs 12.5 million cycles/s while shown on the Home page a
 - The switch from 60 to 120 Hz can blink the glasses' link. In 1 of about 30 starts Windows then built its
   own arrangement: laptop panel back as the primary, one virtual desktop gone, start failed. The engine now
   checks the arrangement after the switch and puts it back (AGENTS.md bug 48). Tested by injecting exactly that
-  arrangement at the start and 8 s into a session: 120 fps again after about 4 s, everything restored on exit.
+  arrangement at the start, twice in a row, and 8 s into a session: 120 fps again after about 4-6 s each time,
+  everything restored on exit.
 - Windows can remember a virtual display as switched off. Every later start then failed, in the old version
   too. It is attached explicitly now (bug 49).
 - After Stop from the controller the taskbar's auto-hide setting was lost, in the old version too (bug 51).

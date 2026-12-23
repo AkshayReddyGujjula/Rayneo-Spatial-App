@@ -322,8 +322,13 @@ ArrangementResult hold_workspace_arrangement(const ArrangementRepairOps& ops, in
 // centre is the primary, and `panel_name` (may be empty) is detached.
 bool workspace_arrangement_holds(const std::vector<ConfiguredDisplay>& displays, int center_driver,
                                  const std::wstring& panel_name);
+// True when one of these driver indices has no active display.
+bool virtual_display_missing(const std::vector<int>& driver_indices);
+bool is_primary_display(const std::wstring& device_name);
 // Attaches the virtual displays of `displays` that are not part of the desktop
-// (right of everything; the caller positions them). True when all are attached.
+// (right of everything; the caller positions them). They are found by driver
+// index and only ever on a Parsec adapter: names renumber (bug 15). True when
+// all are attached.
 bool reattach_virtual_displays(const std::vector<ConfiguredDisplay>& displays, std::string& error);
 // wait_for_virtual_displays() for displays that were just added. Windows
 // remembers "this display is off" for a set of monitors (left behind by a

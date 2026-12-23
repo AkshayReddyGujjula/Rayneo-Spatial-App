@@ -872,10 +872,16 @@ void Renderer::shutdown() {
     }
     if (frame_latency_waitable_ != nullptr) CloseHandle(frame_latency_waitable_);
     frame_latency_waitable_ = nullptr;
+    frame_slot_free_ = false;
+    picture_changed_ = true;
+    output_.Reset();
     swapchain_.Reset();
     offscreen_.Reset();
     render_target_.Reset();
     depth_view_.Reset();
+    sharp_pixel_shader_.Reset();
+    sharp_rotated_pixel_shader_.Reset();
+    sharp_seam_pixel_shader_.Reset();
     vertex_shader_.Reset();
     seam_vertex_shader_.Reset();
     seam_pixel_shader_.Reset();
@@ -1060,7 +1066,11 @@ void Renderer::render(const Quat& head, float fov_horizontal_deg, float time_s) 
         context_->Draw(6, screen.vertex_start);
     }
 
-    if (!update_cursor_batch() || cursor_count_ == 0) return;
+    if (!update_cursor_batch()) {
+        picture_changed_ = true;  // the cursor is missing: draw again
+        return;
+    }
+    if (cursor_count_ == 0) return;
     ID3D11Buffer* cursor_buffers[] = {cursor_vertex_buffer_.Get()};
     context_->IASetVertexBuffers(0, 1, cursor_buffers, &stride, &offset);
     if (depth_test_) context_->OMSetDepthStencilState(cursor_depth_state_.Get(), 0);
@@ -1090,9 +1100,11 @@ void Renderer::render(const Quat& head, float fov_horizontal_deg, float time_s) 
 void Renderer::wait_for_frame() {
     if (!frame_slot_free_) {
         if (frame_latency_waitable_ != nullptr) {
-            WaitForSingleObjectEx(frame_latency_waitable_, 1000, FALSE);
+            frame_slot_free_ =
+                WaitForSingleObjectEx(frame_latency_waitable_, 1000, FALSE) == WAIT_OBJECT_0;
+        } else {
+            frame_slot_free_ = true;
         }
-        frame_slot_free_ = true;
         return;
     }
     const auto before = std::chrono::steady_clock::now();

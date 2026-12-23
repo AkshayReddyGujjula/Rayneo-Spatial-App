@@ -276,7 +276,7 @@ bool GlassesRateSession::apply(int target_hz) {
 }
 
 void GlassesRateSession::reassert() {
-    if (!changed_ || reassert_failures_ >= 3) {
+    if (!changed_ || reassert_stopped_ || reassert_failures_ >= 3) {
         return;
     }
     const std::wstring device = ops_.resolve(monitor_id_);
@@ -291,6 +291,8 @@ void GlassesRateSession::reassert() {
 }
 
 void GlassesRateSession::accept_current() {
+    // Whatever they run at now, and also when the link is down right now.
+    reassert_stopped_ = true;
     const std::wstring device = ops_.resolve(monitor_id_);
     DEVMODEW current{};
     if (!changed_ || device.empty() || !ops_.read_mode(device, current)) {

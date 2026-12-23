@@ -38,6 +38,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -1460,6 +1461,16 @@ int wmain(int argc, wchar_t** argv) {
             target.rect = rect;
         }
     };
+    // The switch can blink the link: the window needs a display to open on.
+    const auto wait_for_target = [&] {
+        for (int waited = 0; waited < 50 && !render_monitor_id.empty(); ++waited) {
+            std::wstring name;
+            RECT rect{};
+            if (find_display_by_id(render_monitor_id, name, rect)) break;
+            Sleep(100);
+        }
+        refresh_target();
+    };
     if (target.glasses && !opt.monitor_explicit) {
         if (!glasses_rate.attempted()) {
             // Preview mode, or glasses that only came back during the wait.
@@ -1469,14 +1480,7 @@ int wmain(int argc, wchar_t** argv) {
             // stored rate: ask again before the rate decides the desktops'.
             glasses_rate.reassert();
         }
-        // The switch can blink the link: the window needs a display to open on.
-        for (int waited = 0; waited < 50 && !render_monitor_id.empty(); ++waited) {
-            std::wstring name;
-            RECT rect{};
-            if (find_display_by_id(render_monitor_id, name, rect)) break;
-            Sleep(100);
-        }
-        refresh_target();
+        wait_for_target();
     }
     // The laptop panel the takeover detached: its live GDI name (empty when it
     // no longer enumerates; its old name may then belong to another panel, bug
@@ -1525,12 +1529,12 @@ int wmain(int argc, wchar_t** argv) {
         }
         gt::ArrangementRepairOps repair;
         repair.holds = [&] {
-            std::wstring panel;
-            RECT home{};
-            find_detached_panel(panel, home);
             int steady = 0;
             for (int waited = 0; waited < 10 && steady < 3; ++waited) {
                 if (waited > 0) Sleep(100);
+                std::wstring panel;  // every time: it can come back under another name
+                RECT home{};
+                find_detached_panel(panel, home);
                 steady = gt::workspace_arrangement_holds(virtual_displays, center_driver, panel)
                              ? steady + 1
                              : 0;
@@ -1564,7 +1568,7 @@ int wmain(int argc, wchar_t** argv) {
         }
         if (held == gt::ArrangementResult::Repaired) {
             std::printf("the workspace arrangement is back in place\n");
-            refresh_target();
+            wait_for_target();
         }
     }
     const int render_hz = gt::current_refresh_rate(target.name);
@@ -1794,105 +1798,104 @@ int wmain(int argc, wchar_t** argv) {
     // Returns a fatal error only when the capture rebind failed: the bindings
     // may then hold released duplicators, so the engine must leave through the
     // normal display restore before the next capture poll.
-    const auto reassert_laptop_detach = [&]() -> std::string {
-        std::wstring panel_name;
-        RECT pristine_rect{};
-        if (!find_detached_panel(panel_name, pristine_rect)) {
-            return {};
-        }
-        // Windows can drop a virtual desktop as well when it brings the panel
-        // back (and makes that the primary): those go first.
-        if (std::any_of(virtual_displays.begin(), virtual_displays.end(), [](const auto& display) {
-                return !gt::is_display_attached(display.device_name);
-            })) {
-            std::string attach_error;
-            const auto bound = virtual_displays;  // what the captures are bound to
-            std::printf("Windows dropped a virtual desktop; attaching it again\n");
-            if (!gt::reattach_virtual_displays(virtual_displays, attach_error) ||
-                !repin_desktops(attach_error)) {
-                std::printf("warning: could not put the virtual desktops back yet: %s\n",
-                            attach_error.c_str());
-            }
-            virtual_displays = bound;  // the re-pin below compares and rebinds
-            repin_pending = true;
-        }
-        // The centre desktop's own extent (1080 x 1920 when it is portrait).
-        const RECT center_rect = gt::center_desktop_rect(virtual_displays);
-        const size_t known_windows = topology_guard.topo.migrated_windows.size();
-        std::string redetach_error;
-        if (gt::redetach_internal_display(panel_name, pristine_rect, center_rect,
-                                          topology_guard.topo.migrated_windows,
-                                          redetach_error)) {
-            std::printf("Windows re-attached the laptop display; detached it again "
-                        "(%zu more windows recorded for the restore)\n",
-                        topology_guard.topo.migrated_windows.size() - known_windows);
-            repin_pending = true;
-        } else if (!redetach_error.empty()) {
-            ++redetach_failures;
-            std::printf("warning: could not detach the re-attached laptop display "
-                        "(attempt %d of 3): %s\n",
-                        redetach_failures, redetach_error.c_str());
-            if (redetach_failures >= 3) {
-                redetach_watch_until = -1.0;  // leave it attached; the restore still works
-            }
-        }
-        const double now_s = std::chrono::duration<double>(SteadyClock::now() - start).count();
-        if (!repin_pending || now_s < next_repin_try) {
-            return {};
-        }
-        // The detach can make Windows compact the arrangement: re-pin the
-        // virtual desktops (a no-op when nothing moved). Names come fresh from
-        // the driver index: the detach is churn, and GDI names renumber
-        // across churn (bug 15).
+    //
+    // Puts dropped virtual desktops back, re-pins all of them and rebinds the
+    // captures whose output changed. False with `detail` set: try again later.
+    const auto repin_and_rebind = [&](const char* phase, std::string& detail, std::string& fatal) {
         gt::WorkspacePlan replan;
-        std::string pin_error;
-        std::vector<gt::VirtualDisplayInfo> live_vdds;
-        if (!gt::wait_for_virtual_displays(vdd.display_indices(), 2000, "re-detach", live_vdds,
-                                           pin_error)) {
-            std::printf("warning: virtual desktops not ready after the re-detach; retrying: %s\n",
-                        pin_error.c_str());
-            // repin_pending stays set; space the blocking waits out so frames
-            // keep rendering between retries.
-            // Capped so a last retry still lands inside the watch, but never
-            // sooner than 0.5 s (no back-to-back blocking waits).
-            const double retry_now =
-                std::chrono::duration<double>(SteadyClock::now() - start).count();
-            next_repin_try = std::max(retry_now + 0.5,
-                                      std::min(retry_now + 3.0, redetach_watch_until - 0.75));
-            return {};
-        }
-        repin_pending = false;
-        bool pinned_ok =
-            gt::plan_workspace_for_layout(layout, vdd.display_indices(), replan, pin_error);
+        std::vector<gt::VirtualDisplayInfo> live;
         std::vector<gt::ConfiguredDisplay> pinned;
-        if (pinned_ok) {
-            std::map<int, std::wstring> names;
-            for (const auto& display : live_vdds) {
-                if (display.active) names[display.driver_index] = display.device_name;
-            }
-            pinned_ok = reposition_desktops(replan, names, pinned, pin_error);
+        // Names come fresh from the driver index: GDI names renumber across
+        // churn (bug 15).
+        if (!gt::reattach_virtual_displays(virtual_displays, detail) ||
+            !gt::wait_for_virtual_displays(vdd.display_indices(), 2000, phase, live, detail) ||
+            !gt::plan_workspace_for_layout(layout, vdd.display_indices(), replan, detail) ||
+            !reposition_desktops(replan, gt::active_virtual_display_names(live), pinned, detail)) {
+            return false;
         }
-        if (!pinned_ok) {
-            std::printf("warning: could not re-pin the virtual desktops after the re-detach; "
-                        "retrying: %s\n",
-                        pin_error.c_str());
-            // Windows can recall a saved arrangement after the detach: keep
-            // the re-pin pending for later ticks of the watch, spaced as above.
-            repin_pending = true;
-            const double retry_now =
-                std::chrono::duration<double>(SteadyClock::now() - start).count();
-            next_repin_try = std::max(retry_now + 0.5,
-                                      std::min(retry_now + 3.0, redetach_watch_until - 0.75));
-        } else if (pinned != virtual_displays) {
+        if (pinned != virtual_displays) {
             // Same reuse rule as a reload: unchanged outputs keep their capture.
-            if (!bind_desktop_captures(renderer, layout, pinned, captures, pin_error)) {
-                return "capture rebind after the laptop re-detach failed: " + pin_error;
+            if (!bind_desktop_captures(renderer, layout, pinned, captures, detail)) {
+                fatal = "capture rebind after the laptop re-detach failed: " + detail;
+                return false;
             }
             virtual_displays = std::move(pinned);
             capture_states.assign(captures.size(), gt::CaptureTier{});
         }
         fit_window_to_display(hwnd, render_monitor_id);
-        return {};
+        return true;
+    };
+    const auto reassert_laptop_detach = [&]() -> std::string {
+        if (!topology_guard.armed) {
+            return {};
+        }
+        const auto elapsed_now = [&] {
+            return std::chrono::duration<double>(SteadyClock::now() - start).count();
+        };
+        // Blocking waits are spaced out so frames keep rendering between
+        // retries: a last retry still lands inside the watch, but never sooner
+        // than 0.5 s.
+        const auto retry_later = [&](const std::string& why) {
+            std::printf("warning: could not put the virtual desktops back yet; retrying: %s\n",
+                        why.c_str());
+            const double now_s = elapsed_now();
+            next_repin_try =
+                std::max(now_s + 0.5, std::min(now_s + 3.0, redetach_watch_until - 0.75));
+        };
+        std::string detail;
+        std::string fatal;
+        std::wstring panel_name;
+        RECT pristine_rect{};
+        find_detached_panel(panel_name, pristine_rect);
+        // When Windows also dropped a virtual desktop, or made the panel the
+        // primary, the desktops go first: a primary display cannot be detached
+        // and its windows would be moved onto itself.
+        if (gt::virtual_display_missing(vdd.display_indices()) ||
+            (!panel_name.empty() && gt::is_primary_display(panel_name))) {
+            if (elapsed_now() < next_repin_try) {
+                return {};
+            }
+            std::printf("Windows replaced the workspace arrangement; setting it again\n");
+            if (!repin_and_rebind("re-pin", detail, fatal)) {
+                if (fatal.empty()) retry_later(detail);
+                return fatal;
+            }
+            repin_pending = false;
+            panel_name.clear();
+            find_detached_panel(panel_name, pristine_rect);
+        }
+        if (!panel_name.empty()) {
+            // The centre desktop's own extent (1080 x 1920 when it is portrait).
+            const RECT center_rect = gt::center_desktop_rect(virtual_displays);
+            const size_t known_windows = topology_guard.topo.migrated_windows.size();
+            std::string redetach_error;
+            if (gt::redetach_internal_display(panel_name, pristine_rect, center_rect,
+                                              topology_guard.topo.migrated_windows,
+                                              redetach_error)) {
+                std::printf("Windows re-attached the laptop display; detached it again "
+                            "(%zu more windows recorded for the restore)\n",
+                            topology_guard.topo.migrated_windows.size() - known_windows);
+                repin_pending = true;
+            } else if (!redetach_error.empty()) {
+                ++redetach_failures;
+                std::printf("warning: could not detach the re-attached laptop display "
+                            "(attempt %d of 3): %s\n",
+                            redetach_failures, redetach_error.c_str());
+                if (redetach_failures >= 3) {
+                    redetach_watch_until = -1.0;  // leave it attached; the restore still works
+                }
+            }
+        }
+        if (!repin_pending || elapsed_now() < next_repin_try) {
+            return {};
+        }
+        // The detach can make Windows compact the arrangement or recall a
+        // saved one: re-pin the desktops (a no-op when nothing moved).
+        repin_pending = !repin_and_rebind("re-detach", detail, fatal);
+        if (repin_pending && fatal.empty()) {
+            retry_later(detail);
+        }
+        return fatal;
     };
     double next_capture_error_log = 0.0;
     int consecutive_capture_failures = 0;
@@ -2082,8 +2085,12 @@ int wmain(int argc, wchar_t** argv) {
                         },
                         [](const std::vector<int>& indices, int timeout_ms, const char* phase,
                            std::vector<gt::VirtualDisplayInfo>& displays, std::string& detail) {
-                            return gt::wait_for_added_virtual_displays(indices, timeout_ms, phase,
-                                                                       displays, detail);
+                            // Not for displays a rollback is about to remove.
+                            return std::string_view(phase) == "reload rollback settle"
+                                       ? gt::wait_for_virtual_displays(indices, timeout_ms, phase,
+                                                                       displays, detail)
+                                       : gt::wait_for_added_virtual_displays(
+                                             indices, timeout_ms, phase, displays, detail);
                         },
                         reposition_desktops,
                         [&](const auto& displays, std::string& detail) {
@@ -2094,7 +2101,6 @@ int wmain(int argc, wchar_t** argv) {
                             return bind_desktop_captures(renderer, layout, displays, captures, detail);
                         },
                     };
-                    const size_t screens_before = vdd.display_indices().size();
                     status_heartbeat.start();
                     reload_ok = gt::reload_workspace(layout, candidate, virtual_displays, ops,
                                                      reload_error, rollback_error);
@@ -2113,8 +2119,8 @@ int wmain(int argc, wchar_t** argv) {
                     watch.fast_until = reloaded_s + 30.0;
                     // Any add or remove (a rollback included) can re-attach
                     // the laptop panel; a fatal rollback quits below anyway.
-                    if (rollback_error.empty() &&
-                        candidate.screens.size() != screens_before) {
+                    // So can the glasses' rate, set again after any reload.
+                    if (rollback_error.empty()) {
                         // From now, not from the tick: the reload blocks for seconds.
                         redetach_watch_until =
                             std::chrono::duration<double>(SteadyClock::now() - start).count() +

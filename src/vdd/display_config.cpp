@@ -1371,7 +1371,8 @@ bool commit_topology_snapshots(const std::vector<DisplayModeSnapshot>& snapshots
             }
         }
     }
-    return staged && commit_display_changes() == DISP_CHANGE_SUCCESSFUL;
+    // Always committed: a half staged batch must not stay pending.
+    return commit_display_changes() == DISP_CHANGE_SUCCESSFUL && staged;
 }
 
 }  // namespace
@@ -1502,15 +1503,94 @@ bool workspace_arrangement_holds(const std::vector<ConfiguredDisplay>& displays,
     });
 }
 
+namespace {
+
+// A Parsec adapter that is off but alive (it lists modes; the ghosts earlier
+// displays leave behind do not). `driver_index` is -1 when Windows dropped the
+// monitor's identity with the display.
+struct InactiveVirtualAdapter {
+    std::wstring name;
+    int driver_index = -1;
+};
+
+std::vector<InactiveVirtualAdapter> inactive_virtual_adapters() {
+    std::vector<InactiveVirtualAdapter> found;
+    DISPLAY_DEVICEW adapter{};
+    adapter.cb = sizeof(adapter);
+    for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &adapter, 0); ++i) {
+        InactiveVirtualAdapter entry;
+        entry.name = adapter.DeviceName;
+        const bool candidate = (adapter.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) == 0 &&
+                               contains_case_insensitive(adapter.DeviceString, L"parsec");
+        adapter = DISPLAY_DEVICEW{};
+        adapter.cb = sizeof(adapter);
+        if (!candidate || refresh_rates(entry.name, 1920, 1080).empty()) continue;
+        DISPLAY_DEVICEW monitor{};
+        monitor.cb = sizeof(monitor);
+        for (DWORD m = 0; EnumDisplayDevicesW(entry.name.c_str(), m, &monitor,
+                                              EDD_GET_DEVICE_INTERFACE_NAME); ++m) {
+            const std::wstring id = monitor.DeviceID;
+            if (contains_case_insensitive(id, L"PSCCDD0")) {
+                entry.driver_index = parse_vdd_driver_index(id);
+                break;
+            }
+            monitor = DISPLAY_DEVICEW{};
+            monitor.cb = sizeof(monitor);
+        }
+        found.push_back(std::move(entry));
+    }
+    return found;
+}
+
+std::set<int> missing_virtual_displays(const std::vector<int>& driver_indices) {
+    std::set<int> missing(driver_indices.begin(), driver_indices.end());
+    for (const VirtualDisplayInfo& display : enumerate_virtual_displays()) {
+        if (display.active) missing.erase(display.driver_index);
+    }
+    return missing;
+}
+
+}  // namespace
+
+bool virtual_display_missing(const std::vector<int>& driver_indices) {
+    return !missing_virtual_displays(driver_indices).empty();
+}
+
+bool is_primary_display(const std::wstring& device_name) { return adapter_is_primary(device_name); }
+
 bool reattach_virtual_displays(const std::vector<ConfiguredDisplay>& displays, std::string& error) {
+    std::vector<int> indices;
+    for (const ConfiguredDisplay& display : displays) indices.push_back(display.driver_index);
+    const std::set<int> missing = missing_virtual_displays(indices);
+    if (missing.empty()) return true;
+    std::vector<InactiveVirtualAdapter> off = inactive_virtual_adapters();
     int slot_x = GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN);
     std::vector<std::wstring> staged;
     for (const ConfiguredDisplay& display : displays) {
-        // A dropped display has no monitor identity left, only its adapter
-        // name. Names renumber (bug 15): one that is in use is left alone.
-        if (is_display_attached(display.device_name)) {
+        if (!missing.contains(display.driver_index)) {
             continue;
         }
+        // By identity; without one, the adapter it was on, then any that is off.
+        auto match = std::find_if(off.begin(), off.end(), [&](const auto& entry) {
+            return entry.driver_index == display.driver_index;
+        });
+        if (match == off.end()) {
+            match = std::find_if(off.begin(), off.end(), [&](const auto& entry) {
+                return entry.driver_index < 0 && entry.name == display.device_name;
+            });
+        }
+        if (match == off.end()) {
+            match = std::find_if(off.begin(), off.end(),
+                                 [](const auto& entry) { return entry.driver_index < 0; });
+        }
+        if (match == off.end()) {
+            commit_display_changes();  // nothing may stay pending
+            error = "virtual display " + std::to_string(display.driver_index) +
+                    " has no adapter to attach";
+            return false;
+        }
+        const std::wstring name = match->name;
+        off.erase(match);
         DEVMODEW mode{};
         mode.dmSize = sizeof(mode);
         mode.dmPelsWidth = static_cast<DWORD>(display.width);
@@ -1521,19 +1601,16 @@ bool reattach_virtual_displays(const std::vector<ConfiguredDisplay>& displays, s
         mode.dmPosition.y = 0;
         mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_POSITION |
                         DM_DISPLAYORIENTATION;
-        const LONG result = ChangeDisplaySettingsExW(display.device_name.c_str(), &mode, nullptr,
+        const LONG result = ChangeDisplaySettingsExW(name.c_str(), &mode, nullptr,
                                                      CDS_UPDATEREGISTRY | CDS_NORESET, nullptr);
         if (result != DISP_CHANGE_SUCCESSFUL) {
             commit_display_changes();  // nothing may stay pending
-            error = "Windows rejected re-attaching " + ascii_device_name(display.device_name) +
+            error = "Windows rejected re-attaching " + ascii_device_name(name) +
                     " (code " + std::to_string(result) + ")";
             return false;
         }
         slot_x += display.width;
-        staged.push_back(display.device_name);
-    }
-    if (staged.empty()) {
-        return true;
+        staged.push_back(name);
     }
     const LONG committed = commit_display_changes();
     for (const std::wstring& name : staged) {
@@ -1550,42 +1627,14 @@ namespace {
 
 // Attaches the virtual displays of `driver_indices` that exist but are off.
 int attach_inactive_virtual_displays(const std::vector<int>& driver_indices) {
-    std::set<int> missing(driver_indices.begin(), driver_indices.end());
-    for (const VirtualDisplayInfo& display : enumerate_virtual_displays()) {
-        if (display.active) missing.erase(display.driver_index);
-    }
     std::vector<ConfiguredDisplay> off;
-    DISPLAY_DEVICEW adapter{};
-    adapter.cb = sizeof(adapter);
-    for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &adapter, 0); ++i) {
-        const std::wstring name = adapter.DeviceName;
-        const bool attached = (adapter.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) != 0;
-        adapter = DISPLAY_DEVICEW{};
-        adapter.cb = sizeof(adapter);
-        if (attached) continue;
-        DISPLAY_DEVICEW monitor{};
-        monitor.cb = sizeof(monitor);
-        for (DWORD m = 0; EnumDisplayDevicesW(name.c_str(), m, &monitor,
-                                              EDD_GET_DEVICE_INTERFACE_NAME); ++m) {
-            const std::wstring id = monitor.DeviceID;
-            monitor = DISPLAY_DEVICEW{};
-            monitor.cb = sizeof(monitor);
-            if (!contains_case_insensitive(id, L"PSCCDD0")) continue;
-            const int driver_index = parse_vdd_driver_index(id);
-            if (!missing.contains(driver_index)) continue;
-            // Earlier displays leave ghosts with the same id; those list no modes.
-            const int refresh = choose_refresh_rate(refresh_rates(name, 1920, 1080), 60);
-            if (refresh == 0) continue;
-            missing.erase(driver_index);
-            ConfiguredDisplay display;
-            display.driver_index = driver_index;
-            display.device_name = name;
-            display.width = 1920;
-            display.height = 1080;
-            display.refresh_hz = refresh;
-            off.push_back(std::move(display));
-            break;
-        }
+    for (const int driver_index : missing_virtual_displays(driver_indices)) {
+        ConfiguredDisplay display;
+        display.driver_index = driver_index;
+        display.width = 1920;
+        display.height = 1080;
+        display.refresh_hz = 60;  // every driver version lists it; the takeover sets the real one
+        off.push_back(std::move(display));
     }
     if (off.empty()) return 0;
     std::printf("Windows keeps %zu new virtual display(s) switched off; attaching\n", off.size());

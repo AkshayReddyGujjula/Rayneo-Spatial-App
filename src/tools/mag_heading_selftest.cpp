@@ -380,6 +380,44 @@ int main() {
         check(returns == 0 && moved < 0.05f, "a recenter forgets the old reference", moved, 0.05f);
     }
 
+    std::printf("mag_heading_selftest: a recenter during a disturbance stays where it was put\n");
+    {
+        MagHeadingLock lock;
+        lock.configure(MagHeadingLock::Config{});
+        float yaw_error = 0.0f;
+        run_loop(lock, yaw_error, 0.0f, 3.0f);
+        run_loop(lock, yaw_error, 0.0f, 2.0f, 1.5f);  // something magnetic comes close
+        yaw_error = 10.0f;                            // drift since the last good sample
+        run_loop(lock, yaw_error, 0.0f, 1.0f, 1.5f);
+        const bool disturbed = lock.state() == MagHeadingLock::State::disturbed;
+        const float centre = yaw_error;
+        lock.note_recenter();
+        run_loop(lock, yaw_error, 0.0f, 30.0f);  // the field is normal again
+        std::printf("  the new centre moved %.3f deg\n", std::fabs(yaw_error - centre));
+        check(disturbed && std::fabs(yaw_error - centre) < 0.05f,
+              "the old reference does not pull the new centre away", std::fabs(yaw_error - centre), 0.05f);
+        check(lock.state() == MagHeadingLock::State::locked, "locked on the new centre",
+              static_cast<float>(lock.state()), 2.0f);
+    }
+    {
+        // Recentered just after the field came back, while the lock still sees
+        // the whole drift: all of it belongs to the old centre.
+        MagHeadingLock lock;
+        lock.configure(MagHeadingLock::Config{});
+        float yaw_error = 0.0f;
+        run_loop(lock, yaw_error, 0.0f, 3.0f);
+        run_loop(lock, yaw_error, 0.0f, 2.0f, 1.5f);
+        yaw_error = 10.0f;
+        run_loop(lock, yaw_error, 0.0f, 0.1f);
+        const float centre = yaw_error;
+        lock.note_recenter();
+        run_loop(lock, yaw_error, 0.0f, 30.0f);
+        std::printf("  recentered 0.1 s after the field returned: moved %.3f deg\n",
+                    std::fabs(yaw_error - centre));
+        check(std::fabs(yaw_error - centre) < 0.3f, "the error measured on return is the current one",
+              std::fabs(yaw_error - centre), 0.3f);
+    }
+
     std::printf("mag_heading_selftest: a recenter stays where it was put\n");
     {
         MagHeadingLock lock;

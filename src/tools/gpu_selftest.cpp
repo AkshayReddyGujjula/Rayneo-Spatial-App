@@ -523,6 +523,36 @@ void test_capture_new_size(ID3D11Device* device, ID3D11DeviceContext* context) {
     check(ok && texture == desktop.pixels, "a new surface size is copied whole, not only its changed part");
 }
 
+// Measured on an Intel Arc 140V: the first frame of a duplication carries no
+// present time and an all-zero surface.
+void test_capture_placeholder(ID3D11Device* device, ID3D11DeviceContext* context) {
+    gt::fake::Desktop desktop;
+    desktop.device = device;
+    desktop.context = context;
+    desktop.width = 64;
+    desktop.height = 64;
+    desktop.pixels.assign(64 * 64, 0u);
+    gt::DesktopDuplicator capture;
+    std::string error;
+    gt::CapturedDesktop frame;
+    std::vector<uint32_t> texture;
+    const auto source = [&](IDXGIOutputDuplication** out) {
+        const HRESULT made = gt::fake::Duplication::create(desktop, out);
+        desktop.image_pending = false;
+        desktop.dirty.clear();
+        desktop.pointer_pending = true;
+        return made;
+    };
+    bool ok = capture.initialize_for_test(device, context, source, error) &&
+              capture.poll(frame, error) == gt::CapturePollResult::Frame && frame.desktop_updated;
+    desktop.pixels.assign(64 * 64, 0xFF203040u);
+    desktop.dirty.push_back(RECT{0, 0, 1, 1});
+    desktop.image_pending = true;
+    ok = ok && capture.poll(frame, error) == gt::CapturePollResult::Frame &&
+         read_view(device, context, frame.texture.Get(), texture);
+    check(ok && texture == desktop.pixels, "the picture after an empty first frame is copied whole");
+}
+
 void test_capture_masking(ID3D11Device* device, ID3D11DeviceContext* context) {
     gt::fake::Desktop desktop;
     desktop.device = device;
@@ -1231,6 +1261,7 @@ int main() {
     test_capture_control(device.Get(), context.Get());
     test_capture_masking(device.Get(), context.Get());
     test_capture_new_size(device.Get(), context.Get());
+    test_capture_placeholder(device.Get(), context.Get());
     test_unchanged_frames();
     test_sharp_text();
     test_renderer();

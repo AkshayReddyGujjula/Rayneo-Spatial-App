@@ -7,6 +7,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <climits>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -42,6 +43,8 @@ public:
         pump();
     }
     bool ok() const { return window_ != nullptr; }
+    // Coordinates of the desktop surface; the window sits in its corner.
+    bool contains(LONG x, LONG y) const { return x < width_ && y < height_; }
     static void pump() {
         MSG message;
         while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&message);
@@ -102,13 +105,14 @@ bool read_back(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11ShaderR
 // Follows real desktop activity with partial copies, then compares the result
 // with the first (always complete) copy of a fresh duplication.
 bool check_partial_copies(ID3D11Device* device, ID3D11DeviceContext* context,
-                          const DXGI_OUTPUT_DESC& output) {
+                          const DXGI_OUTPUT_DESC& output, bool full_copies) {
     ActivityWindow activity(output.DesktopCoordinates);
     if (!activity.ok()) {
         std::printf("capture_smoketest: could not create the activity window\n");
         return false;
     }
     int matched = 0;
+    size_t window_differences = 0;  // where only this test draws
     uint64_t copied = 0;
     uint64_t full = 0;
     constexpr int kRounds = 8;
@@ -125,6 +129,7 @@ bool check_partial_copies(ID3D11Device* device, ID3D11DeviceContext* context,
             {
                 gt::DesktopDuplicator capture;
                 if (!capture.initialize(device, context, output.DeviceName, error)) return false;
+                capture.set_full_copies(full_copies);
                 int quiet = 0;
                 for (int step = 0; step < 200 && quiet < 5; ++step) {
                     if (step < 40) activity.draw();
@@ -150,23 +155,48 @@ bool check_partial_copies(ID3D11Device* device, ID3D11DeviceContext* context,
             for (int step = 0; step < 100; ++step) {
                 if (fresh.poll(frame, error) == gt::CapturePollResult::Frame && frame.desktop_updated) {
                     if (!read_back(device, context, frame.texture.Get(), complete)) return false;
-                    break;
+                    // The first frame can be an empty placeholder (all zero).
+                    if (std::any_of(complete.begin(), complete.end(),
+                                    [](uint32_t pixel) { return pixel != 0; })) {
+                        break;
+                    }
                 }
                 Sleep(5);
             }
             different = partial.size() == complete.size() ? 0 : partial.size();
-            for (size_t i = 0; different == 0 && i < partial.size(); ++i) {
-                different += partial[i] != complete[i];
+            RECT changed{LONG_MAX, LONG_MAX, -1, -1};
+            size_t in_window = 0;
+            const LONG width = static_cast<LONG>(frame.surface_width);
+            for (size_t i = 0; different != partial.size() && width > 0 && i < partial.size(); ++i) {
+                if (partial[i] == complete[i]) continue;
+                ++different;
+                const LONG x = static_cast<LONG>(i) % width;
+                const LONG y = static_cast<LONG>(i) / width;
+                changed = {std::min(changed.left, x), std::min(changed.top, y),
+                           std::max(changed.right, x + 1), std::max(changed.bottom, y + 1)};
+                in_window += activity.contains(x, y) ? 1 : 0;
             }
             if (different == 0) break;
+            std::printf("  round %d try %d: %zu pixels differ in (%ld,%ld)-(%ld,%ld), %zu of them in "
+                        "the activity window\n",
+                        round + 1, attempt + 1, different, changed.left, changed.top, changed.right,
+                        changed.bottom, in_window);
+            window_differences += in_window;
         }
         matched += different == 0;
     }
-    std::printf("capture_smoketest: partial copies %s: %d of %d rounds identical to a full copy, "
+    // A program that animates (a spinner, a clock) differs between the two
+    // captures however they are made; --full-copies shows how much. Only the
+    // test itself draws in its window, so a difference there is a real one.
+    std::printf("capture_smoketest: %s copies %s: %d of %d rounds identical to a full copy%s, "
                 "%.1f%% of the bytes of full copies\n",
-                matched == kRounds ? "PASS" : "FAIL", matched, kRounds,
+                full_copies ? "full" : "partial", window_differences == 0 ? "PASS" : "FAIL", matched,
+                kRounds,
+                matched == kRounds         ? ""
+                : window_differences == 0 ? " (the rest differ only where other programs draw)"
+                                           : "",
                 full == 0 ? 0.0 : 100.0 * static_cast<double>(copied) / static_cast<double>(full));
-    return matched == kRounds;
+    return window_differences == 0;
 }
 
 // Does releasing a frame only at the next poll (what Microsoft recommends)
@@ -222,7 +252,8 @@ void measure_hold(ID3D11Device* device, ID3D11DeviceContext* context, const DXGI
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const bool full_copies = argc > 1 && std::strcmp(argv[1], "--full-copies") == 0;
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
     D3D_FEATURE_LEVEL level{};
@@ -289,7 +320,7 @@ int main() {
     const bool duplicated = capture.backend() == gt::CaptureBackend::DesktopDuplication;
     capture.reset();
     if (duplicated) {
-        if (!check_partial_copies(device.Get(), context.Get(), output_description)) return 1;
+        if (!check_partial_copies(device.Get(), context.Get(), output_description, full_copies)) return 1;
         measure_hold(device.Get(), context.Get(), output_description);
     }
 

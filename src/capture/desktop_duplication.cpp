@@ -638,7 +638,10 @@ CapturePollResult DesktopDuplicator::poll(CapturedDesktop& frame, std::string& e
         copy_surface(source.Get(), info,
                      previous_copy_current && !masking && !full_copies_ &&
                          info.LastPresentTime.QuadPart != 0);
-        copy_current_ = true;
+        // The first frame of a duplication can be an empty placeholder (no
+        // present yet; all zero on an Intel Arc 140V): the picture after it is
+        // copied whole, whatever its dirty rects say.
+        copy_current_ = info.LastPresentTime.QuadPart != 0;
         // published_ is committed only when the frame is returned below: a
         // later Failed return never reaches set_screen_texture, so the next
         // frame must publish again.

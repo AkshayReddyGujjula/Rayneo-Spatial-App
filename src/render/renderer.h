@@ -95,7 +95,12 @@ public:
     // Looks up the display the window is on (it can move between displays and
     // modes). Cheap; call it about once a second.
     void refresh_output();
-    void set_signs(const CameraSigns& signs) { signs_ = signs; }
+    void set_signs(const CameraSigns& signs) {
+        if (signs.yaw != signs_.yaw || signs.pitch != signs_.pitch || signs.roll != signs_.roll) {
+            picture_changed_ = true;
+        }
+        signs_ = signs;
+    }
     // Colour multiplier for one screen and its cursor (brightness x tint).
     void set_screen_color(size_t screen_index, float r, float g, float b) {
         if (screen_index < screen_draws_.size()) {
