@@ -1,4 +1,5 @@
 #include "imu/pose_smoother.h"
+#include "render/gpu_priority.h"
 #include "render/renderer.h"
 #include "render/screen_geometry.h"
 #include "render/screen_overlap.h"
@@ -579,10 +580,10 @@ bool Renderer::init(HWND hwnd, uint32_t width, uint32_t height, std::string& err
     ComPtr<IDXGIFactory2> factory;
     HRESULT hr = device_.As(&dxgi_device);
     // Few, short jobs with a deadline every refresh: they go before those of
-    // other programs. Refused is fine, it only helps on a busy graphics chip
-    // (docs/performance/shared-gpu.md).
+    // other programs. Refused is fine, it only helps on a busy graphics chip.
     if (SUCCEEDED(hr)) dxgi_device->SetGPUThreadPriority(7);
     if (SUCCEEDED(hr)) hr = dxgi_device->GetAdapter(&adapter);
+    if (SUCCEEDED(hr)) std::printf("%s\n", claim_gpu_priority(adapter.Get()).c_str());
     if (SUCCEEDED(hr)) hr = adapter->GetParent(IID_PPV_ARGS(&factory));
     ComPtr<IDXGISwapChain1> swapchain1;
     if (SUCCEEDED(hr)) {

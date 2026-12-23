@@ -15,6 +15,7 @@
 #include "capture/dirty_rects.h"
 #include "imu/pose_smoother.h"
 #include "layout/layout.h"
+#include "render/gpu_priority.h"
 #include "render/renderer.h"
 #include "render/screen_overlap.h"
 #include "render/screen_zoom.h"
@@ -1985,6 +1986,45 @@ void test_renderer() {
     rig.shipping.shutdown();
 }
 
+// Which class is asked for, and that starting the renderer on a window really
+// puts this process into it. Last: the class stays for the whole process.
+void test_gpu_priority() {
+    const auto choose = [](bool avoid_realtime, std::vector<gt::GpuClass> accepted) {
+        std::string asked;
+        const gt::GpuClass got = gt::choose_gpu_class(avoid_realtime, [&](gt::GpuClass wanted) {
+            asked += std::string(gt::gpu_class_name(wanted)) + " ";
+            return std::find(accepted.begin(), accepted.end(), wanted) != accepted.end();
+        });
+        return asked + "-> " + gt::gpu_class_name(got);
+    };
+    using enum gt::GpuClass;
+    check(choose(false, {Realtime, High}) == "realtime -> realtime", "graphics priority: realtime first");
+    check(choose(false, {High}) == "realtime high -> high", "graphics priority: high when realtime is refused");
+    check(choose(false, {}) == "realtime high -> normal", "graphics priority: carries on when all is refused");
+    check(choose(true, {Realtime, High}) == "high -> high",
+          "graphics priority: no realtime where it is risky");
+    check(gt::realtime_is_risky(0x10DE, true) && !gt::realtime_is_risky(0x10DE, false) &&
+              !gt::realtime_is_risky(0x8086, true) && !gt::realtime_is_risky(0x1002, true),
+          "graphics priority: risky only on NVIDIA with hardware scheduling");
+
+    const HWND window = CreateWindowExW(0, L"Static", L"gpu_selftest", WS_POPUP, 0, 0, 64, 64, nullptr,
+                                        nullptr, GetModuleHandleW(nullptr), nullptr);
+    gt::Renderer renderer;
+    std::string error;
+    const gt::GpuClass before = gt::current_gpu_class();
+    if (window == nullptr || !renderer.init(window, 64, 64, error)) {
+        std::printf("  graphics priority: no window or no graphics hardware here, live part skipped (%s)\n",
+                    error.c_str());
+    } else {
+        const gt::GpuClass after = gt::current_gpu_class();
+        std::printf("  graphics priority of this process: %s before, %s with the renderer\n",
+                    gt::gpu_class_name(before), gt::gpu_class_name(after));
+        check(before == Normal && after != Normal, "graphics priority: the renderer raises it");
+    }
+    renderer.shutdown();
+    if (window != nullptr) DestroyWindow(window);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2020,6 +2060,7 @@ int main(int argc, char** argv) {
     test_zoom();
     test_shortcut_panel();
     test_renderer();
+    test_gpu_priority();
     std::printf("gpu_selftest: %s (%d failures)\n", g_failures == 0 ? "PASS" : "FAIL", g_failures);
     return g_failures == 0 ? 0 : 1;
 }

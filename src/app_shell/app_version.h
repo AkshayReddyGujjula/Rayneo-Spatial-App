@@ -5,7 +5,7 @@
 // for every build that replaces an installed copy, so two copies can be told
 // apart. Preprocessor only: resources/rayneo_spatial.rc includes this file too.
 #define RAYNEO_VERSION_MAJOR 1
-#define RAYNEO_VERSION_MINOR 2
+#define RAYNEO_VERSION_MINOR 3
 #define RAYNEO_VERSION_PATCH 0
 
 #define RAYNEO_VERSION_TEXT_(a, b, c) #a "." #b "." #c

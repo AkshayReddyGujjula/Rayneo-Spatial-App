@@ -109,6 +109,7 @@ add_executable(spatial_desk
   src/imu/imu_source.cpp
   src/render/camera.cpp
   src/render/overlay_panel.cpp
+  src/render/gpu_priority.cpp
   src/render/renderer.cpp
   src/render/screen_visibility.cpp
 )
@@ -291,6 +292,7 @@ add_test(NAME app_selftest COMMAND app_selftest)
 add_library(rayneo_gpu_test STATIC
   src/render/camera.cpp
   src/render/overlay_panel.cpp
+  src/render/gpu_priority.cpp
   src/render/renderer.cpp
   src/tools/legacy/legacy_desktop_duplication.cpp
   src/tools/legacy/legacy_renderer.cpp
