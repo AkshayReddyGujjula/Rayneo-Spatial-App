@@ -607,6 +607,34 @@ double nearest_gap(const gt::Layout& layout, const gt::Quat& head, float fov, in
     return hits.size() < 2 ? 1.0 : (hits[1] - hits[0]) / hits[0];
 }
 
+// True when `value` lies within the range of the reference pixels around index
+// i in every channel and at most 16/255 from the reference pixel itself: the
+// same picture sampled a fraction of a texel away, not another screen.
+bool between_neighbours(const std::vector<uint32_t>& reference, uint32_t value, size_t i,
+                        UINT width, UINT height) {
+    const int x = static_cast<int>(i % width);
+    const int y = static_cast<int>(i / width);
+    if (x < 1 || y < 1 || x + 1 >= static_cast<int>(width) || y + 1 >= static_cast<int>(height)) {
+        return false;
+    }
+    for (int shift = 0; shift < 24; shift += 8) {
+        const auto channel = [&](uint32_t pixel) { return static_cast<int>((pixel >> shift) & 255u); };
+        int low = 255;
+        int high = 0;
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                const int c = channel(reference[static_cast<size_t>(y + dy) * width +
+                                                static_cast<size_t>(x + dx)]);
+                low = std::min(low, c);
+                high = std::max(high, c);
+            }
+        }
+        const int c = channel(value);
+        if (c < low || c > high || std::abs(c - channel(reference[i])) > 16) return false;
+    }
+    return true;
+}
+
 // Four renderers get the same calls:
 //   original   the untouched draw path
 //   reference  the same without the vertex colour (a factor of exactly 1 that
@@ -621,6 +649,11 @@ struct RenderRig {
     gt::Renderer shipping;
     gt::Layout layout;
     int equally_near = 0;  // differing pixels where two screens tie for nearest
+    // Differing pixels that show the right screen a fraction of a texel off. A
+    // hardware rasteriser rounds the interpolated texture position differently
+    // when a shader carries one more value. Measured on an Intel Arc 140V: one
+    // pixel in 27.6 million, 13/255 on this noise; none on WARP.
+    int resampled = 0;
     std::vector<DesktopImage> images;
     std::vector<uint32_t> a;
     std::vector<uint32_t> b;
@@ -733,6 +766,9 @@ struct RenderRig {
                                                static_cast<int>(height));
                 if (gap < 2e-5) {
                     ++equally_near;
+                    c[i] = b[i];
+                } else if (between_neighbours(b, c[i], i, width, height)) {
+                    ++resampled;
                     c[i] = b[i];
                 } else {
                     std::printf("    frame %d pixel (%d,%d): nearest screens %.2e apart, "
@@ -902,7 +938,12 @@ void test_renderer() {
         // differently (seen on wined3d; D3D11 itself makes no difference).
         check(rig.from_original.any * 100 < pixels && rig.from_original.large * 100000 < pixels,
               "renderer: " + name + ": original within 1/255 except < 0.001% of the pixels");
-        rig.frames = rig.not_blank = rig.equally_near = 0;
+        check(rig.resampled <= 1 + rig.frames / 30,
+              "renderer: " + name + ": at most one sub-texel rounding pixel per 30 frames");
+        if (rig.resampled > 0) {
+            std::printf("    %d pixels sampled a fraction of a texel away\n", rig.resampled);
+        }
+        rig.frames = rig.not_blank = rig.equally_near = rig.resampled = 0;
         rig.from_reference = rig.from_original = Difference{};
     };
 
