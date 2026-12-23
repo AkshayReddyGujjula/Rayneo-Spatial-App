@@ -85,13 +85,10 @@ void diff(const DisplayList& before, const DisplayList& after, std::vector<RECT>
         size_t skip_b = 0;
         bool found = false;
         for (size_t total = 1; total <= kResyncWindow && !found; ++total) {
-            // A changed call (one skipped on each side) is the common case.
+            // Starting from the middle: one call changed in place (one skipped
+            // on each side) is the common case.
             for (size_t step = 0; step <= total && !found; ++step) {
-                const size_t half = total / 2;
-                const size_t sa = step % 2 == 0 ? half + step / 2 : half - std::min(half, step / 2 + 1);
-                if (sa > total) {
-                    continue;
-                }
+                const size_t sa = (total / 2 + step) % (total + 1);
                 const size_t sb = total - sa;
                 if (a + sa < before.size() && b + sb < after.size() && same_op(before[a + sa], after[b + sb])) {
                     skip_a = sa;
