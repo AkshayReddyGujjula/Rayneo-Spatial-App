@@ -378,6 +378,7 @@ int main(int argc, char** argv) {
     float audit_horizon = 60.0f;
     std::string audit_out;
     float cal_window = -1.0f;
+    float warmup = -1.0f;
     float episode_min_s = -1.0f;
     Vec3 episode_gates{};  // tilt deg/s, predicted-min deg, observed ratio
     bool have_episode_gates = false;
@@ -405,6 +406,9 @@ int main(int argc, char** argv) {
             confirm_agree = static_cast<float>(std::atof(argv[++i]));
         } else if (!std::strcmp(a, "--cal-window") && i + 1 < argc) {
             cal_window = static_cast<float>(std::atof(argv[++i]));
+        } else if (std::strcmp(a, "--warmup") == 0 && i + 1 < argc) {
+            // The engine's workspace starts use 1 (ImuSource::hold_startup).
+            warmup = static_cast<float>(std::atof(argv[++i]));
         } else if (!std::strcmp(a, "--episode") && i + 1 < argc) {
             episode_min_s = static_cast<float>(std::atof(argv[++i]));
         } else if (!std::strcmp(a, "--episode-gates") && i + 1 < argc) {
@@ -580,6 +584,9 @@ int main(int argc, char** argv) {
         cfg.startup_episode_tilt_degs = episode_gates.x;
         cfg.startup_episode_predict_min_deg = episode_gates.y;
         cfg.startup_episode_observed_ratio = episode_gates.z;
+    }
+    if (warmup >= 0.0f) {
+        cfg.warmup_s = warmup;
     }
     if (cal_window > 0.0f) {
         cfg.calibration_window_s = cal_window;

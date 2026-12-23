@@ -1424,6 +1424,38 @@ void test_sharp_strength() {
         check((pct > 50 ? change > 0.0 : change < 0.0) && moved[0] > 20000 && moved[1] > 20000,
               "sharpness: screens at a seam follow the slider" + name);
     }
+    // The filter gets the size of the desktop image as a number. After images of
+    // another size, and after none at all (the label picture), it must be the
+    // size of what is drawn now: the same picture as from a new renderer.
+    {
+        const DesktopImage narrow = text_desktop(1366, 768, RGB(0, 0, 0), RGB(255, 255, 255));
+        const auto picture = [&](gt::Renderer& renderer, const auto& view, int pct) {
+            std::vector<uint32_t> pixels;
+            UINT w = 0;
+            UINT h = 0;
+            for (size_t s = 0; s < layout.screens.size(); ++s) {
+                renderer.set_screen_texture(s, view.Get(), error);
+            }
+            renderer.set_sharp_text(true, pct);
+            renderer.render(pose, 46.0f, 0.0f);
+            read_texture(renderer.device(), renderer.context(), renderer.target(), pixels, w, h);
+            return pixels;
+        };
+        gt::Renderer fresh;
+        check(fresh.init_offscreen(kW, kH, error) && fresh.set_layout(layout, error),
+              "sharpness: second renderer");
+        const auto narrow_view = upload(r.device(), narrow);
+        const auto fresh_view = upload(fresh.device(), narrow);
+        const ComPtr<ID3D11ShaderResourceView> none;
+        for (const int pct : {50, 100}) {
+            const auto label = picture(fresh, none, pct);
+            const auto expected = picture(fresh, fresh_view, pct);
+            picture(r, black_view, pct);
+            check(picture(r, narrow_view, pct) == expected && picture(r, none, pct) == label &&
+                      picture(r, narrow_view, pct) == expected,
+                  "sharpness: follows a change of the desktop size at " + std::to_string(pct));
+        }
+    }
     DesktopImage flat;
     flat.width = 640;
     flat.height = 360;

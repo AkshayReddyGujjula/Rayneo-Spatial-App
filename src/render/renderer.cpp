@@ -42,11 +42,14 @@ cbuffer CursorInfo : register(b1) {
 // and the upright-desktop-UV -> captured-surface-UV transform for the screen's
 // texture (identity unless a rotated DXGI output delivered an unrotated
 // scan-out surface; see render/desktop_rotation.h). g_surface_u.w is the
-// strength of the sharper filter (render/sharpness.h).
+// strength of the sharper filter (render/sharpness.h). g_texture_size.xy is the
+// size of g_texture in texels: asking the texture itself in every pixel made the
+// sharper filter's frame 11% slower on an Intel Arc 140V.
 cbuffer ScreenColor : register(b2) {
     float4 g_screen_color;
     float4 g_surface_u;
     float4 g_surface_v;
+    float4 g_texture_size;
 };
 
 // Planes of neighbouring screens that this one crosses: (normal, distance).
@@ -95,8 +98,7 @@ float4 ps_rotated(PSInput input) : SV_TARGET {
 // next to nothing, are left out). Bilinear averages neighbouring texels
 // whenever the head is between two pixel positions, which softens small text.
 float4 sample_sharp(float2 uv) {
-    float2 size;
-    g_texture.GetDimensions(size.x, size.y);
+    float2 size = g_texture_size.xy;
     float2 position = uv * size;
     float2 centre = floor(position - 0.5f) + 0.5f;
     float2 f = position - centre;
@@ -139,8 +141,7 @@ float4 sample_tuned(float2 uv) {
     [branch] if (amount <= 1.0f) {
         return lerp(g_texture.SampleLevel(g_sampler, uv, 0), sharp, amount);
     }
-    float2 size;
-    g_texture.GetDimensions(size.x, size.y);
+    float2 size = g_texture_size.xy;
     float2 position = uv * size;
     float2 centre = floor(position - 0.5f) + 0.5f;
     float2 f = position - centre;
@@ -344,6 +345,15 @@ bool create_seam_planes(ID3D11Device* device, const std::vector<ScreenQuad>& qua
     desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     D3D11_SUBRESOURCE_DATA data{&constants, 0, 0};
     return SUCCEEDED(device->CreateBuffer(&desc, &data, &buffer));
+}
+
+TextureSize size_of(ID3D11ShaderResourceView* view) {
+    ComPtr<ID3D11Resource> resource;
+    ComPtr<ID3D11Texture2D> texture;
+    D3D11_TEXTURE2D_DESC desc{};
+    view->GetResource(&resource);
+    if (SUCCEEDED(resource.As(&texture))) texture->GetDesc(&desc);
+    return {static_cast<float>(desc.Width), static_cast<float>(desc.Height)};
 }
 
 std::wstring widen(const std::string& text) {
@@ -824,6 +834,7 @@ bool Renderer::set_layout(const Layout& layout, std::string& error,
             error = "failed to create label texture for screen '" + screen.id + "'";
             return false;
         }
+        draw.label_size = size_of(draw.label_texture.Get());
         constants_desc.ByteWidth = sizeof(ScreenConstants);
         if (!draw.constants &&
             FAILED(device_->CreateBuffer(&constants_desc, nullptr, &draw.constants))) {
@@ -935,6 +946,7 @@ bool Renderer::set_screen_texture(size_t screen_index, ID3D11ShaderResourceView*
     // The cursor is drawn only over a live desktop.
     if ((screen.live_texture.Get() != nullptr) != (texture != nullptr)) cursor_batch_dirty_ = true;
     picture_changed_ = true;  // the caller copied a new desktop image into it
+    if (texture != nullptr && texture != screen.live_texture.Get()) screen.live_size = size_of(texture);
     screen.live_texture = texture;
     screen.live_rotation = texture != nullptr ? rotation : DesktopRotation::Identity;
     return true;
@@ -1033,6 +1045,9 @@ void Renderer::upload_screen_constants(ScreenDraw& screen) {
         constants.surface_v[i] = t.row1[i];
     }
     constants.surface_u[3] = sharpness_;
+    const TextureSize size = screen.live_texture ? screen.live_size : screen.label_size;
+    constants.texture_size[0] = size.width;
+    constants.texture_size[1] = size.height;
     if (screen.uploaded_constants &&
         std::memcmp(&*screen.uploaded_constants, &constants, sizeof(constants)) == 0) {
         return;

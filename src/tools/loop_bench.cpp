@@ -85,6 +85,7 @@ int main(int argc, char** argv) {
     std::printf("loop_bench: %d samples per job\n inline on the render thread (before)\n", samples);
     measure("status file write (1/s)", samples, write_status);
     measure("window-on-display check (2/s)", samples, check_window);
+    measure("display signature (up to 2/s)", samples, [] { (void)gt::active_display_signature(); });
     measure("taskbar notice sweep (2/s)", samples, sweep);
     measure("layout file check (2/s)", samples, check_layout);
     std::ofstream diagnostics(dir / "before.csv", std::ios::app);

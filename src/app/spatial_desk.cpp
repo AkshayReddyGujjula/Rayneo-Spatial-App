@@ -1,5 +1,6 @@
 #include "app/arrangement_watch.h"
 #include "app/capture_schedule.h"
+#include "app/display_check.h"
 #include "app/engine_protocol.h"
 #include "app/housekeeping.h"
 #include "app/rest_mode.h"
@@ -963,9 +964,9 @@ bool find_display_by_id(const std::wstring& monitor_id, std::wstring& device_nam
 
 // Reads only (safe on any thread): true, with the display's rectangle, when
 // the window is not exactly on its display. `attached` (optional) tells whether
-// that display is there at all.
+// that display is there at all, `name` (optional) its device name if so.
 bool window_off_display(HWND hwnd, const std::wstring& monitor_id, RECT& target,
-                        bool* attached = nullptr) {
+                        bool* attached = nullptr, std::wstring* name = nullptr) {
     if (attached != nullptr) {
         *attached = true;
     }
@@ -980,6 +981,9 @@ bool window_off_display(HWND hwnd, const std::wstring& monitor_id, RECT& target,
             *attached = false;
         }
         return false;
+    }
+    if (name != nullptr) {
+        *name = device_name;
     }
     RECT current{};
     if (!GetWindowRect(hwnd, &current) || EqualRect(&current, &rect)) {
@@ -1180,6 +1184,32 @@ int wmain(int argc, wchar_t** argv) {
         opt.fov = layout.fov_deg;
     }
 
+    // Set on the sensor thread when resting glasses are picked up. Declared
+    // before the sensor, which uses it until it is stopped.
+    const UniqueHandle glasses_moved(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+    gt::ImuSource imu;
+    imu.set_picked_up_callback([event = glasses_moved.get()] { SetEvent(event); });
+    if (!opt.no_imu) {
+        imu.set_sensor_to_head(sensor_to_head);
+        std::printf("loaded orientation calibration: %s\n", opt.calibration_path.c_str());
+        if (opt.mag && mag_calibration.valid) {
+            imu.set_mag_calibration(mag_calibration);
+            imu.set_mag_hard_iron_tracking(opt.mag_track_hard_iron);
+            std::printf("magnetometer heading lock: on (hard iron %.2f, %.2f, %.2f uT)\n",
+                        mag_calibration.hard_iron_ut.x, mag_calibration.hard_iron_ut.y,
+                        mag_calibration.hard_iron_ut.z);
+        } else {
+            std::printf("magnetometer heading lock: off (%s) - yaw is gyro-only and can drift\n",
+                        opt.mag ? "no magnetometer calibration; run orientation_calibrate --mag" : "--no-mag");
+        }
+        if (!opt.log_path.empty()) {
+            const std::string raw_path =
+                gt::utf8_from_path(gt::path_from_utf8(opt.log_path).parent_path() / "imu_raw.csv");
+            imu.set_raw_log_path(raw_path);
+            std::printf("raw IMU log: %s\n", raw_path.c_str());
+        }
+    }
+
     gt::VddClient vdd;
     std::vector<gt::ConfiguredDisplay> virtual_displays;
     if (opt.display_scale > 0 && !opt.virtual_displays) {
@@ -1313,6 +1343,12 @@ int wmain(int argc, wchar_t** argv) {
             // Read-only: the glasses are switched after the takeover, but the
             // desktops are created at the rate the pair will end up with.
             session_hz = gt::session_refresh_target(opt.refresh_hz, glasses_rate.plan(opt.refresh_hz));
+        }
+        if (started && !opt.no_imu) {
+            // The takeover takes about 12 s and the sensor needs 4 s to settle:
+            // both at once. Head tracking still starts after the takeover.
+            imu.hold_startup(true);
+            imu.start();
         }
         if (started && !gt::wait_for_no_virtual_displays(10000)) {
             std::printf("warning: stale virtual displays are still attached; continuing\n");
@@ -1769,11 +1805,6 @@ int wmain(int argc, wchar_t** argv) {
     }
     std::vector<gt::CaptureTier> capture_states(captures.size());
 
-    // Set on the sensor thread when resting glasses are picked up. Declared
-    // before the sensor, which uses it until it is stopped.
-    const UniqueHandle glasses_moved(CreateEventW(nullptr, FALSE, FALSE, nullptr));
-    gt::ImuSource imu;
-    imu.set_picked_up_callback([event = glasses_moved.get()] { SetEvent(event); });
     AppState state;
     state.imu = opt.no_imu ? nullptr : &imu;
     g_app = &state;
@@ -1795,24 +1826,7 @@ int wmain(int argc, wchar_t** argv) {
                 gt::dim_mode_name(state.comfort.dim_mode), state.comfort.focus_dim_pct,
                 state.comfort.night_tint ? "on" : "off", state.comfort.night_tint_pct);
     if (!opt.no_imu) {
-        imu.set_sensor_to_head(sensor_to_head);
-        std::printf("loaded orientation calibration: %s\n", opt.calibration_path.c_str());
-        if (opt.mag && mag_calibration.valid) {
-            imu.set_mag_calibration(mag_calibration);
-            imu.set_mag_hard_iron_tracking(opt.mag_track_hard_iron);
-            std::printf("magnetometer heading lock: on (hard iron %.2f, %.2f, %.2f uT)\n",
-                        mag_calibration.hard_iron_ut.x, mag_calibration.hard_iron_ut.y,
-                        mag_calibration.hard_iron_ut.z);
-        } else {
-            std::printf("magnetometer heading lock: off (%s) - yaw is gyro-only and can drift\n",
-                        opt.mag ? "no magnetometer calibration; run orientation_calibrate --mag" : "--no-mag");
-        }
-        if (!opt.log_path.empty()) {
-            const std::string raw_path =
-                gt::utf8_from_path(gt::path_from_utf8(opt.log_path).parent_path() / "imu_raw.csv");
-            imu.set_raw_log_path(raw_path);
-            std::printf("raw IMU log: %s\n", raw_path.c_str());
-        }
+        imu.hold_startup(false);
         imu.start();
     }
 
@@ -2000,7 +2014,8 @@ int wmain(int argc, wchar_t** argv) {
     double next_phase_publish = 0.0;
     housekeeper.start(
         [&, layout_path = gt::path_from_utf8(opt.layout_path), display_check_countdown = 0,
-         glasses_missing = false]() mutable {
+         glasses_missing = false, window_check = gt::DisplayCheck{},
+         arrangement_check = gt::DisplayCheck{}]() mutable {
             const double now_s = std::chrono::duration<double>(SteadyClock::now() - start).count();
             if (opt.virtual_displays) {
                 // Explorer's "toolbar already hidden on this side" notice
@@ -2017,15 +2032,32 @@ int wmain(int argc, wchar_t** argv) {
                 // Windows can still move the glasses after a commit (it can
                 // re-attach the laptop panel and shove them right), so keep
                 // checking that the render window sits on its display: twice a
-                // second around display changes, every 3 s as a backstop.
+                // second around display changes, every 3 s otherwise. Most
+                // turns only compare a cheap signature (DisplayCheck).
                 if (state.display_changed.exchange(false)) {
                     watch.fast_until = now_s + 30.0;
+                    window_check.reset();
+                    arrangement_check.reset();
                 }
-                if (now_s < watch.fast_until.load() || --display_check_countdown <= 0) {
-                    display_check_countdown = 6;
+                const bool fast = now_s < watch.fast_until.load();
+                const bool window_turn = fast || --display_check_countdown <= 0;
+                const bool arrangement_turn = arrangement_watch.active(now_s);
+                std::wstring signature;
+                if (window_turn || arrangement_turn) {
+                    RECT window{};
+                    GetWindowRect(hwnd, &window);
+                    signature = gt::active_display_signature() + std::to_wstring(window.left) + L"," +
+                                std::to_wstring(window.top) + L"," + std::to_wstring(window.right) +
+                                L"," + std::to_wstring(window.bottom);
+                }
+                if (window_turn) display_check_countdown = 6;
+                if (window_turn) window_check.run(now_s, signature, fast ? 10.0 : 30.0, [&] {
                     RECT target{};
                     bool attached = true;
-                    if (window_off_display(hwnd, render_monitor_id, target, &attached)) {
+                    std::wstring name;
+                    const bool off =
+                        window_off_display(hwnd, render_monitor_id, target, &attached, &name);
+                    if (off) {
                         watch.attention = true;
                     }
                     if (attached && glasses_missing) {
@@ -2035,23 +2067,26 @@ int wmain(int argc, wchar_t** argv) {
                     }
                     glasses_missing = !attached;
                     // Late frames are not counted while the glasses are unplugged.
-                    if (std::wstring name; !render_monitor_id.empty()) {
-                        stutter.set_refresh_hz(attached && find_display_by_id(render_monitor_id, name, target)
-                                                   ? gt::current_refresh_rate(name)
-                                                   : 0);
+                    if (!render_monitor_id.empty()) {
+                        stutter.set_refresh_hz(attached ? gt::current_refresh_rate(name) : 0);
                     }
-                }
-            }
-            if (arrangement_watch.look(
-                    now_s,
-                    [&] {
-                        std::wstring panel;
-                        RECT home{};
-                        return find_detached_panel(panel, home) && !panel.empty() &&
-                               gt::is_display_attached(panel);
-                    },
-                    [](const std::vector<int>& indices) { return gt::virtual_display_missing(indices); })) {
-                watch.attention = true;
+                    return attached && !off;
+                });
+                if (arrangement_turn) arrangement_check.run(now_s, signature, 5.0, [&] {
+                    const bool wrong = arrangement_watch.look(
+                        now_s,
+                        [&] {
+                            std::wstring panel;
+                            RECT home{};
+                            return find_detached_panel(panel, home) && !panel.empty() &&
+                                   gt::is_display_attached(panel);
+                        },
+                        [](const std::vector<int>& indices) { return gt::virtual_display_missing(indices); });
+                    if (wrong) {
+                        watch.attention = true;
+                    }
+                    return !wrong;
+                });
             }
             if (const std::string line = stutter.look(now_s); !line.empty()) {
                 std::printf("%s", line.c_str());

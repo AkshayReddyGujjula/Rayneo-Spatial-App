@@ -1169,6 +1169,28 @@ std::vector<std::pair<std::wstring, std::wstring>> live_device_identities() {
     return attached;
 }
 
+std::wstring active_display_signature() {
+    std::wstring text;
+    EnumDisplayMonitors(
+        nullptr, nullptr,
+        [](HMONITOR monitor, HDC, LPRECT, LPARAM data) -> BOOL {
+            MONITORINFOEXW info{};
+            info.cbSize = sizeof(info);
+            const bool known = GetMonitorInfoW(monitor, &info) != FALSE;
+            DEVMODEW mode{};
+            mode.dmSize = sizeof(mode);
+            if (known) EnumDisplaySettingsExW(info.szDevice, ENUM_CURRENT_SETTINGS, &mode, 0);
+            const RECT& r = info.rcMonitor;
+            wchar_t line[128];
+            swprintf_s(line, L"%p %.32ls %ld,%ld,%ld,%ld %lu Hz\n", static_cast<void*>(monitor),
+                       info.szDevice, r.left, r.top, r.right, r.bottom, mode.dmDisplayFrequency);
+            reinterpret_cast<std::wstring*>(data)->append(line);
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&text));
+    return text;
+}
+
 std::wstring resolve_live_device_name(
     const std::vector<std::pair<std::wstring, std::wstring>>& live_devices,
     const std::wstring& snapshot_name, const std::wstring& snapshot_id) {

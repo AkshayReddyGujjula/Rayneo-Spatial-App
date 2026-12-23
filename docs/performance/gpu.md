@@ -65,7 +65,8 @@ words varies):
 
 Pushing half as far again (strength 3 instead of 2) was tried and dropped: single words turned bold and purple.
 GPU time per frame at 1920x1080 on an Intel Arc 140V, `perf_bench --sharp N`, idle scene, median of three noisy
-runs: off 0.27 ms, 50 0.34, 25 0.35, 100 0.42. A 120 Hz frame has 8.3 ms.
+runs: off 0.27 ms, 50 0.34, 25 0.35, 100 0.42. A 120 Hz frame has 8.3 ms. Later 3 to 11% less, see
+[second-round.md](second-round.md).
 
 ## Zoom shortcut
 

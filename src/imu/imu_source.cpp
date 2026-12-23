@@ -10,6 +10,7 @@
 
 #include <hidapi.h>
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <cstdio>
@@ -180,6 +181,17 @@ void ImuSource::run() {
         const char* last_phase = nullptr;
         auto last_imu_time = SteadyClock::now();
 
+        // hold_startup(): warm-up served before the estimator got its first sample.
+        const float full_warmup_s = estimator_config.warmup_s;
+        float served_s = 0.0f;
+        uint32_t held_tick = 0;
+        bool was_held = false;
+        bool started = false;
+        const auto warmup_progress = [&](float estimator_progress) {
+            return (std::min(served_s, full_warmup_s - estimator_config.warmup_s) +
+                    estimator_progress * estimator_config.warmup_s) / full_warmup_s;
+        };
+
         while (running_.load()) {
             if (recenter_request_.exchange(false)) {
                 estimator.recenter();
@@ -222,6 +234,23 @@ void ImuSource::run() {
                                       std::memory_order_relaxed);
                 rate_window_start = last_imu_time;
                 rate_window_samples = 0;
+            }
+
+            if (!started) {
+                if (startup_held_.load(std::memory_order_relaxed)) {
+                    // Only the time between consecutive samples counts.
+                    const float dt = static_cast<float>(r.imu.tick_100us - held_tick) * 1e-4f;
+                    if (was_held && dt < 0.05f) served_s += dt;
+                    was_held = true;
+                    held_tick = r.imu.tick_100us;
+                    estimator_config.warmup_s =
+                        std::max(std::min(kWarmupAfterHoldS, full_warmup_s), full_warmup_s - served_s);
+                    start_phase_.store(static_cast<int>(ImuStartPhase::warmup), std::memory_order_relaxed);
+                    start_progress_.store(warmup_progress(0.0f), std::memory_order_relaxed);
+                    continue;
+                }
+                started = true;
+                if (was_held) estimator.configure(estimator_config);
             }
 
             if (raw_log) {
@@ -275,7 +304,10 @@ void ImuSource::run() {
             calibrated_.store(estimator.calibrated(), std::memory_order_relaxed);
             start_phase_.store(static_cast<int>(ImuStartPhase::warmup) + static_cast<int>(estimator.startup_phase()),
                                std::memory_order_relaxed);
-            start_progress_.store(estimator.startup_progress(), std::memory_order_relaxed);
+            start_progress_.store(was_held && estimator.startup_phase() == StartupPhase::warmup
+                                      ? warmup_progress(estimator.startup_progress())
+                                      : estimator.startup_progress(),
+                                  std::memory_order_relaxed);
             drift_degs_.store(estimator.drift_correction_degs(), std::memory_order_relaxed);
 
             const char* phase = nullptr;
