@@ -537,11 +537,8 @@ void test_capture_placeholder(ID3D11Device* device, ID3D11DeviceContext* context
     gt::CapturedDesktop frame;
     std::vector<uint32_t> texture;
     const auto source = [&](IDXGIOutputDuplication** out) {
-        const HRESULT made = gt::fake::Duplication::create(desktop, out);
-        desktop.image_pending = false;
-        desktop.dirty.clear();
-        desktop.pointer_pending = true;
-        return made;
+        desktop.first_frame_pointer_only = true;
+        return gt::fake::Duplication::create(desktop, out);
     };
     bool ok = capture.initialize_for_test(device, context, source, error) &&
               capture.poll(frame, error) == gt::CapturePollResult::Frame && frame.desktop_updated;
