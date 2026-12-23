@@ -99,7 +99,7 @@ const wchar_t* app_page_subtitle(AppPage page) {
         case AppPage::Diagnostics:
             return L"Every health check, the controller event log and recovery tools.";
         case AppPage::Settings:
-            return L"Appearance, window behaviour, the setup guide and version details.";
+            return L"Appearance, refresh rate, window behaviour, the setup guide and version details.";
         case AppPage::Count:
         default:
             return L"";

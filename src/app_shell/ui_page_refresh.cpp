@@ -61,7 +61,7 @@ int settings_card_refresh(Ui& ui, int left, int top, int width) {
         y += ui.px(space::md);
         RECT action = rect_of(left + pad, y, ui.px(210), ui.px(size::control));
         button(ui, view.removes ? kUiExactRefreshOff : kUiExactRefreshOn, action, view.action,
-               view.removes ? ButtonStyle::Ghost : ButtonStyle::Secondary, view.enabled);
+               ButtonStyle::Secondary, view.enabled);
         ui.help(kHelpEngine, kRowExactRefresh, HelpTopic::EngineExactRefresh,
                 rect_of(action.right + ui.px(space::md), y + (ui.px(size::control) - help_w) / 2, help_w, help_w));
     }

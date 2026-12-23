@@ -707,18 +707,18 @@ struct FakeGlasses {
         stored = live;
     }
     gt::GlassesRateOps ops() {
-        gt::GlassesRateOps ops;
-        ops.resolve = [this](std::wstring& id) {
+        gt::GlassesRateOps made;
+        made.resolve = [this](std::wstring& id) {
             if (!attached || (!id.empty() && id != kId)) return std::wstring{};
             id = kId;
             return name;
         };
-        ops.read_mode = [this](const std::wstring& device, DEVMODEW& mode) {
+        made.read_mode = [this](const std::wstring& device, DEVMODEW& mode) {
             if (device != name || !attached) return false;
             mode = live;
             return true;
         };
-        ops.list_modes = [this](const std::wstring&) {
+        made.list_modes = [this](const std::wstring&) {
             std::vector<DEVMODEW> modes;
             for (const int rate : rates) {
                 DEVMODEW mode = live;
@@ -730,7 +730,7 @@ struct FakeGlasses {
             }
             return modes;
         };
-        ops.change = [this](const std::wstring& device, DEVMODEW* mode, DWORD flags) -> LONG {
+        made.change = [this](const std::wstring& device, DEVMODEW* mode, DWORD flags) -> LONG {
             check(device == name, "the change goes to the live glasses name");
             if ((flags & CDS_UPDATEREGISTRY) != 0) wrote_registry = true;
             if ((flags & CDS_TEST) != 0) {
@@ -759,14 +759,14 @@ struct FakeGlasses {
             }
             return change_result;
         };
-        ops.sleep_ms = [this](int ms) {
+        made.sleep_ms = [this](int ms) {
             slept_ms += ms;
             if (pending_hz != 0 && slept_ms >= reads_back_after_ms) {
                 live.dmDisplayFrequency = static_cast<DWORD>(pending_hz);
                 pending_hz = 0;
             }
         };
-        return ops;
+        return made;
     }
     int hz() const { return static_cast<int>(live.dmDisplayFrequency); }
 };
@@ -965,28 +965,28 @@ void test_custom_mode() {
         int clears = 0;
         int restarts_done = 0;
         gt::CustomModeOps ops() {
-            gt::CustomModeOps ops;
-            ops.read_slots = [this](gt::VddModeSlots& out) {
+            gt::CustomModeOps made;
+            made.read_slots = [this](gt::VddModeSlots& out) {
                 out = slots;
                 return readable;
             };
-            ops.write_slot = [this](int slot, const gt::VddCustomMode& mode) {
+            made.write_slot = [this](int slot, const gt::VddCustomMode& mode) {
                 ++writes;
                 if (writable) slots[static_cast<size_t>(slot)] = mode;
                 return writable;
             };
-            ops.clear_slot = [this](int slot) {
+            made.clear_slot = [this](int slot) {
                 ++clears;
                 if (writable) slots[static_cast<size_t>(slot)].reset();
                 return writable;
             };
-            ops.driver_present = [this] { return present; };
-            ops.displays_active = [this] { return active; };
-            ops.restart_adapter = [this] {
+            made.driver_present = [this] { return present; };
+            made.displays_active = [this] { return active; };
+            made.restart_adapter = [this] {
                 ++restarts_done;
                 return restarts;
             };
-            return ops;
+            return made;
         }
     };
     {
