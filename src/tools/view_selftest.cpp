@@ -16,6 +16,8 @@
 // being changed concurrently. Its assertion is clearly labelled "(tunable)" and
 // the measured numbers are always printed so the limit can be re-tuned later.
 
+#include "app/capture_schedule.h"
+#include "app/housekeeping.h"
 #include "capture/capture_surface_state.h"
 #include "imu/fusion.h"
 #include "imu/pose_estimator.h"
@@ -23,17 +25,22 @@
 #include "render/camera.h"
 #include "render/desktop_rotation.h"
 #include "render/screen_geometry.h"
+#include "render/screen_visibility.h"
 
 #include <DirectXMath.h>
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -952,6 +959,181 @@ void run_portrait_checks(const gt::Layout& base, const gt::CameraSigns& signs,
           "all four rotations composite to the same upright portrait desktop");
 }
 
+// The engine's frame loop helpers: which screens are in view, when each one is
+// captured, and the background writer that keeps file IO off the render thread.
+static void run_frame_loop_checks(const gt::Layout& layout, const gt::CameraSigns& signs,
+                           const std::filesystem::path& out_dir) {
+    std::printf("\nframe loop: in-view test, capture cadence, background writer\n");
+    std::mt19937 rng(20261223);
+    std::uniform_real_distribution<float> unit(-1.0f, 1.0f);
+
+    // In-view test against brute force: sample each quad densely and project
+    // the samples with the renderer's own view matrix.
+    int missed = 0, spurious = 0, seen = 0, unseen = 0;
+    for (int trial = 0; trial < 4000; ++trial) {
+        gt::ScreenLayout screen;
+        screen.yaw_deg = 180.0f * unit(rng);
+        screen.pitch_deg = 60.0f * unit(rng);
+        screen.roll_deg = 45.0f * unit(rng);
+        screen.distance_m = 1.6f + 0.9f * unit(rng);
+        screen.width_m = 1.7f + 1.2f * unit(rng);
+        screen.height_m = 1.0f + 0.7f * unit(rng);
+        const auto quad = gt::make_screen_quad(screen);
+        const gt::Quat head = head_from_applied_euler(screen.yaw_deg + 70.0f * unit(rng),
+                                                      50.0f * unit(rng), 30.0f * unit(rng));
+        const gt::ViewCone cone = gt::make_view_cone(46.0f, 16.0f / 9.0f, 0.0f);
+        const gt::ViewCone wider = gt::make_view_cone(46.0f, 16.0f / 9.0f, 1.0f);
+        DirectX::XMFLOAT4X4 view;
+        DirectX::XMStoreFloat4x4(&view, gt::camera_view_matrix(head, signs));
+        bool inside = false, inside_wider = false;
+        constexpr int kSteps = 80;
+        for (int iy = 0; iy <= kSteps && !inside; ++iy) {
+            for (int ix = 0; ix <= kSteps && !inside; ++ix) {
+                const float u = static_cast<float>(ix) / kSteps;
+                const float v = static_cast<float>(iy) / kSteps;
+                const auto mix = [&](float gt::ScreenGeometryVertex::*m) {
+                    const float top = quad[5].*m * (1.0f - u) + quad[2].*m * u;
+                    const float bottom = quad[0].*m * (1.0f - u) + quad[1].*m * u;
+                    return top * (1.0f - v) + bottom * v;
+                };
+                const float x = mix(&gt::ScreenGeometryVertex::x);
+                const float y = mix(&gt::ScreenGeometryVertex::y);
+                const float z = mix(&gt::ScreenGeometryVertex::z);
+                const float vx = x * view._11 + y * view._21 + z * view._31;
+                const float vy = x * view._12 + y * view._22 + z * view._32;
+                const float vz = x * view._13 + y * view._23 + z * view._33;
+                if (vz < 0.05f) continue;
+                inside |= std::fabs(vx) < vz * cone.tan_x && std::fabs(vy) < vz * cone.tan_y;
+                inside_wider |= std::fabs(vx) < vz * wider.tan_x && std::fabs(vy) < vz * wider.tan_y;
+            }
+        }
+        const bool reported = gt::screen_in_view(quad, head, signs, cone);
+        if (inside) ++seen; else ++unseen;
+        if (inside && !reported) ++missed;
+        if (reported && !inside_wider) ++spurious;
+    }
+    std::printf("  4000 random screens and poses: %d in view, %d not; missed %d, spurious %d\n", seen,
+                unseen, missed, spurious);
+    check(seen > 500 && unseen > 500, "the random poses cover both outcomes");
+    check(missed == 0, "a screen with any visible sample is always reported in view");
+    check(spurious == 0, "a screen more than 1 degree outside the view is never reported in view");
+
+    // The user-visible defect of the angle-only rule: 14 degrees of head turn
+    // puts a wide strip of the side screen on the glasses, yet it refreshed once
+    // a second (its centre is still 31 degrees away).
+    {
+        const gt::ScreenLayout& right = *std::max_element(
+            layout.screens.begin(), layout.screens.end(),
+            [](const auto& a, const auto& b) { return a.yaw_deg < b.yaw_deg; });
+        const float turned = right.yaw_deg - layout.capture_policy.enter_deg - 1.0f;
+        const gt::Quat head = head_from_applied_euler(turned, 0.0f, 0.0f);
+        const bool in_view = gt::screen_in_view(gt::make_screen_quad(right), head, signs,
+                                                gt::make_view_cone(layout.fov_deg, 16.0f / 9.0f, 0.0f));
+        const float delta = right.yaw_deg - turned;
+        check(in_view && delta >= layout.capture_policy.enter_deg,
+              "a side screen is on the glasses while the old rule still called it idle");
+        check(gt::capture_tier_for(layout.capture_policy, in_view, delta, 2) == 0,
+              "a screen in view is captured at the active rate");
+        check(gt::capture_tier_for(layout.capture_policy, false, 45.0f, 0) == 2,
+              "a screen out of view beyond the enter cone is idle");
+        check(gt::capture_tier_for(layout.capture_policy, false, 0.0f, 0) == 1,
+              "a screen out of view is never active, even straight below the view");
+    }
+
+    // Capture cadence with realistic frame jitter. `legacy` is the previous
+    // rule: poll when now >= last poll + interval.
+    const auto simulate = [&](double hz, int active_fps, bool legacy) {
+        gt::CapturePolicy policy;
+        policy.active_fps = active_fps;
+        std::mt19937 jitter_rng(7);
+        std::normal_distribution<double> jitter(0.0, 0.00015);
+        gt::CaptureTier tier;
+        double legacy_next = 0.0;
+        int polls = 0;
+        const int frames = static_cast<int>(hz * 20.0);
+        double previous = 0.0;
+        for (int i = 0; i < frames; ++i) {
+            const double now = i / hz + std::clamp(jitter(jitter_rng), -0.0006, 0.0006) + 0.001;
+            const double frame = i == 0 ? 1.0 / hz : now - previous;
+            previous = now;
+            if (legacy) {
+                if (now < legacy_next) continue;
+                legacy_next = now + 1.0 / active_fps;
+                ++polls;
+            } else if (gt::capture_due(tier, policy, true, 0.0f, now, frame)) {
+                ++polls;
+            }
+        }
+        return polls / 20.0;
+    };
+    const double legacy_120 = simulate(120.0, 120, true);
+    const double fixed_120 = simulate(120.0, 120, false);
+    const double fixed_119 = simulate(119.88, 120, false);
+    const double fixed_60 = simulate(60.0, 120, false);
+    const double fixed_144 = simulate(144.0, 120, false);
+    const double fixed_30 = simulate(120.0, 30, false);
+    std::printf("  captures per second in view: 120 Hz display %.1f (old rule %.1f), 119.88 Hz %.1f, "
+                "60 Hz %.1f, 144 Hz %.1f, 30 fps policy on 120 Hz %.1f\n",
+                fixed_120, legacy_120, fixed_119, fixed_60, fixed_144, fixed_30);
+    check(legacy_120 < 95.0, "the old rule skipped frames at 120 Hz (defect present)");
+    check(fixed_120 > 119.9 && fixed_119 > 119.7, "every frame is captured at 120 Hz");
+    check(fixed_60 > 59.9, "every frame is captured at 60 Hz");
+    check(std::fabs(fixed_144 - 120.0) < 1.0, "a 144 Hz display still honours a 120 fps policy");
+    check(std::fabs(fixed_30 - 30.0) < 0.5, "a 30 fps policy is honoured");
+    {
+        gt::CapturePolicy policy;
+        gt::CaptureTier tier;
+        gt::capture_due(tier, policy, false, 90.0f, 10.0, 1.0 / 120.0);
+        check(!gt::capture_due(tier, policy, false, 90.0f, 10.5, 1.0 / 120.0),
+              "an idle screen waits for its slow poll");
+        check(gt::capture_due(tier, policy, true, 20.0f, 10.508, 1.0 / 120.0),
+              "a screen entering the view is captured in that very frame");
+    }
+
+    // Background writer: same bytes as writing directly, posted jobs in order,
+    // nothing lost at stop().
+    {
+        const std::filesystem::path log = out_dir / "housekeeper_log.csv";
+        std::error_code ignored;
+        std::filesystem::remove(log, ignored);
+        std::string expected = "header\n";
+        std::vector<int> order;
+        int periodic = 0;
+        {
+            gt::Housekeeper keeper;
+            check(keeper.open_log(log, "header\n"), "the diagnostics file opens");
+            keeper.start([&] { ++periodic; }, 0.02);
+            for (int i = 0; i < 5000; ++i) {
+                const std::string row = std::to_string(i) + ",row\n";
+                expected += row;
+                keeper.append_log(row);
+                if (i % 50 == 0) {
+                    keeper.post([&order, i] { order.push_back(i); });
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+            }
+            keeper.stop();
+        }
+        std::ifstream file(log, std::ios::in);
+        const std::string written((std::istreambuf_iterator<char>(file)),
+                                  std::istreambuf_iterator<char>());
+        check(written == expected, "the background writer loses and reorders nothing");
+        check(order.size() == 100 && std::is_sorted(order.begin(), order.end()),
+              "posted jobs all run, in order");
+        check(periodic >= 1, "the periodic task runs");
+        file.close();
+        {
+            gt::Housekeeper keeper;
+            keeper.open_log(log, "header\n");
+            keeper.append_log("again\n");
+        }
+        std::ifstream reopened(log, std::ios::in);
+        const std::string appended((std::istreambuf_iterator<char>(reopened)),
+                                   std::istreambuf_iterator<char>());
+        check(appended == expected + "again\n", "an existing file is appended to, without a second header");
+    }
+}
+
 int main(int argc, char** argv) {
     const std::string out_dir = argc > 1 ? argv[1] : "scratch";
     std::error_code ec;
@@ -1139,6 +1321,7 @@ int main(int argc, char** argv) {
 
     run_portrait_checks(layout, signs, out_dir);
     run_capture_state_checks();
+    run_frame_loop_checks(layout, signs, out_dir);
 
     std::printf("\nview_selftest: %s (%d failures)\n", g_failures == 0 ? "PASS" : "FAIL", g_failures);
     return g_failures == 0 ? 0 : 1;
