@@ -1,0 +1,79 @@
+#pragma once
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <cstdint>
+
+namespace gt {
+
+// Every shortcut that works in any app while the workspace runs. The one list
+// behind the registration (spatial_desk.cpp), the panel in the glasses
+// (shortcut_panel_image.cpp) and the controller's card (ui_pages.cpp).
+
+enum HotkeyId : int {
+    kHotkeyRecenter = 1,
+    kHotkeyToggleYaw = 2,
+    kHotkeyTogglePitch = 3,
+    kHotkeyQuit = 4,
+    kHotkeyExitWorkspace = 5,
+    kHotkeyCycleStabilise = 6,
+    kHotkeyCursorToCenter = 7,
+    kHotkeyZoom = 8,
+    kHotkeyCursorToLookedAt = 9,
+    kHotkeyShowShortcuts = 10,
+};
+
+enum class ShortcutGroup { Tracking, View, Mouse, Workspace };
+
+inline const wchar_t* shortcut_group_name(ShortcutGroup group) {
+    switch (group) {
+        case ShortcutGroup::Tracking: return L"Tracking";
+        case ShortcutGroup::View: return L"View";
+        case ShortcutGroup::Mouse: return L"Mouse";
+        case ShortcutGroup::Workspace: break;
+    }
+    return L"Workspace";
+}
+
+struct Shortcut {
+    HotkeyId id;
+    UINT modifiers;
+    UINT key;
+    const wchar_t* keys;         // as people write it; '+' separates the key caps
+    const wchar_t* label;        // a few words, for the log
+    const wchar_t* description;  // for the panel and the controller's card
+    ShortcutGroup group;
+};
+
+// Entries of one group stand together.
+inline constexpr Shortcut kShortcuts[] = {
+    {kHotkeyRecenter, MOD_CONTROL | MOD_SHIFT, 'R', L"Ctrl+Shift+R", L"recenter",
+     L"Recenter head tracking", ShortcutGroup::Tracking},
+    {kHotkeyToggleYaw, MOD_CONTROL | MOD_ALT, 'Y', L"Ctrl+Alt+Y", L"yaw tracking",
+     L"Toggle yaw tracking", ShortcutGroup::Tracking},
+    {kHotkeyTogglePitch, MOD_CONTROL | MOD_ALT, 'P', L"Ctrl+Alt+P", L"pitch tracking",
+     L"Toggle pitch tracking", ShortcutGroup::Tracking},
+    {kHotkeyZoom, MOD_CONTROL | MOD_ALT, 'X', L"Ctrl+Alt+X", L"zoom looked-at screen",
+     L"Zoom the screen you look at, or put it back", ShortcutGroup::View},
+    {kHotkeyCycleStabilise, MOD_CONTROL | MOD_ALT, 'S', L"Ctrl+Alt+S", L"reading stabilisation",
+     L"Cycle reading stabilisation", ShortcutGroup::View},
+    {kHotkeyCursorToCenter, MOD_CONTROL | MOD_ALT, 'F', L"Ctrl+Alt+F", L"cursor to centre",
+     L"Cursor to the centre screen", ShortcutGroup::Mouse},
+    {kHotkeyCursorToLookedAt, MOD_CONTROL | MOD_ALT, 'H', L"Ctrl+Alt+H",
+     L"cursor to looked-at screen", L"Cursor to the screen you look at", ShortcutGroup::Mouse},
+    {kHotkeyShowShortcuts, MOD_CONTROL | MOD_SHIFT, 'Z', L"Ctrl+Shift+Z", L"hold to show shortcuts",
+     L"Hold to show the shortcuts in the glasses", ShortcutGroup::Workspace},
+    {kHotkeyQuit, MOD_CONTROL | MOD_ALT, 'Q', L"Ctrl+Alt+Q", L"quit", L"Exit the workspace",
+     ShortcutGroup::Workspace},
+    {kHotkeyExitWorkspace, MOD_CONTROL | MOD_SHIFT, VK_OEM_5, L"Ctrl+Shift+\\", L"exit workspace",
+     L"Exit the workspace (same as Ctrl+Alt+Q)", ShortcutGroup::Workspace},
+};
+
+// A set of shortcuts, one bit per id.
+using ShortcutSet = uint32_t;
+inline constexpr ShortcutSet shortcut_bit(HotkeyId id) { return ShortcutSet{1} << id; }
+
+}  // namespace gt

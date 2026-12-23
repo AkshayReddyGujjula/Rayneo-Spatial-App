@@ -101,17 +101,22 @@ add_executable(spatial_desk
   src/app/engine_protocol.cpp
   src/app/gpu_usage.cpp
   src/app/housekeeping.cpp
+  src/app/shortcut_overlay.cpp
+  src/app/shortcut_panel_image.cpp
   src/app/stutter_watch.cpp
   src/app/view_comfort.cpp
+  src/app_shell/ui_theme.cpp
   src/imu/imu_source.cpp
   src/render/camera.cpp
+  src/render/overlay_panel.cpp
   src/render/renderer.cpp
   src/render/screen_visibility.cpp
 )
 target_link_libraries(spatial_desk PRIVATE rayneo_core rayneo_layout rayneo_vdd rayneo_capture d3d11 dxgi user32 gdi32
-  pdh version delayimp)
-# Loaded only when frames are late (gpu_usage.cpp).
-target_link_options(spatial_desk PRIVATE /DELAYLOAD:pdh.dll /DELAYLOAD:version.dll)
+  pdh version gdiplus delayimp)
+# Loaded only when frames are late (gpu_usage.cpp), and when the shortcuts panel
+# is first shown (shortcut_panel_image.cpp).
+target_link_options(spatial_desk PRIVATE /DELAYLOAD:pdh.dll /DELAYLOAD:version.dll /DELAYLOAD:gdiplus.dll)
 
 # Controller application model: no windows, covered by app_selftest.
 # It owns the preference file, the layout editing rules, the engine command
@@ -285,6 +290,7 @@ add_test(NAME app_selftest COMMAND app_selftest)
 # comparisons (gpu_selftest) and before/after timing (perf_bench --legacy).
 add_library(rayneo_gpu_test STATIC
   src/render/camera.cpp
+  src/render/overlay_panel.cpp
   src/render/renderer.cpp
   src/tools/legacy/legacy_desktop_duplication.cpp
   src/tools/legacy/legacy_renderer.cpp
@@ -292,8 +298,15 @@ add_library(rayneo_gpu_test STATIC
 target_link_libraries(rayneo_gpu_test PUBLIC
   rayneo_core rayneo_layout rayneo_capture d3d11 dxgi user32 gdi32)
 
-add_executable(gpu_selftest src/tools/gpu_selftest.cpp)
-target_link_libraries(gpu_selftest PRIVATE rayneo_gpu_test)
+add_executable(gpu_selftest
+  src/tools/gpu_selftest.cpp
+  src/app/housekeeping.cpp
+  src/app/shortcut_overlay.cpp
+  src/app/shortcut_panel_image.cpp
+  src/app/view_comfort.cpp
+  src/app_shell/ui_theme.cpp
+)
+target_link_libraries(gpu_selftest PRIVATE rayneo_gpu_test gdiplus)
 add_test(NAME gpu_selftest COMMAND gpu_selftest)
 
 # Another app sharing the graphics chip, for docs/performance/shared-gpu.md.

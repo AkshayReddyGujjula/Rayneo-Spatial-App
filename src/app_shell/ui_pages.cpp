@@ -3,6 +3,7 @@
 // ui_page_layout.cpp and the setup guide in ui_onboarding.cpp.
 
 #include "app/engine_protocol.h"
+#include "app/shortcuts.h"
 #include "app_shell/ui_cal_guide.h"
 #include "app_shell/ui_paint_internal.h"
 #include "imu/orientation_calibration.h"
@@ -1015,20 +1016,13 @@ int settings_card_guide(Ui& ui, int left, int top, int width) {
 }
 
 int settings_card_shortcuts(Ui& ui, int left, int top, int width) {
-    struct Shortcut {
+    struct Row {
         const wchar_t* keys;
         const wchar_t* action;
     };
-    static const Shortcut kShortcuts[] = {
-        // Engine hotkeys (spatial_desk.cpp register_global_hotkeys), then
-        // this window's keys (AppWindow::on_key_down / on_mouse_wheel).
-        {L"Ctrl+Shift+R", L"Recenter head tracking"},
-        {L"Ctrl+Alt+Y / P", L"Toggle yaw / pitch tracking"},
-        {L"Ctrl+Alt+S", L"Cycle reading stabilisation"},
-        {L"Ctrl+Alt+F", L"Cursor to the centre screen"},
-        {L"Ctrl+Alt+H", L"Cursor to the screen you look at"},
-        {L"Ctrl+Alt+X", L"Zoom the screen you look at, or put it back"},
-        {L"Ctrl+Alt+Q", L"Exit the workspace (or Ctrl+Shift+\\)"},
+    // The engine's global shortcuts come first (app/shortcuts.h), then this
+    // window's keys (AppWindow::on_key_down / on_mouse_wheel).
+    static const Row kWindowKeys[] = {
         {L"Ctrl+1 ... 6", L"Switch pages in this window"},
         {L"Tab / arrows", L"Move focus / adjust the focused control"},
         {L"Space / Enter", L"Press the focused control"},
@@ -1037,10 +1031,13 @@ int settings_card_shortcuts(Ui& ui, int left, int top, int width) {
         {L"Esc", L"Leave the fullscreen editor, or close the window"},
         {L"Ctrl+S", L"Save and apply the layout"},
     };
+    std::vector<Row> shortcuts;
+    for (const Shortcut& shortcut : kShortcuts) shortcuts.push_back({shortcut.keys, shortcut.description});
+    shortcuts.insert(shortcuts.end(), std::begin(kWindowKeys), std::end(kWindowKeys));
     const int pad = ui.px(space::xl);
     const int row_h = ui.px(30);
     const int columns = width >= ui.px(760) ? 2 : 1;
-    const int count = static_cast<int>(std::size(kShortcuts));
+    const int count = static_cast<int>(shortcuts.size());
     const int rows = (count + columns - 1) / columns;
     const int height = pad + ui.px(30) + ui.px(space::md) + rows * row_h + pad;
     RECT frame = rect_of(left, top, width, height);
@@ -1053,14 +1050,14 @@ int settings_card_shortcuts(Ui& ui, int left, int top, int width) {
         const int row = i % rows;
         const int x = left + pad + column * col_w;
         const int y = y0 + row * row_h;
-        const int key_w = text_width(ui.c.dc(), ui.f.small_strong, kShortcuts[i].keys) + ui.px(16);
+        const int key_w = text_width(ui.c.dc(), ui.f.small_strong, shortcuts[i].keys) + ui.px(16);
         RECT key = rect_of(x, y + ui.px(3), key_w, ui.px(24));
         ui.c.fill_round(key, ui.px(radius::sm), ui.t.surface_alt);
         ui.c.outline_round(key, ui.px(radius::sm), 1.0f, ui.t.border);
-        ui.c.text(ui.f.small_strong, ui.t.text, key, kShortcuts[i].keys, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        ui.c.text(ui.f.small_strong, ui.t.text, key, shortcuts[i].keys, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         ui.c.text(ui.f.small, ui.t.text_dim, rect_of(x + std::max(key_w, ui.px(118)) + ui.px(space::md), y,
                                                       col_w - std::max(key_w, ui.px(118)) - ui.px(space::lg), row_h),
-                  kShortcuts[i].action, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                  shortcuts[i].action, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
     return frame.bottom;
 }

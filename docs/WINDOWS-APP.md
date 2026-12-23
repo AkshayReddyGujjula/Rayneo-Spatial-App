@@ -172,6 +172,12 @@ the dashboard adopts and remembers the level), `Ctrl+Alt+F` cursor to the middle
 screen, `Ctrl+Alt+H` cursor to the middle of the screen you look at, `Ctrl+Alt+X` zoom that screen
 (again: put it back), `Ctrl+Alt+Q` quit.
 
+Hold `Ctrl+Shift+Z` to see all of them in the glasses: a panel in the middle of the view that stays
+there while you turn your head and goes away when you let go of any of the three keys. A shortcut that
+another program already owns is dimmed there and marked "used by another app". While the workspace
+runs, other apps do not receive `Ctrl+Shift+Z` (many use it for redo; `Ctrl+Y` usually does the same).
+The list itself lives in `src/app/shortcuts.h`; the engine, the panel and the Settings page share it.
+
 ### View comfort
 
 The **Comfort** page is saved in `config/app.json` (`view_comfort`), passed to the engine at
