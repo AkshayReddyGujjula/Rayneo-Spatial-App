@@ -9,6 +9,9 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 if(MSVC)
   add_compile_options(/W4 /permissive- /utf-8 /Zc:preprocessor)
+  # RelWithDebInfo links like a debug build by default: with room for later
+  # incremental links and every unused function. Same machine code without them.
+  add_link_options($<$<CONFIG:RelWithDebInfo>:/INCREMENTAL:NO> $<$<CONFIG:RelWithDebInfo>:/OPT:REF>)
 endif()
 
 if(WIN32)
