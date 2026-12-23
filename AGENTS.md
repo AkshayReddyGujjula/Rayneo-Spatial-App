@@ -51,7 +51,9 @@ calibration), `gt_imu_probe.exe` (protocol probe), plus the test binaries below.
    releases becomes a permanent workspace rotation (see bug 6). If it is ever re-enabled it must keep
    the leak (`drift_leak_tau_s`) and the hard clamp (`drift_limit_degs`). The published pose is
    **always live**: every sample integrates the corrected gyro, and there is no freeze, deadband,
-   snap or retroactive quaternion fix anywhere in the estimator.
+   snap or retroactive quaternion fix anywhere in the estimator. With the compass locked, its
+   integral is applied to the bias about the vertical. Nothing else may change that component,
+   except a startup reseed the compass agrees with.
 5. **The bias is bounded.** `bias_limit_degs = 1.5` (the documented plausible bias band) is clamped
    after every adaptation and after calibration. Nothing in the estimator may be able to spin away.
 6. **Stale estimates must always be able to recover - and must not leave a reverse slide.** A
@@ -137,6 +139,7 @@ calibration), `gt_imu_probe.exe` (protocol probe), plus the test binaries below.
 | 56 | After the engine and the controller were killed together, the taskbar no longer hid itself, and the next session took that for the user's setting | Only a living controller hands the taskbar back (bugs 16, 19, 51) | `logs/session-open.txt` remembers the setting; the next controller start restores it when the session had vanished. `app_selftest` |
 | 57 | The render loop could be late without anybody knowing why | Nothing counted late frames or named the cause | Stutter report (`docs/performance/stutter-report.md`): late frames, freezes, what part of the loop held them up, and which other program used the graphics chip. **A loop that slows down on purpose must call `StutterWatch::skip()` every turn** |
 | 58 | Feature (not a bug): rest mode | The engine ran at full speed while the glasses lay on a table | Picture off after 50 s of table-still glasses and 2 min without input (`docs/performance/rest.md`). Live: engine 306 -> 66 million cycles/s, GPU 7.1 -> 0.1%. **Never loosen the detector's limits without replaying the worn sessions** (`rest_selftest --replay`) |
+| 59 | The centre screen drifted while worn, and the lock's integral climbed to its limit | Rest adaptation learned slow head turns as yaw bias (0.42 -> 0.27 deg/s on 2026-12-23, true value about 0.45), and the lock chased that error for the rest of the session | While locked, the compass owns the bias about the vertical (`compass_owns_bias`) and rest adaptation owns the other two axes; startup reseeds need its agreement. `mag_heading_selftest`: vertical bias error 0.271 -> 0.004 deg/s, view error 1.64 -> 0.10 deg. Five worn sessions, first 5 min of 71 fresh starts: better on average in all five, two starts clearly worse (`docs/performance/heading-drift.md`). Without a compass calibration nothing changes |
 
 **Standing lesson:** the IMU path is where the subtle bugs live. Every gating change must be
 accompanied by a synthetic scenario that fails before and passes after, and every claim in a commit
@@ -152,7 +155,7 @@ message must be reproducible from the test output.
   the ~51 uT earth field, and feeding unrotated raw axes caused the 4.8 deg/s spin. Calibrated
   (`orientation_calibrate --mag`, gyro-constrained linear fit) the field is 51.5 uT at 66.7 deg
   dip and its heading tracks the gyro within ~3 deg over 360 deg turns. `MagHeadingLock` (yaw-only,
-  rate-limited 0.5 deg/s, disturbance-gated PI, tau 10 s) pins yaw to the local field when a mag
+  rate-limited 0.5 deg/s, disturbance-gated PI, tau 4 s rising to 20 s) pins yaw to the local field when a mag
   calibration exists. Remaining limits: a fixed local distortion is harmless (only direction
   stability matters), but a field that changes while you work (a magnet, a moving laptop lid
   near the head) is gated out rather than corrected; a moving vehicle rotates the earth frame

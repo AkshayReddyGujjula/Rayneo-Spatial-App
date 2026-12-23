@@ -278,20 +278,33 @@ private:
 class MagHeadingLock {
 public:
     struct Config {
-        // Proportional time constant: a heading error decays with this tau.
-        // 20 -> 10 s after the 2026-09-25 worn session (imu_replay, 10 s mean
-        // of the lock error): lag rms 1.07 -> 0.59 deg, p95 1.77 -> 0.86 deg
-        // (the "1-2 deg after looking left" the wearer saw), with unchanged
-        // reading jitter (31.0 px/s either way). 6 s halves it again but
-        // follows any in-gate field distortion twice as fast.
-        float tau_s = 10.0f;
+        // Proportional time constant once settled: a heading error decays with
+        // this tau. It was 10 s while a stale gyro bias had to be chased (worn
+        // session 2026-09-25). With the bias itself learned from the compass
+        // (integral_to_bias) a longer average is better: it follows field
+        // distortion less, and there is hardly any lag left to remove
+        // (docs/performance/heading-drift.md has the numbers).
+        float tau_s = 20.0f;
+        // Right after locking the time constant is tau_start_s; it grows with
+        // the time locked (age * tau_growth) up to tau_s, as the gain of an
+        // estimator of a constant falls while it averages: a wrong startup
+        // bias is found in seconds, later noise barely moves it.
+        // tau_start_s <= 0 disables the schedule.
+        float tau_start_s = 4.0f;
+        float tau_growth = 0.15f;
         // Integral term (removes the steady lag a residual gyro yaw bias
         // would otherwise leave). Ki = scale * Kp^2 / 4: at 1.0 the loop is
-        // critically damped. 0.5 at tau 10 (mag_heading_selftest): a 0.1
-        // deg/s stale bias peaks at 0.81 deg and ends at 0.001 deg after
-        // 10 min; a 5 deg step overshoots by 0.18 deg.
-        float integral_gain_scale = 0.5f;
+        // critically damped.
+        float integral_gain_scale = 1.0f;
         float integral_limit_degs = 0.15f;
+        // Hand the integral to the owner of the gyro bias instead of keeping
+        // it here (set from PoseEstimator::Config::compass_owns_bias):
+        // take_bias_step_degs() returns it and the lock adds only the
+        // proportional term, so steady error has one owner (invariant 4).
+        bool integral_to_bias = false;
+        // The handed-over integral acts on at most this much error: a wrong
+        // bias leaves a small lag, a large error is something else.
+        float integral_error_limit_deg = 2.0f;
         // Hard cap on the applied correction rate; far below perception of a
         // pan, well above any realistic gyro bias error.
         float max_correction_degs = 0.5f;
@@ -365,7 +378,25 @@ public:
                    : state_;
     }
     float error_deg() const { return error_deg_; }
-    float integral_degs() const { return integral_degs_; }
+    // The lock's own integral, or with integral_to_bias the total it has
+    // taught the gyro bias since reset() (diagnostic then).
+    float integral_degs() const { return cfg_.integral_to_bias ? bias_taught_degs_ : integral_degs_; }
+    // Bias change (deg/s about earth Z) of the last update() when
+    // integral_to_bias is set; reading it clears it.
+    float take_bias_step_degs() {
+        const float step = bias_step_degs_;
+        bias_step_degs_ = 0.0f;
+        return step;
+    }
+    // Seconds since the lock was last locked (0 while locked).
+    float unlocked_s() const { return unlocked_s_; }
+    // Total time locked since reset().
+    float locked_age_s() const { return locked_age_s_; }
+    // The rate error (deg/s about earth Z) that would leave the lag the lock
+    // sees now: a proportional loop trails a steady rate by rate * tau.
+    float implied_rate_error_degs() const { return error_mean_deg_ / scheduled_tau_s(settle_age_s_); }
+    // Locked at least once since reset().
+    bool was_locked() const { return was_locked_; }
     float field_ut() const { return field_ut_; }
     float dip_deg() const { return dip_deg_; }
     float reference_field_ut() const { return ref_field_ut_; }
@@ -376,6 +407,7 @@ public:
 
 private:
     void begin_acquire();
+    float scheduled_tau_s(float age_s) const;
 
     Config cfg_;
     State state_ = State::off;
@@ -411,6 +443,12 @@ private:
     float error_mean_deg_ = 0.0f;  // error_deg_ averaged over about a second
     bool have_error_ = false;
     float integral_degs_ = 0.0f;
+    float bias_step_degs_ = 0.0f;
+    float bias_taught_degs_ = 0.0f;
+    float locked_age_s_ = 0.0f;   // schedule of the integral (what is known of the bias)
+    float settle_age_s_ = 0.0f;   // schedule of the proportional term (heading)
+    float unlocked_s_ = 0.0f;
+    bool was_locked_ = false;
     float field_ut_ = 0.0f;
     float dip_deg_ = 0.0f;
     float since_fresh_s_ = 0.0f;

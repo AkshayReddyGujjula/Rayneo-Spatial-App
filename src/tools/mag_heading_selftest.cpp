@@ -250,6 +250,122 @@ void print_worn(const char* label, const WornSim& s) {
                 s.final_offset.x, s.final_offset.y, s.final_offset.z);
 }
 
+// ---------------------------------------------------------------------------
+// Who owns the bias about the vertical: a worn head that rests, but not
+// perfectly, through the full PoseEstimator with a sensor mounted like the
+// GT's (head up = sensor y, head forward = -sensor z).
+struct OwnerSim {
+    bool own = true;
+    bool compass = true;
+    float bias_up = 0.45f;       // true gyro bias about head up, deg/s
+    float seconds = 300.0f;
+    float pitch_deg = 0.0f;      // constant head pitch
+    // Yaw rate of the head at time t since the start (deg/s).
+    float (*yaw_rate)(float t) = nullptr;
+    // The field is foreign (+40%) in this interval.
+    float disturbed_from = 1e9f;
+    float disturbed_until = 1e9f;
+
+    float final_bias_error = 0.0f;   // about the vertical, deg/s
+    float max_bias_error = 0.0f;     // from `settle_s` on
+    float max_view_error = 0.0f;     // from `settle_s` on, deg
+    float final_view_error = 0.0f;
+    float max_error_rate = 0.0f;     // fastest change of the view error, deg/s (0.1 s)
+    float horizontal_bias_error = 0.0f;
+    float settle_s = 60.0f;
+    uint32_t reseeds = 0;
+    uint32_t reverts = 0;
+};
+
+void run_owner(OwnerSim& sim) {
+    PoseEstimator::Config cfg;
+    cfg.sensor_to_head = {1, 0, 0, 0, 0, -1, 0, 1, 0};
+    cfg.mag_calibration.valid = sim.compass;
+    cfg.compass_owns_bias = sim.own;
+    if (!sim.own) {
+        // The lock as it was when it kept its integral to itself.
+        cfg.mag_lock.tau_s = 10.0f;
+        cfg.mag_lock.tau_start_s = 0.0f;
+        cfg.mag_lock.integral_gain_scale = 0.5f;
+    }
+    PoseEstimator est(cfg);
+    const auto to_sensor = [](const Vec3& h) { return Vec3{h.x, h.z, -h.y}; };
+    const float dt = 21.0f * 1e-4f;
+    const float ps = std::sin(sim.pitch_deg * kPi / 180.0f);
+    const float pc = std::cos(sim.pitch_deg * kPi / 180.0f);
+    uint32_t noise = 4321u;
+    const auto rnd = [&]() {
+        noise = noise * 1664525u + 1013904223u;
+        return static_cast<float>((noise >> 8) & 0xffff) / 65535.0f - 0.5f;
+    };
+    const Vec3 bias_head{0.05f, 0.1f, sim.bias_up};
+    uint32_t tick = 1000;
+    double yaw = 0.0;
+    double yaw_at_start = 0.0;
+    bool started = false;
+    float last_error = 0.0f;
+    float last_check = 0.0f;
+    Vec3 mag_hold{};
+    const int n = static_cast<int>(sim.seconds / dt);
+    for (int i = 0; i < n; ++i) {
+        const float t = static_cast<float>(i) * dt;
+        const float rate = sim.yaw_rate ? sim.yaw_rate(t) : 0.0f;
+        yaw += rate * dt;
+        // R = Rz(yaw) Rx(pitch): a yaw rate is seen on the head's y and z axes.
+        const Vec3 gyro{bias_head.x + rnd() * 0.8f, rate * ps + bias_head.y + rnd() * 0.8f,
+                        rate * pc + bias_head.z + rnd() * 0.8f};
+        const Vec3 accel{rnd() * 0.02f, 9.81f * ps + rnd() * 0.02f, 9.81f * pc + rnd() * 0.02f};
+        if (i % 5 == 0) {
+            const bool foreign = t >= sim.disturbed_from && t < sim.disturbed_until;
+            const Vec3 e = earth_field(0.3f - static_cast<float>(yaw) * kPi / 180.0f, foreign ? 72.0f : 51.5f);
+            const Vec3 head{e.x + rnd() * 0.8f, pc * e.y + ps * e.z + rnd() * 0.8f,
+                            -ps * e.y + pc * e.z + rnd() * 0.8f};
+            mag_hold = package_to_raw(to_sensor(head));
+        }
+        ImuSample s;
+        s.gyro_degs = to_sensor(gyro);
+        s.accel_mps2 = to_sensor(accel);
+        s.mag_ut = mag_hold;
+        s.tick_100us = tick += 21;
+        if (!est.add_sample(s)) {
+            continue;
+        }
+        if (!started) {
+            started = true;
+            yaw_at_start = yaw;
+        }
+        const float error = static_cast<float>(
+            std::remainder(est.euler().yaw_deg - (yaw - yaw_at_start), 360.0));
+        const Vec3 b = est.gyro_bias_degs();
+        // Head up in the pitched head frame is (0, sin p, cos p).
+        const Vec3 off{b.x - bias_head.x, -b.z - bias_head.y, b.y - bias_head.z};
+        const float up_error = off.y * ps + off.z * pc;
+        sim.final_bias_error = up_error;
+        sim.final_view_error = error;
+        sim.horizontal_bias_error = std::sqrt(off.x * off.x + (off.y * pc - off.z * ps) * (off.y * pc - off.z * ps));
+        if (t >= sim.settle_s) {
+            sim.max_bias_error = std::max(sim.max_bias_error, std::fabs(up_error));
+            sim.max_view_error = std::max(sim.max_view_error, std::fabs(error));
+        }
+        if (t - last_check >= 0.1f) {
+            if (last_check > 0.0f) {
+                sim.max_error_rate = std::max(sim.max_error_rate, std::fabs(error - last_error) / (t - last_check));
+            }
+            last_error = error;
+            last_check = t;
+        }
+    }
+    sim.reseeds = est.startup_reseeds();
+    sim.reverts = est.startup_reverts();
+}
+
+void print_owner(const char* label, const OwnerSim& s) {
+    std::printf("  %-32s vertical bias error max %.3f final %+.3f deg/s | view error max %.2f final %+.2f deg | "
+                "other axes %.3f deg/s | reseeds %u reverts %u\n",
+                label, s.max_bias_error, s.final_bias_error, s.max_view_error, s.final_view_error,
+                s.horizontal_bias_error, s.reseeds, s.reverts);
+}
+
 }  // namespace
 
 int main() {
@@ -578,6 +694,124 @@ int main() {
         check(!defaults.hard_iron.enabled, "online hard-iron tracking is opt-in", 0.0f, 0.0f);
     }
 
+    std::printf("mag_heading_selftest: the compass owns the gyro bias about the vertical\n");
+    {
+        // Reading: every 12 s the head turns 0.25 deg/s for 9 s and comes back
+        // in 3 s. The slow part passes as rest, so rest adaptation learns it.
+        const auto reading = [](float t) {
+            if (t < 12.0f) return 0.0f;
+            return std::fmod(t, 12.0f) < 9.0f ? -0.25f : 0.75f;
+        };
+        for (const float pitch : {0.0f, -30.0f}) {
+            OwnerSim now;
+            now.yaw_rate = reading;
+            now.pitch_deg = pitch;
+            OwnerSim before = now;
+            before.own = false;
+            run_owner(now);
+            run_owner(before);
+            std::printf("  slow head movement at rest, head pitched %.0f deg:\n", pitch);
+            print_owner("compass owns it:", now);
+            print_owner("rest adaptation owns it:", before);
+            check(now.max_bias_error < 0.06f, "the vertical bias stays right", now.max_bias_error, 0.06f);
+            check(before.max_bias_error > 0.15f, "rest adaptation learns the head (defect present)",
+                  before.max_bias_error, 0.15f);
+            check(now.max_view_error < 0.6f * before.max_view_error, "the view stays closer to centre",
+                  now.max_view_error, 0.6f * before.max_view_error);
+            check(now.horizontal_bias_error < 0.1f, "the other axes are still learned at rest",
+                  now.horizontal_bias_error, 0.1f);
+        }
+
+        // An intended slow turn, 1.0 deg/s for 40 s: the compass turns with it.
+        OwnerSim turn;
+        turn.yaw_rate = [](float t) { return t >= 100.0f && t < 140.0f ? 1.0f : 0.0f; };
+        turn.seconds = 200.0f;
+        turn.settle_s = 95.0f;
+        OwnerSim turn_before = turn;
+        turn_before.own = false;
+        run_owner(turn);
+        run_owner(turn_before);
+        print_owner("40 s slow turn:", turn);
+        print_owner("40 s slow turn, before:", turn_before);
+        check(turn.max_bias_error < 0.03f, "a slow turn is not learned", turn.max_bias_error, 0.03f);
+        check(turn_before.max_bias_error > 0.2f, "rest adaptation learned part of it (defect present)",
+              turn_before.max_bias_error, 0.2f);
+        check(turn.max_view_error < 0.5f, "the turn is shown in full", turn.max_view_error, 0.5f);
+
+        // Two equal slow turns in the first minute outvote a right startup bias
+        // (pose_scenarios 22). The compass contradicts them.
+        OwnerSim vote;
+        vote.yaw_rate = [](float t) {
+            // Quick glances separate the rest episodes; each turn fills one.
+            const auto glance = [&](float at) { return t < at + 0.5f ? 20.0f : -20.0f; };
+            if (t < 19.0f) return 0.0f;
+            if (t < 20.0f) return glance(19.0f);
+            if (t < 28.0f) return 0.6f;
+            if (t < 29.0f) return glance(28.0f);
+            if (t < 37.0f) return 0.6f;
+            if (t < 38.0f) return glance(37.0f);
+            return 0.0f;
+        };
+        vote.seconds = 120.0f;
+        vote.settle_s = 10.0f;
+        OwnerSim vote_before = vote;
+        vote_before.own = false;
+        run_owner(vote);
+        run_owner(vote_before);
+        print_owner("two slow turns at startup:", vote);
+        print_owner("two slow turns, before:", vote_before);
+        check(vote_before.reseeds == 1 && vote_before.max_bias_error > 0.5f,
+              "two turns replaced the startup bias (defect present)", vote_before.max_bias_error, 0.5f);
+        check(vote.max_bias_error < 0.15f, "not against the compass", vote.max_bias_error, 0.15f);
+
+        // A turn during the startup window: the bias starts 0.8 deg/s wrong.
+        OwnerSim wrong;
+        // After it the head never rests (looks left and right every 3 s).
+        wrong.yaw_rate = [](float t) {
+            if (t < 7.0f) return 0.8f;
+            const float phase = std::fmod(t, 3.0f);
+            return phase < 1.0f ? 8.0f : (phase < 2.0f ? -8.0f : 0.0f);
+        };
+        wrong.seconds = 100.0f;
+        wrong.settle_s = 45.0f;
+        OwnerSim wrong_before = wrong;
+        wrong_before.own = false;
+        run_owner(wrong);
+        run_owner(wrong_before);
+        print_owner("wrong startup bias, no rest:", wrong);
+        print_owner("wrong startup bias, before:", wrong_before);
+        check(wrong.max_bias_error < 0.1f, "found from the compass alone within 45 s", wrong.max_bias_error, 0.1f);
+        check(wrong_before.max_bias_error > 0.6f, "without rest it stayed wrong (defect present)",
+              wrong_before.max_bias_error, 0.6f);
+        check(wrong.max_error_rate < 1.0f, "corrected gradually, never a jump", wrong.max_error_rate, 1.0f);
+
+        // A magnet nearby for 7 s: what the compass taught stays in force.
+        OwnerSim magnet;
+        magnet.yaw_rate = reading;
+        magnet.disturbed_from = 200.0f;
+        magnet.disturbed_until = 207.0f;
+        magnet.settle_s = 200.0f;
+        magnet.seconds = 260.0f;
+        run_owner(magnet);
+        print_owner("7 s disturbance:", magnet);
+        check(magnet.max_bias_error < 0.06f, "the learned bias survives a disturbance", magnet.max_bias_error, 0.06f);
+        check(magnet.max_view_error < 0.6f, "and the view barely moves", magnet.max_view_error, 0.6f);
+
+        // Without a mag calibration the switch must not change a single bit.
+        OwnerSim none_on;
+        none_on.compass = false;
+        none_on.yaw_rate = reading;
+        none_on.seconds = 120.0f;
+        OwnerSim none_off = none_on;
+        none_off.own = false;
+        run_owner(none_on);
+        run_owner(none_off);
+        check(none_on.final_view_error == none_off.final_view_error &&
+                  none_on.final_bias_error == none_off.final_bias_error &&
+                  none_on.max_view_error == none_off.max_view_error,
+              "no calibration: bit-identical", none_on.final_view_error - none_off.final_view_error, 0.0f);
+    }
+
     std::printf("mag_heading_selftest: online hard-iron tracking (worn head, full estimator)\n");
     {
         // Right earbud: 0.04 A m^2 moment pointing out of the ear (+x), 9 cm
@@ -628,8 +862,9 @@ int main() {
         run_worn(inout_on);
         print_worn("earbud in 130 s, out 330 s, on:", inout_on);
         // 2.73 deg until the lock kept its earlier reference (bug 46): taking
-        // the earbud out now brings that reference back.
-        check(inout_off.max_centre_dev_after > 0.75f, "without tracking, in-and-out moves the workspace",
+        // the earbud out brings that reference back. 0.96 deg until the compass
+        // owned the vertical bias.
+        check(inout_off.max_centre_dev_after < 0.75f, "in and out: stays put even without tracking",
               inout_off.max_centre_dev_after, 0.75f);
         check(norm3(inout_on.final_offset) < 0.75f, "removal returns the offset to the calibration",
               norm3(inout_on.final_offset), 0.75f);
