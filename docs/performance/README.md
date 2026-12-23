@@ -9,6 +9,7 @@ written before that, without glasses or GPU: their numbers come from tests and c
 | [engine-loop.md](engine-loop.md) | Capture cadence, work moved off the render thread, old and new engine side by side |
 | [gpu.md](gpu.md) | Partial capture copies, depth buffer, constants, picture comparison |
 | [refresh.md](refresh.md) | Virtual monitors and glasses at 120 Hz |
+| [stutter-report.md](stutter-report.md) | Late-frame counter, and who was busy on the graphics chip |
 | [controller-imu.md](controller-imu.md) | Controller painting and sleep, IMU thread |
 
 `.github/workflows/perf-ci.yml` runs every suite and benchmark on real Windows for each push to

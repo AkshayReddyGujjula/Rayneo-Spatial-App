@@ -1,6 +1,7 @@
 #include "app_shell/app_window.h"
 
 #include "app_shell/process_power.h"
+#include "app_shell/recent_sessions.h"
 
 #include "app/engine_protocol.h"
 #include "app_shell/clock.h"
@@ -504,6 +505,7 @@ void AppWindow::on_end_session(bool ending) {
     cal_guide_window_.close();
     stop_calibration_gracefully(calibration_, kEndSessionCalibrationWaitMs);
     if (state_.engine.busy()) {
+        note_windows_ending(state_.paths.log_dir);
         state_.engine.abort_for_session_end();
     }
 }

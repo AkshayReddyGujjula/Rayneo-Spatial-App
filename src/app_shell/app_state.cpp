@@ -4,6 +4,7 @@
 
 #include "app_shell/clock.h"
 #include "app_shell/diagnostics.h"
+#include "app_shell/recent_sessions.h"
 #include "app_shell/session_logs.h"
 #include "layout/layout.h"
 #include "vdd/display_config.h"
@@ -67,6 +68,21 @@ void AppState::set_banner(const std::wstring& text, Severity severity) {
 void AppState::show_toast(const std::wstring& text) {
     toast = text;
     toast_expiry_s = now_s + 3.0;
+}
+
+void file_unfinished_session_logs(AppState& state) {
+    SessionEnding ending = SessionEnding::Vanished;
+    std::string name;
+    std::string error;
+    if (file_unfinished_session(state.paths.log_dir, engine_process_runs, ending, name, error)) {
+        state.add_event((ending == SessionEnding::Vanished
+                             ? std::wstring(L"the last session vanished without a goodbye; its log is in logs\\recent\\")
+                             : std::wstring(L"the last session ended while this app was closed; its log is in "
+                                            L"logs\\recent\\")) +
+                        wide_from_utf8(name));
+    } else if (!error.empty()) {
+        state.add_event(L"the last session's log was not kept: " + wide_from_utf8(error));
+    }
 }
 
 void AppState::clear_banner() {
@@ -168,6 +184,7 @@ bool start_engine(AppState& state, LaunchMode mode, std::wstring& error) {
         state.add_event(L"created " + state.paths.layout_path.wstring() + L" from the editor layout");
     }
 
+    file_unfinished_session_logs(state);
     // Each session starts on empty files (the engine appends): the previous
     // session was either archived when it ended or was too short to keep,
     // unless it failed. A failed session's files stayed in place for
@@ -231,6 +248,9 @@ bool start_engine(AppState& state, LaunchMode mode, std::wstring& error) {
     state.session_failed = false;
     state.session_started_s = state.now_s;
     state.session_started_at = std::time(nullptr);
+    state.smoothness = SmoothnessStatus{};
+    write_open_session(state.paths.log_dir, {state.session_started_at, state.engine.snapshot().process_id,
+                                             mode == LaunchMode::Workspace ? kModeWorkspace : kModePreview, false});
     state.config.last_mode = mode;
     state.config.last_engine_error.clear();
     state.starting = true;
@@ -502,6 +522,25 @@ void finish_session_logs(AppState& state) {
     evidence.exit_code = snapshot.exit_code;
     evidence.status_failed = session_status_reports_failure(state.paths.log_dir);
     state.session_failed = false;
+    {
+        // The text log of every session, before the archive moves the files.
+        OpenSession session;
+        read_open_session(state.paths.log_dir, session);
+        session.started = state.session_started_at;
+        SessionEnding ending = SessionEnding::Normal;
+        std::string detail;
+        if (session_ended_in_failure(evidence)) {
+            ending = session.windows_ending ? SessionEnding::WindowsEnded : SessionEnding::Failed;
+            detail = snapshot.last_error.empty() && snapshot.has_exit_code
+                         ? "engine exited with code " + std::to_string(snapshot.exit_code)
+                         : snapshot.last_error;
+        }
+        std::string name;
+        std::string error;
+        if (!save_recent_session(state.paths.log_dir, session, ending, detail, name, error)) {
+            state.add_event(L"the session's log was not kept: " + wide_from_utf8(error));
+        }
+    }
     if (session_ended_in_failure(evidence)) {
         // Leave the files where the Diagnostics page and "Open engine log"
         // read them; the next start archives them before clearing.
@@ -527,7 +566,8 @@ void finish_session_logs(AppState& state) {
     }
     if (!session_qualifies_for_archive(duration_s)) {
         state.add_event(L"session lasted " + std::to_wstring(minutes) +
-                        L" min: logs not archived (only sessions over 10 min, or failed ones, are kept)");
+                        L" min: text log kept in logs\\recent (sensor recordings only for sessions over 10 min, or "
+                        L"failed ones)");
         return;
     }
     const std::string stem = session_archive_stem(local_start);
@@ -572,6 +612,9 @@ void refresh_engine_status(AppState& state) {
     }
     state.engine_status_read_s = state.now_s;
     state.heading_lock = heading_lock_from_status(state.engine_status);
+    if (state.engine_status.smoothness.reported) {
+        state.smoothness = state.engine_status.smoothness;
+    }
 }
 
 StartupView engine_startup_view(const AppState& state) {

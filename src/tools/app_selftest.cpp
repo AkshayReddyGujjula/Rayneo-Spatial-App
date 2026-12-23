@@ -24,7 +24,9 @@
 #include "app_shell/onboarding.h"
 #include "app_shell/ui_anim.h"
 #include "app_shell/ui_model.h"
+#include "app_shell/recent_sessions.h"
 #include "app_shell/session_logs.h"
+#include "app_shell/smoothness_view.h"
 #include "util/utf8_path.h"
 #include "app_shell/telemetry.h"
 #include "app_shell/ui_help.h"
@@ -1269,6 +1271,186 @@ void check_tail_readers() {
     check(different_lines == 0, "last_lines equals splitting the whole text (12000 random cases)");
     check(different_rows == 0 && parsed_rows > 1000,
           "the telemetry tail finds the same newest row as splitting the whole text (4000 random texts)");
+}
+
+bool engine_gone(unsigned long) {
+    return false;
+}
+
+bool engine_still_runs(unsigned long pid) {
+    return pid == 4242;
+}
+
+std::uint64_t folder_bytes(const std::filesystem::path& folder) {
+    std::uint64_t bytes = 0;
+    std::error_code error;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(folder, error)) {
+        std::error_code size_error;
+        if (entry.is_regular_file(size_error)) {
+            bytes += entry.file_size(size_error);
+        }
+    }
+    return bytes;
+}
+
+void test_recent_sessions(const std::filesystem::path& directory) {
+    std::printf("app_selftest: text logs of the last sessions\n");
+    const std::filesystem::path log_dir = directory / "recent-logs";
+    const std::filesystem::path recent = gt::recent_sessions_dir(log_dir);
+    std::error_code fs_error;
+    std::filesystem::create_directories(log_dir, fs_error);
+    std::string name;
+    std::string error;
+    gt::SessionEnding ending = gt::SessionEnding::Normal;
+    check(!gt::file_unfinished_session(log_dir, engine_gone, ending, name, error) && error.empty() &&
+              !std::filesystem::exists(recent, fs_error),
+          "nothing on disk, nothing to file");
+
+    // Killed from outside, engine and controller at once: the marker and the
+    // last status are all that is left.
+    const std::time_t started = 1798025000;
+    gt::OpenSession open;
+    open.started = started;
+    open.engine_pid = 4242;
+    open.mode = "workspace";
+    write_session_files(log_dir, "killed");
+    check(gt::write_open_session(log_dir, open) &&
+              write_text(log_dir / "engine-status.txt", "state=ready\nphase=tracking\nupdated_unix=" +
+                                                            std::to_string(started + 254) + "\n"),
+          "a running session written");
+    check(!gt::file_unfinished_session(log_dir, engine_still_runs, ending, name, error) &&
+              std::filesystem::exists(log_dir / gt::kSessionOpenMarker, fs_error),
+          "a session whose engine still runs is left alone");
+    check(gt::file_unfinished_session(log_dir, engine_gone, ending, name, error) &&
+              ending == gt::SessionEnding::Vanished && gt::is_recent_session_name(name) &&
+              name.find("_vanished") != std::string::npos,
+          "the next start recognises it and calls it vanished");
+    const std::string story = read_text(recent / name / gt::kHowItEndedFile);
+    std::printf("%s", story.c_str());
+    check(story.find("vanished without a goodbye") != std::string::npos &&
+              story.find("\"tracking\"") != std::string::npos && story.find("4 min 14 s") != std::string::npos &&
+              story.find("workspace") != std::string::npos,
+          "its note says how it ended, the last report and how long it ran");
+    check(file_contains(recent / name / "engine.log", "killed engine.log") &&
+              file_contains(recent / name / "engine-status.txt", "state=ready") &&
+              !std::filesystem::exists(recent / name / "imu_raw.csv", fs_error) &&
+              !std::filesystem::exists(recent / name / "telemetry.csv", fs_error),
+          "the text files are kept, the sensor recordings are not");
+    check(!std::filesystem::exists(log_dir / gt::kSessionOpenMarker, fs_error) &&
+              std::filesystem::exists(log_dir / "imu_raw.csv", fs_error) &&
+              !gt::file_unfinished_session(log_dir, engine_gone, ending, name, error),
+          "it is filed once and the live files stay for the archive");
+    gt::clear_session_logs(log_dir);
+    check(archive_listing(recent).size() == 1, "the next start's clearing does not touch it");
+
+    // The other endings nobody saw.
+    std::string detail;
+    check(write_text(log_dir / "engine-status.txt", "state=stopped\n") &&
+              gt::ending_from_disk(log_dir, open, detail) == gt::SessionEnding::Normal && !detail.empty(),
+          "an engine that finished without the controller ended normally");
+    check(write_text(log_dir / "engine-status.txt", "state=failed\nerror=present failed\n") &&
+              gt::ending_from_disk(log_dir, open, detail) == gt::SessionEnding::Failed && detail == "present failed",
+          "a failure written by the engine keeps its reason");
+    check(write_text(log_dir / "engine-status.txt", "state=ready\n") && gt::write_open_session(log_dir, open),
+          "a running session written");
+    gt::note_windows_ending(log_dir);
+    gt::OpenSession back;
+    check(gt::read_open_session(log_dir, back) && back.windows_ending && back.started == started &&
+              back.engine_pid == 4242 && back.mode == "workspace" &&
+              gt::ending_from_disk(log_dir, back, detail) == gt::SessionEnding::WindowsEnded,
+          "a sign-out or shutdown is not called vanished");
+    std::filesystem::remove(log_dir / "engine-status.txt", fs_error);
+    check(gt::ending_from_disk(log_dir, open, detail) == gt::SessionEnding::Vanished && !detail.empty(),
+          "no status at all is a vanished session");
+    std::filesystem::remove(log_dir / gt::kSessionOpenMarker, fs_error);
+    gt::note_windows_ending(log_dir);
+    check(!std::filesystem::exists(log_dir / gt::kSessionOpenMarker, fs_error), "no marker without a session");
+
+    // Five are kept, whatever the ending, and long logs keep both ends.
+    std::string long_log = "first line\n";
+    while (long_log.size() < 5u << 20) {
+        long_log += "[100s] fps=119.7  imu=475.5Hz (streaming)  bias=(+0.16,+0.22,+0.19) drift=0.00\n";
+    }
+    long_log += "last line\n";
+    check(write_text(log_dir / "engine.log", long_log) && write_text(log_dir / "engine-status.txt", "state=stopped\n") &&
+              std::filesystem::create_directories(recent / "my notes", fs_error) &&
+              std::filesystem::create_directories(recent / ".partial-2026-01-01_00-00-00_normal", fs_error),
+          "a long session, a folder of the user's and an interrupted copy written");
+    for (int i = 1; i <= 6; ++i) {
+        open.started = started + i * 3600;
+        check(gt::save_recent_session(log_dir, open, i % 2 == 0 ? gt::SessionEnding::Failed : gt::SessionEnding::Normal,
+                                      "", name, error),
+              "session saved");
+    }
+    const std::vector<std::string> kept = archive_listing(recent);
+    check(kept.size() == 6 && kept.back() == "my notes" && gt::is_recent_session_name(kept[0]) && kept[4] == name,
+          "the newest five stay, and folders that are not ours");
+    const std::string shortened = read_text(recent / name / "engine.log");
+    check(shortened.rfind("first line\n", 0) == 0 && shortened.find("KB in the middle") != std::string::npos &&
+              shortened.size() > 700u << 10 && shortened.compare(shortened.size() - 10, 10, "last line\n") == 0 &&
+              shortened.find("\n\n[100s] fps") != std::string::npos,
+          "a long log keeps its beginning and end, cut at line ends");
+    const std::uint64_t bytes = folder_bytes(recent);
+    std::printf("  five long sessions take %.1f MB\n", static_cast<double>(bytes) / (1 << 20));
+    check(bytes < 4u << 20, "five long sessions stay under 4 MB");
+    check(!gt::is_recent_session_name("2026-12-23_11-43-10") && !gt::is_recent_session_name("2026-12-23_11-43-10_odd") &&
+              !gt::is_recent_session_name(".partial-2026-12-23_11-43-10_normal") &&
+              gt::is_recent_session_name("2026-12-23_11-43-10_windows-ended"),
+          "only our own folder names are ever removed");
+    check(!gt::engine_process_runs(0) && !gt::engine_process_runs(GetCurrentProcessId()),
+          "another program with the engine's old process number is not the engine");
+}
+
+void test_smoothness() {
+    std::printf("app_selftest: smoothness card\n");
+    gt::EngineStatusFile status;
+    std::string error;
+    const std::string old_file = "state=ready\nfps=119.70\nphase=tracking\nphase_progress=1.00\n";
+    check(gt::parse_engine_status(old_file, status, error) && !status.smoothness.reported,
+          "an older engine's status file still loads, without numbers");
+    gt::SmoothnessStatus sent;
+    sent.reported = true;
+    sent.smooth = false;
+    sent.late_frames = 3812;
+    sent.freezes = 812;
+    sent.longest_freeze_ms = 108.2;
+    check(gt::parse_engine_status(old_file + gt::smoothness_status_lines(sent), status, error) &&
+              status.smoothness.reported && !status.smoothness.gpu_looked && status.phase == "tracking",
+          "the new keys are optional one by one");
+    sent.gpu_looked = true;
+    sent.gpu_user = "Murmur \xC3\xA9";
+    sent.gpu_user_pct = 37;
+    check(gt::parse_engine_status(old_file + gt::smoothness_status_lines(sent), status, error) &&
+              !status.smoothness.smooth && status.smoothness.late_frames == 3812 && status.smoothness.freezes == 812 &&
+              std::fabs(status.smoothness.longest_freeze_ms - 108.2) < 0.06 && status.smoothness.gpu_looked &&
+              status.smoothness.gpu_user == sent.gpu_user && status.smoothness.gpu_user_pct == 37,
+          "the engine's numbers and the program's name arrive unchanged");
+
+    using Tone = gt::SmoothnessView::Tone;
+    gt::SmoothnessView view = gt::smoothness_view(status.smoothness, true);
+    check(view.badge == L"Not smooth right now" && view.tone == Tone::Warning && view.late_frames == L"3,812" &&
+              view.longest_freeze == L"108 ms" &&
+              view.detail.find(L"Likely cause: Murmur \u00E9 was using the graphics chip (37%)") != std::wstring::npos,
+          "freezes name the likely program");
+    view = gt::smoothness_view(status.smoothness, false);
+    check(view.badge == L"Last session" && view.tone == Tone::Neutral && view.late_frames == L"3,812" &&
+              view.late_label == L"Late frames",
+          "after a stop the numbers stay, as the last session's");
+    sent.gpu_user.clear();
+    check(gt::smoothness_view(sent, true).detail.find(L"No other program stood out") != std::wstring::npos,
+          "and it says so when nobody stood out");
+    gt::SmoothnessStatus calm;
+    calm.reported = true;
+    view = gt::smoothness_view(calm, true);
+    check(view.badge == L"Smooth" && view.tone == Tone::Ok && view.late_frames == L"0" &&
+              view.longest_freeze == L"None" && view.detail == L"Every frame was on time.",
+          "a clean session");
+    calm.late_frames = 12;
+    calm.longest_freeze_ms = 16.7;
+    check(gt::smoothness_view(calm, true).longest_freeze == L"None", "a single late frame is not called a freeze");
+    check(gt::smoothness_view({}, true).badge == L"Not measured yet" &&
+              gt::smoothness_view({}, false).badge == L"Not running",
+          "without numbers the card says why");
 }
 
 void test_telemetry() {
@@ -2818,6 +3000,8 @@ int main() {
     test_orbit();
     test_field_normalisation();
     test_session_logs(directory);
+    test_recent_sessions(directory);
+    test_smoothness();
     test_telemetry();
     test_view_comfort(directory);
     test_ui_model(directory);

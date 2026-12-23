@@ -281,6 +281,8 @@ bool parse_engine_status(const std::string& text, EngineStatusFile& status, std:
             if (parse_double(value, progress) && progress >= 0.0) {
                 parsed.phase_progress = progress > 1.0 ? 1.0 : progress;
             }
+        } else {
+            parse_smoothness_key(key, value, parsed.smoothness);
         }
     }
     if (!saw_state) {

@@ -1,6 +1,7 @@
 #include "app/capture_schedule.h"
 #include "app/engine_protocol.h"
 #include "app/housekeeping.h"
+#include "app/stutter_watch.h"
 #include "app/view_comfort.h"
 #include "capture/desktop_duplication.h"
 #include "imu/imu_source.h"
@@ -81,6 +82,7 @@ struct StatusReport {
     // Startup phase (gt::kPhase*) and its progress, see engine_protocol.h.
     std::string phase = gt::kPhasePreparing;
     float phase_progress = 0.0f;
+    gt::SmoothnessStatus smoothness;
 };
 
 StatusReport g_status;
@@ -201,6 +203,7 @@ void write_status_file(const StatusReport& report) {
     std::snprintf(progress, sizeof(progress), "%.2f",
                   static_cast<double>(std::clamp(report.phase_progress, 0.0f, 1.0f)));
     text += std::string(gt::kStatusKeyPhaseProgress) + "=" + progress + "\n";
+    text += gt::smoothness_status_lines(report.smoothness);
 
     // UTF-8 in, wide API out: the status path may live under a non-ASCII
     // profile directory, where the ANSI file APIs silently fail.
@@ -1767,6 +1770,7 @@ int wmain(int argc, wchar_t** argv) {
     watch.layout_time = layout_time_error
                             ? kNoLayoutTime
                             : static_cast<long long>(layout_write_time.time_since_epoch().count());
+    gt::StutterWatch stutter(renderer.device(), render_hz);
     // Declared after everything its thread reads: destroyed (and joined) first.
     gt::Housekeeper housekeeper;
     if (!opt.log_path.empty()) {
@@ -1955,7 +1959,16 @@ int wmain(int argc, wchar_t** argv) {
                         watch.attention = true;
                     }
                     glasses_missing = !attached;
+                    // Late frames are not counted while the glasses are unplugged.
+                    if (std::wstring name; !render_monitor_id.empty()) {
+                        stutter.set_refresh_hz(attached && find_display_by_id(render_monitor_id, name, target)
+                                                   ? gt::current_refresh_rate(name)
+                                                   : 0);
+                    }
                 }
+            }
+            if (const std::string line = stutter.look(now_s); !line.empty()) {
+                std::printf("%s", line.c_str());
             }
             std::error_code time_error;
             const auto write_time = std::filesystem::last_write_time(layout_path, time_error);
@@ -2006,12 +2019,14 @@ int wmain(int argc, wchar_t** argv) {
         if (opt.seconds > 0.0 && elapsed >= opt.seconds) {
             state.quit = true;
         }
+        stutter.frame(elapsed, opt.no_imu || g_status.phase == gt::kPhaseTracking);
 
         const bool force_layout_reload = state.reload_layout;
         state.reload_layout = false;
         const bool redetach_tick = elapsed < redetach_watch_until && elapsed >= next_layout_check;
         if (watch.attention.exchange(false) || redetach_tick || force_layout_reload) {
             next_layout_check = elapsed + 0.5;
+            stutter.skip();  // display checks and reloads hold up the next frame
             if (opt.virtual_displays) {
                 if (elapsed < redetach_watch_until) {
                     // It can block for seconds when there is something to do;
@@ -2492,6 +2507,10 @@ int wmain(int argc, wchar_t** argv) {
                     late_samples = 0;
                 }
             }
+            if (const std::string late = stutter.second(); !late.empty()) {
+                std::printf("%s", late.c_str());
+            }
+            g_status.smoothness = stutter.status();
             frames_at_stat = frames;
             drawn_at_stat = drawn_frames;
             renderer.refresh_output();
@@ -2519,7 +2538,7 @@ int wmain(int argc, wchar_t** argv) {
     gt::set_deadline_thread(false);
     housekeeper.stop();
 
-    std::printf("shutting down\n");
+    std::printf("shutting down\n%s", stutter.session_line().c_str());
     captures.clear();
     // Before the restore removes the virtual displays.
     display_scale.restore_all();

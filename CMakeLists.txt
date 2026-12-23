@@ -79,14 +79,19 @@ target_link_libraries(gt_imu_probe PRIVATE rayneo_core)
 add_executable(spatial_desk
   src/app/spatial_desk.cpp
   src/app/engine_protocol.cpp
+  src/app/gpu_usage.cpp
   src/app/housekeeping.cpp
+  src/app/stutter_watch.cpp
   src/app/view_comfort.cpp
   src/imu/imu_source.cpp
   src/render/camera.cpp
   src/render/renderer.cpp
   src/render/screen_visibility.cpp
 )
-target_link_libraries(spatial_desk PRIVATE rayneo_core rayneo_layout rayneo_vdd rayneo_capture d3d11 dxgi user32 gdi32)
+target_link_libraries(spatial_desk PRIVATE rayneo_core rayneo_layout rayneo_vdd rayneo_capture d3d11 dxgi user32 gdi32
+  pdh version delayimp)
+# Loaded only when frames are late (gpu_usage.cpp).
+target_link_options(spatial_desk PRIVATE /DELAYLOAD:pdh.dll /DELAYLOAD:version.dll)
 
 # Controller application model: no windows, covered by app_selftest.
 # It owns the preference file, the layout editing rules, the engine command
@@ -100,7 +105,9 @@ add_library(rayneo_app_model STATIC
   src/app_shell/calibration_guide.cpp
   src/app_shell/engine_commands.cpp
   src/app_shell/onboarding.cpp
+  src/app_shell/recent_sessions.cpp
   src/app_shell/session_logs.cpp
+  src/app_shell/smoothness_view.cpp
   src/app_shell/telemetry.cpp
   src/app_shell/ui_anim.cpp
   src/app_shell/ui_model.cpp
@@ -125,6 +132,7 @@ add_library(rayneo_app_ui STATIC
   src/app_shell/ui_onboarding.cpp
   src/app_shell/ui_page_layout.cpp
   src/app_shell/ui_page_refresh.cpp
+  src/app_shell/ui_page_smoothness.cpp
   src/app_shell/ui_pages.cpp
   src/app_shell/ui_paint.cpp
   src/app_shell/ui_retained.cpp
@@ -219,6 +227,18 @@ add_test(NAME vdd_selftest COMMAND vdd_selftest)
 
 add_executable(capture_smoketest src/tools/capture_smoketest.cpp)
 target_link_libraries(capture_smoketest PRIVATE rayneo_capture dwmapi)
+
+# Late-frame counter (with an extract of a worn session) and the choice of the
+# program that kept the graphics chip busy.
+add_executable(stutter_selftest
+  src/tools/stutter_selftest.cpp
+  src/app/engine_protocol.cpp
+  src/app/gpu_usage.cpp
+  src/app/stutter_watch.cpp
+)
+target_include_directories(stutter_selftest PRIVATE src)
+target_link_libraries(stutter_selftest PRIVATE d3d11 dxgi pdh version)
+add_test(NAME stutter_selftest COMMAND stutter_selftest)
 
 # Informational timing of the engine's background jobs (no pass/fail).
 add_executable(loop_bench src/tools/loop_bench.cpp src/app/housekeeping.cpp)

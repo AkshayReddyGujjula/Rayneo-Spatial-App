@@ -1289,6 +1289,7 @@ void paint_diagnostics(Ui& ui, const RECT& body) {
     scroll_page(ui, body, [&](int left, int top, int width) {
         const int gap = ui.px(space::xl);
         int y = diagnostics_card_health(ui, left, top, width) + gap;
+        y = diagnostics_card_smoothness(ui, left, y, width) + gap;
         y = diagnostics_card_tools(ui, left, y, width) + gap;
         std::vector<std::wstring> events;
         for (auto it = ui.s.events.rbegin(); it != ui.s.events.rend() && events.size() < 14; ++it) {

@@ -9,6 +9,7 @@
 // never pretends a Parsec-backed desktop exists.
 
 #include "app/engine_protocol.h"
+#include "app/smoothness_status.h"
 #include "app_shell/app_config.h"
 
 #include <cstdint>
@@ -68,6 +69,7 @@ struct EngineStatusFile {
     // a negative progress = not reported, e.g. an older engine).
     std::string phase;
     double phase_progress = -1.0;
+    SmoothnessStatus smoothness;  // optional keys, app/smoothness_status.h
 };
 
 bool parse_engine_status(const std::string& text, EngineStatusFile& status, std::string& error);
