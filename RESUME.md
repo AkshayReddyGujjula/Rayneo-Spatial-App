@@ -1,3 +1,27 @@
+# Performance run, 2026-12-23: resume notes
+
+Branch `performance-optimizations`. Goal: three virtual monitors at 120 Hz with the least CPU, RAM
+and GPU, no drift, every feature kept. Hard stop 09:00 London on 2026-12-23.
+Stop rule: at 95% of a usage window, update this section, push, and wait for the hourly resume task.
+
+## Status
+- [x] CI: `.github/workflows/perf-ci.yml` builds with MSVC and runs all suites on real Windows,
+      plus real desktop duplication (`capture_smoketest`) and the benchmarks. Baseline 11/11.
+- [x] Engine frame loop: in-view capture schedule, wait before capture, background housekeeping
+      (e4d9021), `loop_bench` (d4e6043). 11/11 on Windows.
+- [ ] GPU: dirty-rect copies, depth buffer, constants, `gpu_selftest`, `perf_bench` (branch `perf-gpu`)
+- [ ] True 120 Hz monitors and glasses mode (branch `perf-hz`)
+- [ ] Controller and IMU CPU (branch `perf-shell`)
+- [ ] Merge the three branches, full suite on Windows, benchmark numbers from CI
+- [ ] Independent review of the merged diff, fixes
+- [ ] AGENTS.md, docs/performance/, README/WINDOWS-APP
+- [ ] Claude artifact with before/after charts (measured numbers only)
+- [ ] Delete the hourly resume task, final message
+
+The `perf-*` branches are local worktrees in the session's scratchpad until they are merged.
+
+---
+
 # Overnight improvement run — resume notes
 
 Branch: `overnight-claude-improvements` (local only — never push, never merge into `main`).

@@ -75,10 +75,12 @@ target_link_libraries(gt_imu_probe PRIVATE rayneo_core)
 add_executable(spatial_desk
   src/app/spatial_desk.cpp
   src/app/engine_protocol.cpp
+  src/app/housekeeping.cpp
   src/app/view_comfort.cpp
   src/imu/imu_source.cpp
   src/render/camera.cpp
   src/render/renderer.cpp
+  src/render/screen_visibility.cpp
 )
 target_link_libraries(spatial_desk PRIVATE rayneo_core rayneo_layout rayneo_vdd rayneo_capture d3d11 dxgi d3dcompiler user32 gdi32)
 
@@ -200,9 +202,15 @@ add_test(NAME vdd_selftest COMMAND vdd_selftest)
 add_executable(capture_smoketest src/tools/capture_smoketest.cpp)
 target_link_libraries(capture_smoketest PRIVATE rayneo_capture)
 
+# Informational timing of the engine's background jobs (no pass/fail).
+add_executable(loop_bench src/tools/loop_bench.cpp src/app/housekeeping.cpp)
+target_link_libraries(loop_bench PRIVATE rayneo_vdd)
+
 add_executable(view_selftest
   src/tools/view_selftest.cpp
+  src/app/housekeeping.cpp
   src/render/camera.cpp
+  src/render/screen_visibility.cpp
 )
 target_link_libraries(view_selftest PRIVATE rayneo_core rayneo_layout)
 add_test(NAME view_selftest COMMAND view_selftest "${CMAKE_SOURCE_DIR}/scratch")
