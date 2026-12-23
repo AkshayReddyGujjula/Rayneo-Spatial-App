@@ -307,6 +307,15 @@ int display_scale_choice_index(int display_scale_pct) {
     return -1;
 }
 
+int refresh_hz_choice_index(int refresh_hz) {
+    for (int i = 0; i < kRefreshHzChoiceCount; ++i) {
+        if (kRefreshHzChoices[i] == refresh_hz) {
+            return i;
+        }
+    }
+    return -1;
+}
+
 int predict_ms_choice_index(int predict_ms) {
     for (int i = 0; i < kPredictMsChoiceCount; ++i) {
         if (kPredictMsChoices[i] == predict_ms) {

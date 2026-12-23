@@ -64,6 +64,12 @@ inline constexpr int kDisplayScaleChoiceCount = 5;
 inline constexpr int kDisplayScaleChoices[kDisplayScaleChoiceCount] = {0, 100, 125, 150, 175};
 // Index of value in kDisplayScaleChoices, or -1 when it is not offered.
 int display_scale_choice_index(int display_scale_pct);
+// Refresh rate choices (engine --refresh-hz): full rate or battery saver.
+inline constexpr int kRefreshHzDefault = 120;  // the engine's own default
+inline constexpr int kRefreshHzChoiceCount = 2;
+inline constexpr int kRefreshHzChoices[kRefreshHzChoiceCount] = {120, 60};
+// Index of value in kRefreshHzChoices, or -1 when it is not offered.
+int refresh_hz_choice_index(int refresh_hz);
 
 struct EngineOptions {
     // Motion-to-photon prediction horizon during fast head turns, passed as
@@ -75,10 +81,13 @@ struct EngineOptions {
     // Windows display scale on the virtual screens while the workspace runs
     // (--display-scale, restored on exit). 0 = Windows default (untouched).
     int display_scale_pct = 0;
+    // Target refresh rate of the glasses and the virtual screens while the
+    // engine runs (--refresh-hz).
+    int refresh_hz = kRefreshHzDefault;
 
     bool operator==(const EngineOptions& other) const {
         return predict_ms == other.predict_ms && mag_track_hard_iron == other.mag_track_hard_iron &&
-               display_scale_pct == other.display_scale_pct;
+               display_scale_pct == other.display_scale_pct && refresh_hz == other.refresh_hz;
     }
     bool operator!=(const EngineOptions& other) const { return !(*this == other); }
 };

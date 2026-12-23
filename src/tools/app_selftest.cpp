@@ -383,6 +383,38 @@ void test_engine_commands() {
               gt::display_scale_choice_index(175) == 4 && gt::display_scale_choice_index(200) == -1,
           "screen scaling choices map to segment indices; 200% is not offered");
 
+    // Refresh rate (--refresh-hz): only when it differs from the engine default.
+    check(gt::build_engine_launch_command(engine, working, layout, calibration, status, engine_log, telemetry,
+                                          gt::LaunchMode::Workspace, true, -1, 0.0f, command, error) &&
+              !has_flag(command.arguments, gt::kEngineArgRefreshHz),
+          "120 Hz is the engine default and passes no --refresh-hz");
+    gt::EngineOptions refresh_options;
+    refresh_options.refresh_hz = 60;
+    for (const gt::LaunchMode mode : {gt::LaunchMode::Workspace, gt::LaunchMode::Preview}) {
+        check(gt::build_engine_launch_command(engine, working, layout, calibration, status, engine_log, telemetry,
+                                              mode, true, -1, 0.0f, command, error, gt::ViewComfort{},
+                                              refresh_options) &&
+                  value_after(command.arguments, gt::kEngineArgRefreshHz) == "60",
+              "battery saver passes --refresh-hz 60 to workspace and preview");
+    }
+    check(refresh_options != gt::EngineOptions{}, "a refresh rate change is a preference change");
+    for (const int bad : {0, 90, 144}) {
+        refresh_options.refresh_hz = bad;
+        check(!gt::build_engine_launch_command(engine, working, layout, calibration, status, engine_log,
+                                               telemetry, gt::LaunchMode::Workspace, true, -1, 0.0f, command,
+                                               error, gt::ViewComfort{}, refresh_options) &&
+                  error.find("refresh rate") != std::string::npos,
+              "a refresh rate outside 120/60 is rejected");
+    }
+    int parsed_hz = 7;
+    check(gt::parse_engine_refresh_hz("120", parsed_hz) && parsed_hz == 120 &&
+              gt::parse_engine_refresh_hz("60", parsed_hz) && parsed_hz == 60,
+          "the engine reads the refresh rates the controller sends");
+    for (const char* bad : {"", "fast", "120hz", "29", "241", "-120", "99999999999999999999"}) {
+        check(!gt::parse_engine_refresh_hz(bad, parsed_hz) && parsed_hz == 60,
+              "the engine refuses a malformed or out-of-range --refresh-hz");
+    }
+
     // Heading-lock status keys -> Tracking page badge state.
     const auto lock_of = [&](const std::string& text) {
         gt::EngineStatusFile parsed;
@@ -1517,13 +1549,15 @@ void test_ui_model(const std::filesystem::path& directory) {
     custom.engine.predict_ms = 20;
     custom.engine.mag_track_hard_iron = true;
     custom.engine.display_scale_pct = 125;
+    custom.engine.refresh_hz = 60;
     std::string error;
     gt::AppConfig loaded;
     check(gt::save_app_config(directory / "ui-prefs.json", custom, error) &&
               gt::load_app_config(directory / "ui-prefs.json", loaded, error) &&
               loaded.onboarding_complete && loaded.theme == gt::ThemeMode::System &&
               loaded.last_page == gt::AppPage::Diagnostics && loaded.engine.predict_ms == 20 &&
-              loaded.engine.mag_track_hard_iron && loaded.engine.display_scale_pct == 125,
+              loaded.engine.mag_track_hard_iron && loaded.engine.display_scale_pct == 125 &&
+              loaded.engine.refresh_hz == 60,
           "guide completion, theme, last page and engine options round-trip through app.json");
     check(defaults.engine.display_scale_pct == 0, "screen scaling defaults to 0 (Windows default)");
     write_text(directory / "ui-legacy.json", "{\"version\": 1, \"close_to_tray\": false}\n");
@@ -1561,6 +1595,17 @@ void test_ui_model(const std::filesystem::path& directory) {
           "a non-integer prediction horizon is rejected");
     check(gt::load_app_config(directory / "ui-legacy.json", loaded, error) && loaded.engine.display_scale_pct == 0,
           "an app.json without display_scale_pct loads with Windows default scaling");
+    check(defaults.engine.refresh_hz == 120 && loaded.engine.refresh_hz == 120,
+          "the refresh rate defaults to 120 Hz, also for an app.json without the key");
+    for (const char* bad : {"144", "0", "\"60\"", "60.5", "null"}) {
+        write_text(directory / "ui-refresh-bad.json",
+                   std::string("{\"version\": 1, \"engine_options\": {\"predict_ms\": 20, \"refresh_hz\": ") + bad +
+                       "}}\n");
+        loaded = gt::AppConfig{};
+        check(gt::load_app_config(directory / "ui-refresh-bad.json", loaded, error) &&
+                  loaded.engine.refresh_hz == 120 && loaded.engine.predict_ms == 20,
+              "an unusable refresh_hz falls back to 120 and the other preferences load");
+    }
     for (const char* bad : {"200", "130", "-125", "50"}) {
         write_text(directory / "ui-scale-bad.json",
                    std::string("{\"version\": 1, \"engine_options\": {\"display_scale_pct\": ") + bad + "}}\n");
