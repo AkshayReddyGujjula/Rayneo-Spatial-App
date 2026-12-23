@@ -48,6 +48,10 @@ private:
     double next_s_ = 0.0;
 };
 
+// "waiting for the display 3, drawing 1": what held up the freezes. Empty
+// without freezes.
+std::string held_up_text(const LateFrameStats& stats);
+
 class StutterWatch {
 public:
     // device: the renderer's, to look at the right graphics chip.
@@ -56,8 +60,10 @@ public:
     // Render thread.
     void frame(double now_s, bool running) {
         counter_.set_refresh_hz(refresh_hz_.load(std::memory_order_relaxed));
-        counter_.frame(now_s, running);
+        counter_.frame(now_s, running, steps_.take_longest());
     }
+    // A part of the turn just ended (LoopStepTimes).
+    void done(LoopStep step, double now_s) { steps_.done(step, now_s); }
     void skip() { counter_.skip(); }
     // Once a second: a log line, empty when no frame was late.
     std::string second();
@@ -71,6 +77,7 @@ public:
 
 private:
     LateFrameCounter counter_;  // render thread only
+    LoopStepTimes steps_;       // render thread only
     std::atomic<int> refresh_hz_{0};
     std::atomic<bool> smooth_{true};
     uint64_t adapter_ = 0;

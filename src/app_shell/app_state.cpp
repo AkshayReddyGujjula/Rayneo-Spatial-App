@@ -74,7 +74,15 @@ void file_unfinished_session_logs(AppState& state) {
     SessionEnding ending = SessionEnding::Vanished;
     std::string name;
     std::string error;
+    OpenSession session;
+    read_open_session(state.paths.log_dir, session);
     if (file_unfinished_session(state.paths.log_dir, engine_process_runs, ending, name, error)) {
+        // Nobody was left to hand the taskbar back.
+        if ((ending == SessionEnding::Vanished || ending == SessionEnding::WindowsEnded) && session.taskbar > 0 &&
+            taskbar_state_to_restore(session.taskbar, gt::query_taskbar_state()) == session.taskbar) {
+            state.taskbar_state_at_engine_start = session.taskbar;
+            restore_taskbar_after_churn(state);
+        }
         state.add_event((ending == SessionEnding::Vanished
                              ? std::wstring(L"the last session vanished without a goodbye; its log is in logs\\recent\\")
                              : std::wstring(L"the last session ended while this app was closed; its log is in "
@@ -250,7 +258,8 @@ bool start_engine(AppState& state, LaunchMode mode, std::wstring& error) {
     state.session_started_at = std::time(nullptr);
     state.smoothness = SmoothnessStatus{};
     write_open_session(state.paths.log_dir, {state.session_started_at, state.engine.snapshot().process_id,
-                                             mode == LaunchMode::Workspace ? kModeWorkspace : kModePreview, false});
+                                             mode == LaunchMode::Workspace ? kModeWorkspace : kModePreview, false,
+                                             state.taskbar_state_at_engine_start});
     state.config.last_mode = mode;
     state.config.last_engine_error.clear();
     state.starting = true;

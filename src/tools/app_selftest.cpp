@@ -1323,11 +1323,17 @@ void test_recent_sessions(const std::filesystem::path& directory) {
     open.started = started;
     open.engine_pid = 4242;
     open.mode = "workspace";
+    open.taskbar = 1;
     write_session_files(log_dir, "killed");
     check(gt::write_open_session(log_dir, open) &&
               write_text(log_dir / "engine-status.txt", "state=ready\nphase=tracking\nupdated_unix=" +
                                                             std::to_string(started + 254) + "\n"),
           "a running session written");
+    // Killed with everything else, the controller cannot hand the taskbar's
+    // auto-hide back; the next one can, from the marker.
+    gt::OpenSession marker;
+    check(gt::read_open_session(log_dir, marker) && marker.taskbar == 1 && marker.engine_pid == 4242,
+          "the marker remembers the taskbar setting from before the session");
     check(!gt::file_unfinished_session(log_dir, engine_still_runs, ending, name, error) &&
               std::filesystem::exists(log_dir / gt::kSessionOpenMarker, fs_error),
           "a session whose engine still runs is left alone");

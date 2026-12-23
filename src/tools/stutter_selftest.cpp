@@ -266,6 +266,35 @@ void test_status_keys() {
           "a program's name cannot add keys of its own");
 }
 
+void test_held_up() {
+    std::printf("stutter_selftest: what held up a freeze\n");
+    gt::StutterWatch watch(nullptr, 120);
+    double t = 0.0;
+    // One turn: other work, copying, drawing, waiting (seconds each).
+    const auto turn = [&](double other, double capture, double draw, double wait) {
+        watch.done(gt::LoopStep::Other, t += other);
+        watch.done(gt::LoopStep::Capture, t += capture);
+        watch.done(gt::LoopStep::Draw, t += draw);
+        watch.done(gt::LoopStep::Wait, t += wait);
+        watch.frame(t, true);
+    };
+    while (t < 3.0) turn(0.0001, 0.0003, 0.0004, 1.0 / 120.0 - 0.0008);
+    watch.second();
+    turn(0.0001, 0.0003, 0.0004, 0.0492);  // the display
+    turn(0.0001, 0.0003, 0.0004, 0.0492);
+    turn(0.0001, 0.0003, 0.0450, 0.0046);  // drawing
+    turn(0.0400, 0.0003, 0.0004, 0.0093);  // other work
+    turn(0.0001, 0.0003, 0.0004, 0.0159);  // late, but no freeze
+    const std::string line = watch.second();
+    std::printf("  %s", line.c_str());
+    check(line.find("held up by: waiting for the display 2, drawing 1, other work 1\n") != std::string::npos,
+          "each freeze is put down to the longest part of its turn");
+    turn(0.0001, 0.0003, 0.0004, 0.0159);
+    check(watch.second().find("held up") == std::string::npos &&
+              watch.session_line().find("waiting for the display 2, drawing 1, other work 1") != std::string::npos,
+          "the next second starts from nothing, the session adds up");
+}
+
 void test_watch() {
     std::printf("stutter_selftest: the whole watch, with this PC's own counters\n");
     gt::StutterWatch watch(nullptr, 120);
@@ -298,6 +327,7 @@ void test_watch() {
 
 int main() {
     test_counter();
+    test_held_up();
     test_worn_session();
     test_gpu_user();
     test_status_keys();

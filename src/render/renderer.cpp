@@ -568,6 +568,10 @@ bool Renderer::init(HWND hwnd, uint32_t width, uint32_t height, std::string& err
     ComPtr<IDXGIAdapter> adapter;
     ComPtr<IDXGIFactory2> factory;
     HRESULT hr = device_.As(&dxgi_device);
+    // Few, short jobs with a deadline every refresh: they go before those of
+    // other programs. Refused is fine, it only helps on a busy graphics chip
+    // (docs/performance/shared-gpu.md).
+    if (SUCCEEDED(hr)) dxgi_device->SetGPUThreadPriority(7);
     if (SUCCEEDED(hr)) hr = dxgi_device->GetAdapter(&adapter);
     if (SUCCEEDED(hr)) hr = adapter->GetParent(IID_PPV_ARGS(&factory));
     ComPtr<IDXGISwapChain1> swapchain1;

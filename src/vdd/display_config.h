@@ -350,6 +350,18 @@ bool wait_for_added_virtual_displays(const AddedDisplayWaitOps& ops, int timeout
 // Used to verify a detach or a re-attach actually landed; an unknown name
 // reports false.
 bool is_display_attached(const std::wstring& device_name);
+
+// Windows can refuse to detach the laptop panel while it is still applying an
+// earlier display change (code 87, about one start in ten on the laptop).
+// `once` reads the arrangement afresh and tries; four tries within 1.75 s.
+enum class DetachTry {
+    Detached,
+    Gone,     // the panel is not part of the desktop
+    Refused,  // may work a moment later
+    Failed,
+};
+bool detach_with_retries(const std::function<DetachTry(std::string&)>& once,
+                         const std::function<void(int)>& sleep_ms, std::string& error);
 // Finds a physically-connected but detached (Windows "Disconnect this
 // display") glasses display by its monitor identity: detached adapters keep
 // their EDID, so the glasses are identifiable even though no active monitor

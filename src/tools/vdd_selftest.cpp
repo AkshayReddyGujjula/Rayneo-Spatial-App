@@ -1,3 +1,4 @@
+#include "app/arrangement_watch.h"
 #include "vdd/custom_mode.h"
 #include "vdd/display_config.h"
 #include "vdd/display_scale.h"
@@ -6,6 +7,7 @@
 #include "vdd/workspace_reload.h"
 
 #include <algorithm>
+#include <atomic>
 #include <filesystem>
 #include <map>
 #include <string>
@@ -788,6 +790,72 @@ void test_arrangement_repair() {
               "a new virtual display that Windows keeps switched off is attached");
         check(gt::wait_for_added_virtual_displays(ops, 5000, error) && attaches == 1,
               "displays that arrive by themselves are not touched");
+    }
+    // Windows refused the takeover's detach with code 87 (one live start in
+    // ten), and the engine gave up at the first refusal.
+    {
+        using gt::DetachTry;
+        const auto run = [](std::vector<DetachTry> answers, std::vector<int>& waits, std::string& why) {
+            size_t next = 0;
+            return gt::detach_with_retries(
+                [&](std::string& detail) {
+                    detail = "refused";
+                    return answers[next++];
+                },
+                [&](int ms) { waits.push_back(ms); }, why);
+        };
+        std::vector<int> waits;
+        error.clear();
+        check(run({DetachTry::Detached}, waits, error) && waits.empty(), "a detach that works is not repeated");
+        check(run({DetachTry::Refused, DetachTry::Refused, DetachTry::Detached}, waits, error) &&
+                  waits == std::vector<int>({250, 500}),
+              "a refused detach is tried again a little later");
+        check(run({DetachTry::Refused, DetachTry::Gone}, waits, error),
+              "a refused detach that landed all the same counts");
+        waits.clear();
+        error.clear();
+        check(!run({DetachTry::Refused, DetachTry::Refused, DetachTry::Refused, DetachTry::Refused}, waits,
+                   error) &&
+                  waits == std::vector<int>({250, 500, 1000}) && error == "refused",
+              "a detach that stays refused fails with Windows' reason");
+        check(!run({DetachTry::Gone}, waits, error) && !run({DetachTry::Failed}, waits, error),
+              "a panel that is not there at all is an error, as before");
+    }
+    // The look for a panel that came back runs on the housekeeping thread.
+    {
+        gt::ArrangementWatch watch;
+        int asked = 0;
+        bool panel = false;
+        std::vector<int> missing_from;
+        const auto look = [&](double now_s) {
+            return watch.look(
+                now_s, [&] { return ++asked, panel; },
+                [&](const std::vector<int>& indices) { return indices == missing_from; });
+        };
+        check(!look(1.0) && asked == 0, "no watch, no question to Windows");
+        watch.expect({0, 1, 2}, 15.0);
+        check(!look(1.0) && asked == 1, "everything in place: the render thread has nothing to do");
+        panel = true;
+        check(look(1.5), "the laptop panel is back");
+        panel = false;
+        missing_from = {0, 1, 2, 3};
+        watch.expect({0, 1, 2, 3}, 20.0);
+        check(look(16.0), "a virtual desktop of the new layout is missing");
+        asked = 0;
+        check(!look(20.0) && asked == 0, "the watch ends");
+        // Asking Windows can take 70 ms: the render thread never waits for it.
+        std::thread looking;
+        std::atomic<bool> inside{false};
+        std::atomic<bool> leave{false};
+        looking = std::thread([&] {
+            watch.look(1.0, [&] { inside = true; while (!leave) std::this_thread::yield(); return false; },
+                       [](const std::vector<int>&) { return false; });
+        });
+        while (!inside) std::this_thread::yield();
+        watch.expect({0}, 30.0);  // would hang here
+        leave = true;
+        looking.join();
+        check(true, "a new layout does not wait for a look");
     }
     std::vector<gt::ConfiguredDisplay> ghost(1);
     ghost[0].device_name = L"\\\\.\\DISPLAY9999";

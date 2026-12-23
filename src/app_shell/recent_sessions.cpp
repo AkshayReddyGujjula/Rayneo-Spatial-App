@@ -109,7 +109,8 @@ bool write_open_session(const std::filesystem::path& log_dir, const OpenSession&
     return write_file(log_dir / kSessionOpenMarker,
                       "started_unix=" + std::to_string(static_cast<long long>(session.started)) +
                           "\nengine_pid=" + std::to_string(session.engine_pid) + "\nmode=" + one_line(session.mode) +
-                          "\nwindows_ending=" + (session.windows_ending ? "1" : "0") + "\n");
+                          "\nwindows_ending=" + (session.windows_ending ? "1" : "0") +
+                          "\ntaskbar=" + std::to_string(session.taskbar) + "\n");
 }
 
 bool read_open_session(const std::filesystem::path& log_dir, OpenSession& session) {
@@ -130,6 +131,8 @@ bool read_open_session(const std::filesystem::path& log_dir, OpenSession& sessio
             read.mode = value;
         } else if (key == "windows_ending") {
             read.windows_ending = value == "1";
+        } else if (key == "taskbar") {
+            read.taskbar = static_cast<int>(std::strtol(value.c_str(), nullptr, 10));
         }
     }
     session = read;

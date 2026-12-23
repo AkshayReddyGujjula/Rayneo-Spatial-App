@@ -1,3 +1,4 @@
+#include "app/arrangement_watch.h"
 #include "app/capture_schedule.h"
 #include "app/engine_protocol.h"
 #include "app/housekeeping.h"
@@ -1824,7 +1825,6 @@ int wmain(int argc, wchar_t** argv) {
     std::error_code layout_time_error;
     auto layout_write_time =
         std::filesystem::last_write_time(gt::path_from_utf8(opt.layout_path), layout_time_error);
-    double next_layout_check = 0.5;
     // What the housekeeping thread watches while the render loop draws. It only
     // reads and raises `attention`; every change (moving the window, reloading
     // the layout) still happens on this thread, which re-checks for itself.
@@ -1840,6 +1840,7 @@ int wmain(int argc, wchar_t** argv) {
                             ? kNoLayoutTime
                             : static_cast<long long>(layout_write_time.time_since_epoch().count());
     gt::StutterWatch stutter(renderer.device(), render_hz);
+    gt::ArrangementWatch arrangement_watch;
     // Declared after everything its thread reads: destroyed (and joined) first.
     gt::Housekeeper housekeeper;
     if (!opt.log_path.empty()) {
@@ -1856,7 +1857,12 @@ int wmain(int argc, wchar_t** argv) {
     // layout tick detaches it again, exactly as the takeover did.
     // The glasses' rate change at startup is no change of the monitor set, but
     // a link that dropped out meanwhile is: watch once after it as well.
-    double redetach_watch_until = glasses_rate.changed() ? 15.0 : -1.0;
+    double redetach_watch_until = -1.0;
+    const auto watch_arrangement_until = [&](double until_s) {
+        redetach_watch_until = until_s;
+        if (topology_guard.armed) arrangement_watch.expect(vdd.display_indices(), until_s);
+    };
+    if (glasses_rate.changed()) watch_arrangement_until(15.0);
     // Explorer's auto-hide notice follows a display change by up to a few
     // seconds; the takeover and every reload open a 20 s sweep window.
     watch.notices_until = 20.0;
@@ -1955,7 +1961,7 @@ int wmain(int argc, wchar_t** argv) {
                             "(attempt %d of 3): %s\n",
                             redetach_failures, redetach_error.c_str());
                 if (redetach_failures >= 3) {
-                    redetach_watch_until = -1.0;  // leave it attached; the restore still works
+                    watch_arrangement_until(-1.0);  // leave it attached; the restore still works
                 }
             }
         }
@@ -2036,6 +2042,17 @@ int wmain(int argc, wchar_t** argv) {
                     }
                 }
             }
+            if (arrangement_watch.look(
+                    now_s,
+                    [&] {
+                        std::wstring panel;
+                        RECT home{};
+                        return find_detached_panel(panel, home) && !panel.empty() &&
+                               gt::is_display_attached(panel);
+                    },
+                    [](const std::vector<int>& indices) { return gt::virtual_display_missing(indices); })) {
+                watch.attention = true;
+            }
             if (const std::string line = stutter.look(now_s); !line.empty()) {
                 std::printf("%s", line.c_str());
             }
@@ -2082,6 +2099,9 @@ int wmain(int argc, wchar_t** argv) {
     gt::CapturedDesktop captured;  // reused: keeps its cursor buffer
     gt::RestMode rest;
     constexpr DWORD kRestTickMs = 250;  // keeps the once-a-second status fresh
+    const auto step_done = [&](gt::LoopStep step) {
+        stutter.done(step, std::chrono::duration<double>(SteadyClock::now() - start).count());
+    };
     while (!state.quit) {
         if (rest.dark()) {
             const HANDLE moved = glasses_moved.get();
@@ -2092,11 +2112,13 @@ int wmain(int argc, wchar_t** argv) {
         // frame is drawn. The capture used to run before the wait, so the
         // desktop image was up to one whole frame older than necessary.
         renderer.wait_for_frame();
+        step_done(gt::LoopStep::Wait);
         MSG message;
         while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+        step_done(gt::LoopStep::Other);
         // Deliberately no GetAsyncKeyState(VK_ESCAPE) poll: it is
         // process-global and quit the workspace while escaping other apps.
         const double elapsed = std::chrono::duration<double>(SteadyClock::now() - start).count();
@@ -2135,9 +2157,12 @@ int wmain(int argc, wchar_t** argv) {
 
         const bool force_layout_reload = state.reload_layout;
         state.reload_layout = false;
-        const bool redetach_tick = elapsed < redetach_watch_until && elapsed >= next_layout_check;
-        if (watch.attention.exchange(false) || redetach_tick || force_layout_reload) {
-            next_layout_check = elapsed + 0.5;
+        // Asking Windows about its displays blocks for up to 70 ms, so this
+        // thread does it only when the housekeeping thread saw something
+        // (ArrangementWatch), or to finish a repair it had to put off.
+        const bool repin_tick =
+            repin_pending && elapsed < redetach_watch_until && elapsed >= next_repin_try;
+        if (watch.attention.exchange(false) || repin_tick || force_layout_reload) {
             stutter.skip();  // display checks and reloads hold up the next frame
             if (opt.virtual_displays) {
                 if (elapsed < redetach_watch_until) {
@@ -2160,7 +2185,7 @@ int wmain(int argc, wchar_t** argv) {
                     status_heartbeat.stop();
                     // Glasses that went away and came back can have brought
                     // the laptop panel with them.
-                    redetach_watch_until = std::max(redetach_watch_until, elapsed + 15.0);
+                    watch_arrangement_until(std::max(redetach_watch_until, elapsed + 15.0));
                     redetach_failures = 0;
                 }
                 fit_window_to_display(hwnd, render_monitor_id);
@@ -2252,9 +2277,8 @@ int wmain(int argc, wchar_t** argv) {
                     // So can the glasses' rate, set again after any reload.
                     if (rollback_error.empty()) {
                         // From now, not from the tick: the reload blocks for seconds.
-                        redetach_watch_until =
-                            std::chrono::duration<double>(SteadyClock::now() - start).count() +
-                            15.0;
+                        watch_arrangement_until(
+                            std::chrono::duration<double>(SteadyClock::now() - start).count() + 15.0);
                         redetach_failures = 0;
                         repin_pending = false;
                         next_repin_try = 0.0;
@@ -2358,6 +2382,7 @@ int wmain(int argc, wchar_t** argv) {
             gt::make_view_cone(opt.fov, static_cast<float>(width) / static_cast<float>(height),
                                4.0f + 2.0f * drawn_offset_deg);
 
+        step_done(gt::LoopStep::Other);
         bool frame_capture_failed = false;
         for (size_t screen_index = 0; !rest.dark() && screen_index < captures.size();
              ++screen_index) {
@@ -2466,6 +2491,7 @@ int wmain(int argc, wchar_t** argv) {
         if (!frame_capture_failed) {
             consecutive_capture_failures = 0;
         }
+        step_done(gt::LoopStep::Capture);
 
         renderer.set_signs(signs);
         // Late pose sample: the pose read above is older by the whole capture
@@ -2553,6 +2579,8 @@ int wmain(int argc, wchar_t** argv) {
             publish_status(g_status);
             break;
         }
+
+        step_done(gt::LoopStep::Draw);
 
         if (housekeeper.log_open()) {
             const gt::Euler le = gt::camera_applied_euler(head, signs);

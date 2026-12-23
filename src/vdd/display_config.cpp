@@ -10,6 +10,7 @@
 #include <shellapi.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cwchar>
@@ -1309,11 +1310,11 @@ bool wait_for_aside_clear(const std::wstring& device_name,
 // ChangeDisplaySettingsEx detach is silently ignored on this machine, staged
 // or immediate, so the detach goes through here. Deliberately NOT persisted
 // (no SDC_SAVE_TO_DATABASE): a reboot returns to the pristine topology.
-bool deactivate_internal_path(const std::wstring& detach_device, std::string& error) {
+DetachTry try_deactivate_internal_path(const std::wstring& detach_device, std::string& error) {
     std::vector<DISPLAYCONFIG_PATH_INFO> paths;
     std::vector<DISPLAYCONFIG_MODE_INFO> modes;
     if (!query_display_config(QDC_ONLY_ACTIVE_PATHS, paths, modes, error)) {
-        return false;
+        return DetachTry::Failed;
     }
     size_t target = paths.size();
     for (size_t i = 0; i < paths.size(); ++i) {
@@ -1336,7 +1337,7 @@ bool deactivate_internal_path(const std::wstring& detach_device, std::string& er
     }
     if (target == paths.size()) {
         error = "the laptop display left the active topology before it could be detached";
-        return false;
+        return DetachTry::Gone;
     }
     paths[target].flags &= ~DISPLAYCONFIG_PATH_ACTIVE;
     const LONG apply_result =
@@ -1346,9 +1347,15 @@ bool deactivate_internal_path(const std::wstring& detach_device, std::string& er
     if (apply_result != ERROR_SUCCESS) {
         error = "Windows refused to detach the laptop display (code " +
                 std::to_string(apply_result) + ")";
-        return false;
+        return DetachTry::Refused;
     }
-    return true;
+    return DetachTry::Detached;
+}
+
+bool deactivate_internal_path(const std::wstring& detach_device, std::string& error) {
+    return detach_with_retries(
+        [&](std::string& detail) { return try_deactivate_internal_path(detach_device, detail); },
+        [](int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }, error);
 }
 
 bool commit_topology_snapshots(const std::vector<DisplayModeSnapshot>& snapshots) {
@@ -1376,6 +1383,32 @@ bool commit_topology_snapshots(const std::vector<DisplayModeSnapshot>& snapshots
 }
 
 }  // namespace
+
+bool detach_with_retries(const std::function<DetachTry(std::string&)>& once,
+                         const std::function<void(int)>& sleep_ms, std::string& error) {
+    constexpr std::array delays_ms{0, 250, 500, 1000};
+    std::string detail;
+    for (size_t attempt = 0; attempt < delays_ms.size(); ++attempt) {
+        if (delays_ms[attempt] != 0) sleep_ms(delays_ms[attempt]);
+        switch (once(detail)) {
+            case DetachTry::Detached:
+                return true;
+            case DetachTry::Gone:
+                // A refused try can still have landed.
+                if (attempt > 0) return true;
+                error = std::move(detail);
+                return false;
+            case DetachTry::Failed:
+                error = std::move(detail);
+                return false;
+            case DetachTry::Refused:
+                std::printf("  %s, try %zu of %zu\n", detail.c_str(), attempt + 1, delays_ms.size());
+                break;
+        }
+    }
+    error = std::move(detail);
+    return false;
+}
 
 bool redetach_internal_display(const std::wstring& panel_name, const RECT& pristine_laptop,
                                const RECT& center_rect, std::vector<MigratedWindow>& migrated,

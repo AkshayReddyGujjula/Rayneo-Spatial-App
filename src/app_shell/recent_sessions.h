@@ -41,6 +41,7 @@ struct OpenSession {
     unsigned long engine_pid = 0;
     std::string mode;
     bool windows_ending = false;
+    int taskbar = -1;  // the taskbar state before the session (ABM_GETSTATE), -1 = unknown
 };
 
 std::filesystem::path recent_sessions_dir(const std::filesystem::path& log_dir);

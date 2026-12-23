@@ -14,18 +14,45 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 
 namespace gt {
+
+// The parts of one turn of the render loop, to tell what held up a late one.
+enum class LoopStep : size_t { Wait, Capture, Draw, Other };
+constexpr size_t kLoopSteps = 4;
+
+// Adds up how long each part of the current turn took.
+class LoopStepTimes {
+public:
+    // The part that ends now took everything since the last call.
+    void done(LoopStep step, double now_s) {
+        took_[static_cast<size_t>(step)] += now_s - last_s_;
+        last_s_ = now_s;
+    }
+    // The longest part since the last take().
+    LoopStep take_longest() {
+        const auto longest = std::max_element(took_.begin(), took_.end()) - took_.begin();
+        took_ = {};
+        return static_cast<LoopStep>(longest);
+    }
+
+private:
+    std::array<double, kLoopSteps> took_{};
+    double last_s_ = 0.0;
+};
 
 struct LateFrameStats {
     uint64_t missed = 0;   // refreshes without a new picture
     uint64_t freezes = 0;  // gaps of kFreezeS or more
     double longest_ms = 0.0;  // longest late gap, 0 = none
+    std::array<uint32_t, kLoopSteps> held_up_by{};  // freezes, by the part that took longest
 
-    void add(uint64_t missed_refreshes, bool freeze, double gap_ms) {
+    void add(uint64_t missed_refreshes, bool freeze, double gap_ms, LoopStep longest) {
         missed += missed_refreshes;
         freezes += freeze ? 1u : 0u;
+        held_up_by[static_cast<size_t>(longest)] += freeze ? 1u : 0u;
         longest_ms = std::max(longest_ms, gap_ms);
     }
 };
@@ -53,8 +80,9 @@ public:
     // purpose calls this every turn.
     void skip() { skip_ = true; }
 
-    // running: start-up is over. Only its first true matters.
-    void frame(double now_s, bool running) {
+    // running: start-up is over. Only its first true matters. longest: the part
+    // of the turn since the last call that took longest.
+    void frame(double now_s, bool running, LoopStep longest = LoopStep::Wait) {
         const double gap = now_s - last_s_;
         const bool skipped = skip_ || last_s_ < 0.0;
         last_s_ = now_s;
@@ -75,8 +103,8 @@ public:
         if (refreshes < 2.0) return;
         const bool freeze = refreshes / hz_ >= kFreezeS - 0.0005;
         const auto missed = static_cast<uint64_t>(refreshes) - 1;
-        second_.add(missed, freeze, gap * 1000.0);
-        session_.add(missed, freeze, gap * 1000.0);
+        second_.add(missed, freeze, gap * 1000.0, longest);
+        session_.add(missed, freeze, gap * 1000.0, longest);
     }
 
     // Closes the current second and returns it. Call once a second.

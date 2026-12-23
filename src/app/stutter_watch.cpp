@@ -19,6 +19,17 @@ StutterWatch::StutterWatch(ID3D11Device* device, int refresh_hz) : refresh_hz_(r
     }
 }
 
+std::string held_up_text(const LateFrameStats& stats) {
+    constexpr const char* kNames[kLoopSteps] = {"waiting for the display", "copying the desktops", "drawing",
+                                                "other work"};
+    std::string text;
+    for (size_t i = 0; i < kLoopSteps; ++i) {
+        if (stats.held_up_by[i] == 0) continue;
+        text += (text.empty() ? "" : ", ") + std::string(kNames[i]) + " " + std::to_string(stats.held_up_by[i]);
+    }
+    return text;
+}
+
 std::string StutterWatch::second() {
     const LateFrameStats now = counter_.take_second();
     smooth_.store(counter_.smooth(), std::memory_order_relaxed);
@@ -31,6 +42,7 @@ std::string StutterWatch::second() {
                   static_cast<unsigned long long>(now.missed), static_cast<unsigned long long>(now.freezes),
                   now.longest_ms, static_cast<unsigned long long>(all.missed),
                   static_cast<unsigned long long>(all.freezes), all.longest_ms);
+    if (const std::string by = held_up_text(now); !by.empty()) return line + ("    held up by: " + by + "\n");
     return line;
 }
 
@@ -55,6 +67,7 @@ std::string StutterWatch::session_line() const {
     std::snprintf(line, sizeof(line), "late frames this session: %llu refreshes missed, %llu freezes, longest gap %.0f ms\n",
                   static_cast<unsigned long long>(all.missed), static_cast<unsigned long long>(all.freezes),
                   all.longest_ms);
+    if (const std::string by = held_up_text(all); !by.empty()) return line + ("  held up by: " + by + "\n");
     return line;
 }
 
