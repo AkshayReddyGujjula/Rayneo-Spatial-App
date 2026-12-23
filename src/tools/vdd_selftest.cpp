@@ -1,3 +1,4 @@
+#include "vdd/custom_mode.h"
 #include "vdd/display_config.h"
 #include "vdd/display_scale.h"
 #include "vdd/refresh_rate.h"
@@ -928,6 +929,127 @@ void test_glasses_rate() {
     }
 }
 
+void test_custom_mode() {
+    std::printf("vdd_selftest: exact 120 Hz mode registration\n");
+    using R = gt::CustomModeResult;
+    const gt::VddCustomMode want = gt::kExact120Mode;
+    const gt::VddCustomMode foreign{2560, 1080, 120, false};
+    const gt::VddCustomMode theirs{1920, 1080, 120, false};
+    gt::VddModeSlots slots;
+    check(gt::find_custom_mode(slots, want) == -1 && gt::plan_custom_mode_slot(slots, want) == 0,
+          "an empty registry uses slot 0");
+    slots[0] = foreign;
+    check(gt::plan_custom_mode_slot(slots, want) == 1, "a foreign slot 0 is kept; slot 1 is next");
+    slots[1] = foreign;
+    check(gt::plan_custom_mode_slot(slots, want) == 2, "slots 2-4 only when 0 and 1 are taken");
+    slots[3] = theirs;
+    check(gt::find_custom_mode(slots, want) == 3 && gt::plan_custom_mode_slot(slots, want) == 3 &&
+              gt::plan_custom_mode_removal(slots, want) == -1,
+          "the same mode registered by someone else is used, never removed");
+    slots = {foreign, foreign, foreign, foreign, foreign};
+    check(gt::plan_custom_mode_slot(slots, want) == -1, "five foreign slots: nothing is overwritten");
+    slots[1] = gt::VddCustomMode{1920, 1080, 90, true};
+    check(gt::plan_custom_mode_removal(slots, want) == -1,
+          "our marker on another mode (rewritten by hand) is not removed");
+    slots[4] = want;
+    check(gt::plan_custom_mode_removal(slots, want) == 4, "our own mode is found for the undo");
+
+    struct Machine {
+        gt::VddModeSlots slots;
+        bool present = true;
+        bool active = false;
+        bool readable = true;
+        bool writable = true;
+        bool restarts = true;
+        int writes = 0;
+        int clears = 0;
+        int restarts_done = 0;
+        gt::CustomModeOps ops() {
+            gt::CustomModeOps ops;
+            ops.read_slots = [this](gt::VddModeSlots& out) {
+                out = slots;
+                return readable;
+            };
+            ops.write_slot = [this](int slot, const gt::VddCustomMode& mode) {
+                ++writes;
+                if (writable) slots[static_cast<size_t>(slot)] = mode;
+                return writable;
+            };
+            ops.clear_slot = [this](int slot) {
+                ++clears;
+                if (writable) slots[static_cast<size_t>(slot)].reset();
+                return writable;
+            };
+            ops.driver_present = [this] { return present; };
+            ops.displays_active = [this] { return active; };
+            ops.restart_adapter = [this] {
+                ++restarts_done;
+                return restarts;
+            };
+            return ops;
+        }
+    };
+    {
+        Machine pc;
+        check(gt::register_custom_mode(pc.ops(), want) == R::Done && pc.slots[0] &&
+                  pc.slots[0]->same_mode(want) && pc.slots[0]->ours && pc.restarts_done == 1,
+              "registering writes one slot and restarts the adapter");
+        check(gt::register_custom_mode(pc.ops(), want) == R::Done && pc.writes == 1 && pc.restarts_done == 2,
+              "registering again writes nothing but restarts the adapter");
+        check(gt::unregister_custom_mode(pc.ops(), want) == R::Done && !pc.slots[0] && pc.restarts_done == 3,
+              "the undo clears it");
+        check(gt::unregister_custom_mode(pc.ops(), want) == R::Done && pc.clears == 1 && pc.restarts_done == 3,
+              "a second undo touches nothing");
+    }
+    {
+        Machine pc;
+        pc.active = true;
+        check(gt::register_custom_mode(pc.ops(), want) == R::RestartNeeded && pc.slots[0] &&
+                  pc.restarts_done == 0,
+              "active virtual displays are never unplugged: written, restart needed");
+        pc.active = false;
+        pc.restarts = false;
+        check(gt::register_custom_mode(pc.ops(), want) == R::RestartNeeded,
+              "a vetoed adapter restart asks for a Windows restart");
+    }
+    {
+        Machine pc;
+        pc.present = false;
+        check(gt::register_custom_mode(pc.ops(), want) == R::DriverMissing && pc.writes == 0,
+              "without the driver nothing is written");
+        pc.present = true;
+        pc.writable = false;
+        check(gt::register_custom_mode(pc.ops(), want) == R::WriteFailed && pc.restarts_done == 0,
+              "a refused write is reported and nothing restarts");
+        pc.writable = true;
+        pc.readable = false;
+        const int writes_before = pc.writes;
+        check(gt::register_custom_mode(pc.ops(), want) == R::WriteFailed && pc.restarts_done == 0 &&
+                  pc.writes == writes_before,
+              "unreadable slots are never written over");
+        pc.readable = true;
+        pc.slots = {foreign, foreign, foreign, foreign, foreign};
+        check(gt::register_custom_mode(pc.ops(), want) == R::NoFreeSlot && pc.writes == writes_before,
+              "no free slot: reported, nothing written");
+        pc.slots[0] = theirs;
+        const int clears_before = pc.clears;
+        check(gt::unregister_custom_mode(pc.ops(), want) == R::Done && pc.clears == clears_before &&
+                  pc.slots[0],
+              "the undo never removes someone else's identical mode");
+    }
+    check(gt::custom_mode_result_from_exit_code(0) == R::Done &&
+              gt::custom_mode_result_from_exit_code(10) == R::RestartNeeded &&
+              gt::custom_mode_result_from_exit_code(11) == R::NoFreeSlot &&
+              gt::custom_mode_result_from_exit_code(13) == R::DriverMissing &&
+              gt::custom_mode_result_from_exit_code(1) == R::WriteFailed &&
+              gt::custom_mode_result_from_exit_code(0xC0000005) == R::WriteFailed,
+          "helper exit codes map back; a crash never reads as success");
+    gt::VddModeSlots live;
+    const bool readable = gt::read_vdd_custom_modes(live);
+    std::printf("  this PC: custom modes %s, exact 120 Hz in slot %d\n", readable ? "readable" : "unreadable",
+                gt::find_custom_mode(live, want));
+}
+
 // Fake display world for DisplayScaleSession: name -> monitor id, per-id
 // scale state, the active virtual displays by driver index, and an in-memory
 // backup file.
@@ -1446,6 +1568,7 @@ int main() {
           "refresh selection for a physical display falls back without exceeding the preference");
     test_refresh_selection();
     test_glasses_rate();
+    test_custom_mode();
 
     std::printf("vdd_selftest: workspace topology planning\n");
     check(gt::select_center_driver({{0, -45.0f}, {1, 0.0f}, {2, 45.0f}}) == 1,
