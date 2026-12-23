@@ -1,10 +1,11 @@
 # Performance
 
-Work of 2026-12-23. No glasses, GPU or laptop were available: numbers come from tests and from cloud
-machines, and each page says which. What must be checked on the laptop is listed in each page.
+Work of 2026-12-23. [laptop.md](laptop.md) has the measurements with the glasses. The other pages were
+written before that, without glasses or GPU: their numbers come from tests and cloud machines.
 
 | Page | Contents |
 |---|---|
+| [laptop.md](laptop.md) | Old and new with the glasses, what the hardware showed, what is left for a wearer |
 | [engine-loop.md](engine-loop.md) | Capture cadence, work moved off the render thread, old and new engine side by side |
 | [gpu.md](gpu.md) | Partial capture copies, depth buffer, constants, picture comparison |
 | [refresh.md](refresh.md) | Virtual monitors and glasses at 120 Hz |

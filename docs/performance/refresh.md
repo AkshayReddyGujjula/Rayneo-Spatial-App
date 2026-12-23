@@ -16,7 +16,7 @@ glasses offer 120 Hz, but nothing switched them; live logs show 58-59 fps.
 | Battery saver chosen | not available | 60 Hz everywhere | 60 Hz everywhere |
 
 The rates for the virtual monitors are what the selection code returns for the driver's known mode
-list (`vdd_selftest`). They have not been read back from a real driver.
+list (`vdd_selftest`), and what the real driver gave on the laptop ([laptop.md](laptop.md)).
 
 - One target per session (`--refresh-hz`, default 120), used by the takeover, reloads and re-pins.
 - The glasses are switched for the session only and get their own rate back on every exit path.
@@ -26,7 +26,8 @@ list (`vdd_selftest`). They have not been read back from a real driver.
 ## Power
 
 This is a smoothness fix, not a saving: going from 60 to 120 Hz makes Windows and the engine draw
-up to twice as many frames when content or the head moves. Nothing here has been measured in watts.
+up to twice as many frames when content or the head moves. Frame skipping and the driver setting more than
+pay for that in the engine ([laptop.md](laptop.md)).
 
 Exact 120 Hz is better than 144 Hz. The glasses show 120 frames a second, so of 144 desktop frames
 about 24 are never seen and the rest arrive at uneven intervals. 120 instead of 144 is 16.7% fewer
@@ -39,9 +40,8 @@ resolution, link drop, renumbered name, unplugged at exit, rate changed by the u
 planner; the helper's exit codes; preferences and command line; the UI renders. The registry writer
 ran against Wine's registry. Pose suite output is identical to the baseline.
 
-**Not tested:** anything that needs the glasses, the Parsec driver or a Windows display mode change.
-That includes the wiring in `spatial_desk.cpp`, the adapter restart, and whether the driver accepts
-120 Hz from its registry slot. The suites also pass with the Microsoft compiler on real Windows.
+Tested later on the laptop with the glasses: the wiring in `spatial_desk.cpp`, the adapter restart, 120 Hz
+from the driver's registry slot, and screen changes in the middle of a session.
 
 ## On the laptop
 
@@ -62,7 +62,8 @@ If a start fails or the glasses go black, choose 60 Hz in Settings and keep `log
 
 ## Risks
 
-- The glasses may blank for a moment at start (and after a layout reload) if Windows has them at 60 Hz.
+- The glasses may blank for a moment at start (and after a layout reload) if Windows has them at 60 Hz. If
+  their link drops with it, Windows rearranges the displays; the engine puts them back (about 4 s).
 - If Windows refuses 144 Hz (or exact 120 Hz) in its mode test, the engine takes the next choice, down to
   60 Hz, and logs it. A mode that passes the test and fails afterwards still ends the start.
 - The **On** badge reads the driver's settings. If Windows still has to restart and the controller was

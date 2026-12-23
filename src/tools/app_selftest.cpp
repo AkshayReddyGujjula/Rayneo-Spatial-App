@@ -1500,6 +1500,11 @@ void test_orbit() {
 void test_view_comfort(const std::filesystem::path& directory) {
     std::printf("app_selftest: view comfort (stabilisation, dimming, night tint)\n");
     std::string error;
+    // Explorer drops auto-hide during the takeover: the controller must not
+    // hand that back as the user's choice.
+    check(gt::taskbar_state_to_restore(1, 0) == 1 && gt::taskbar_state_to_restore(0, 1) == 1 &&
+              gt::taskbar_state_to_restore(0, 0) == 0 && gt::taskbar_state_to_restore(1, 1) == 1,
+          "taskbar auto-hide dropped by the takeover is still restored");
     const gt::ViewComfort defaults;
     check(gt::validate_view_comfort(defaults, error), "default view comfort validates");
     check(defaults.stabilise_level == 2 && defaults.dim_mode == gt::DimMode::Off &&

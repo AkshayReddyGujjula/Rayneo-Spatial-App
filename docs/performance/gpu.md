@@ -41,6 +41,13 @@ rasteriser. No GPU was available.
   rasteriser this includes what would be graphics memory; the depth buffer that is no longer allocated
   is 1920x1080x4 = 8.3 MB (calculated).
 
+## Sharper text (optional, off)
+
+Between two pixel positions a bilinear read averages neighbouring pixels, which softens small text. The
+switch on the Comfort page uses a Catmull-Rom filter instead (five reads per pixel instead of one). In
+`gpu_selftest` the mean contrast of one-pixel lines rises from 56.0 to 66.3; flat areas keep their colour and
+off is the same shader as before. The cursor is not sharpened.
+
 ## Is the picture the same?
 
 `gpu_selftest` runs the frozen original code (`src/tools/legacy`) next to the new code.
@@ -73,9 +80,8 @@ rasteriser. No GPU was available.
 
 - Done on real Windows: the suites with the Microsoft compiler, and `capture_smoketest` on a real desktop
   (8 of 8 rounds of partial copies identical to a full copy, with 16.5% of the bytes).
-- With the glasses: the seams between the screens while turning the head, scrolling and dragging
-  windows (no stale patches), the cursor crossing a seam, a portrait screen, protected video.
-- GPU and power use on the laptop, before and after.
+- Done with the glasses ([laptop.md](laptop.md)): scrolling without stale patches, a portrait screen, GPU use.
+- For a wearer: the seams while turning the head, the cursor crossing a seam, protected video.
 
 ## If a screen ever shows a stale patch
 

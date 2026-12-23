@@ -156,7 +156,7 @@ Every setting has a `?` hover help.
 |---|---|
 | **Home** | Start workspace / Start preview, or Recenter / Reload layout / Stop while running; a **Readiness** checklist with a fix for each problem; startup steps; live head angles |
 | **Layout** | Presets, the arrangement editor, the screen list and the selected screen's settings |
-| **Comfort** | Reading stabilisation, screen dimming, night tint, cursor to centre |
+| **Comfort** | Reading stabilisation, sharper text, screen dimming, night tint, cursor to centre |
 | **Tracking** | Yaw/pitch tracking, preview without head tracking, **Turn prediction**, **Screen scaling**, the compass lock status, and both calibrations (**Calibrate now**, **Calibrate compass**, or **Open in console**) |
 | **Diagnostics** | Health checks, **Recover displays**, the engine log and logs folder |
 | **Settings** | Theme (Dark, Light, Match Windows), keep running in the notification area, **Run setup guide**, shortcuts, version and paths, Quit |
@@ -184,6 +184,11 @@ presets keep each screen's orientation. **Save and apply** to use it.
 **Comfort.** Reading stabilisation: Off, Low, Medium (default), High, Ultra. Screen dimming: Off,
 Manual (a brightness slider per screen) or Focus (the screen you look at stays bright, the
 others fade). Night tint warms every screen, with a warmth slider. All apply live.
+
+Sharper text (off by default) draws the screens more sharply so small text keeps crisper edges
+instead of softening slightly between pixel positions. It takes a little more work from the graphics
+chip and can make edges look harsher or fine detail shimmer as you move, so try it while reading with
+the glasses on and keep whichever looks better.
 
 **Turn prediction** shows the world slightly ahead during fast head turns so it keeps up with
 you: Off, 20, 35 (default) or 50 ms. Raise it if screens trail a quick turn, lower it if they

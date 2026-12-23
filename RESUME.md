@@ -16,8 +16,11 @@ Stop rule: at 95% of a usage window, update this section, push, and wait for the
 - [x] Independent review; fixes (AGENTS.md bug 44, refused rates, replugged glasses, stuck helper)
 - [x] AGENTS.md, docs/performance/
 - [x] Report page with before/after charts
-- [x] RUN COMPLETE. What is left needs the laptop and the glasses: docs/performance/refresh.md
-      "On the laptop" and gpu.md "Still to check".
+- [x] First part complete (no hardware).
+- [x] Second part, on the laptop with the glasses: measured, two hardware-only start failures fixed, heading
+      lock, frame skipping, driver threads, Sharper text. Results: docs/performance/laptop.md.
+      Left for a wearer: "Only a wearer can judge" on that page.
+      The app before this work: branch `backup/main-before-performance-2026-12-23`, tag `backup-main-2026-12-23`.
 
 ---
 

@@ -616,14 +616,15 @@ void poll_engine(AppState& state) {
         }
     }
 
-    // While the engine runs steady, track the live taskbar state so a
-    // mid-session user change becomes the value handed back (never during
+    // While the engine runs steady, track the live taskbar state so that
+    // auto-hide switched on mid-session is handed back too (never during
     // Starting/Stopping churn, and never inside a sticky window, where the
     // re-assert below wins).
     if (state.engine.snapshot().state == EngineProcessState::Running &&
         state.taskbar_state_at_engine_start >= 0 &&
         state.now_s >= state.taskbar_restore_until_s) {
-        state.taskbar_state_at_engine_start = gt::query_taskbar_state();
+        state.taskbar_state_at_engine_start =
+            taskbar_state_to_restore(state.taskbar_state_at_engine_start, gt::query_taskbar_state());
     }
     // Sticky taskbar window armed by restore_taskbar_after_churn: re-assert
     // while Explorer settles (its tray recreation lags churn by seconds).
