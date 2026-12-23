@@ -2,6 +2,7 @@
 
 #include "app/engine_protocol.h"
 #include "app_shell/clock.h"
+#include "app_shell/refresh_setup.h"
 #include "app_shell/ui_input.h"
 #include "app_shell/ui_orbit.h"
 #include "app_shell/ui_paint.h"
@@ -141,6 +142,9 @@ void save_comfort(AppState& state) {
 }  // namespace
 
 AppWindow::~AppWindow() {
+    if (refresh_helper_ != nullptr) {
+        CloseHandle(refresh_helper_);  // it finishes on its own
+    }
     release_back_buffer();
     release_fade_buffer();
     fonts_.destroy();
@@ -487,6 +491,7 @@ void AppWindow::on_end_session(bool ending) {
 void AppWindow::on_timer(UINT_PTR timer_id) {
     state_.now_s = steady_now_s();
     if (timer_id == kTimerHealth) {
+        poll_exact_refresh_helper();
         refresh_health(state_.now_s >= state_.next_expensive_check_s);
         update_tooltip();
         // A cancelled calibration gets a grace period to turn the IMU stream
@@ -1281,6 +1286,7 @@ void AppWindow::adjust_focused(WPARAM key) {
                             {kUiThemeBase, kThemeModeCount},
                             {kUiPredictBase, kPredictMsChoiceCount},
                             {kUiDisplayScaleBase, kDisplayScaleChoiceCount},
+                            {kUiRefreshHzBase, kRefreshHzChoiceCount},
                             {kUiEditor2D, 2}};
     for (const Group& group : groups) {
         if (focus >= group.base && focus < group.base + group.count && (key == VK_LEFT || key == VK_RIGHT)) {
@@ -1535,6 +1541,10 @@ void AppWindow::execute(int id, int arg) {
                                   : L"Earbud magnet compensation off; applies the next time the engine starts");
             invalidate();
             return;
+        case kUiExactRefreshOn:
+        case kUiExactRefreshOff:
+            start_exact_refresh_helper(id == kUiExactRefreshOn);
+            return;
         case kUiCalEarbuds:
             state_.cal_earbuds = !state_.cal_earbuds;
             invalidate();
@@ -1606,6 +1616,14 @@ void AppWindow::execute(int id, int arg) {
                                              L"workspace starts")
                               : L"Screen scaling " + std::to_wstring(state_.config.engine.display_scale_pct) +
                                     L"%; applies the next time the workspace starts");
+        invalidate();
+        return;
+    }
+    if (id >= kUiRefreshHzBase && id < kUiRefreshHzBase + kRefreshHzChoiceCount) {
+        state_.config.engine.refresh_hz = kRefreshHzChoices[id - kUiRefreshHzBase];
+        save_comfort(state_);
+        state_.show_toast(L"Refresh rate " + std::to_wstring(state_.config.engine.refresh_hz) +
+                          L" Hz; applies the next time the engine starts");
         invalidate();
         return;
     }
@@ -2094,9 +2112,73 @@ void AppWindow::on_tray_message(LPARAM lparam) {
     }
 }
 
+void AppWindow::start_exact_refresh_helper(bool enable) {
+    if (refresh_helper_ != nullptr || state_.engine.busy()) {
+        return;
+    }
+    switch (launch_refresh_helper(hwnd_, enable, refresh_helper_)) {
+        case HelperLaunch::Started:
+            refresh_helper_enables_ = enable;
+            state_.exact_refresh.working = true;
+            break;
+        case HelperLaunch::Declined:
+            state_.show_toast(L"Permission was not given; nothing changed");
+            break;
+        case HelperLaunch::Failed:
+            state_.set_banner(L"Could not start the display driver setup", Severity::Error);
+            break;
+    }
+    invalidate();
+    update_animation_timer();
+}
+
+void AppWindow::poll_exact_refresh_helper() {
+    if (refresh_helper_ == nullptr || WaitForSingleObject(refresh_helper_, 0) == WAIT_TIMEOUT) {
+        return;
+    }
+    DWORD code = 1;
+    GetExitCodeProcess(refresh_helper_, &code);
+    CloseHandle(refresh_helper_);
+    refresh_helper_ = nullptr;
+    ExactRefreshState& exact = state_.exact_refresh;
+    exact.working = false;
+    const wchar_t* const action = refresh_helper_enables_ ? L"exact 120 Hz on" : L"exact 120 Hz off";
+    add_event(std::wstring(L"display driver setup (") + action + L") finished with code " + std::to_wstring(code));
+    switch (custom_mode_result_from_exit_code(code)) {
+        case CustomModeResult::Done:
+            exact.restart_needed = false;
+            state_.show_toast(refresh_helper_enables_
+                                  ? L"Exact 120 Hz is on; the next workspace start uses it"
+                                  : L"Exact 120 Hz is off; the virtual screens use 144 Hz again");
+            break;
+        case CustomModeResult::RestartNeeded:
+            exact.restart_needed = true;
+            state_.show_toast(L"Saved. Restart Windows once to finish");
+            break;
+        case CustomModeResult::NoFreeSlot:
+            state_.set_banner(L"The display driver's five custom modes are all in use by other software, so 120 Hz "
+                              L"could not be added. The virtual screens keep running at 144 Hz.",
+                              Severity::Warning);
+            break;
+        case CustomModeResult::DriverMissing:
+            state_.set_banner(L"The Parsec virtual display driver was not found on this PC.", Severity::Warning);
+            break;
+        case CustomModeResult::WriteFailed:
+        default:
+            state_.set_banner(L"The display driver's settings could not be changed; nothing else was touched.",
+                              Severity::Error);
+            break;
+    }
+    state_.next_expensive_check_s = 0.0;  // re-read the registration now
+}
+
 void AppWindow::refresh_health(bool expensive) {
     poll_engine(state_);
     if (expensive) {
+        VddModeSlots slots;
+        const int slot = read_vdd_custom_modes(slots) ? find_custom_mode(slots, kExact120Mode) : -1;
+        state_.exact_refresh.registered = slot >= 0;
+        state_.exact_refresh.ours = plan_custom_mode_removal(slots, kExact120Mode) >= 0;
         run_expensive_diagnostics(state_);
     } else {
         collect_display_and_vdd(state_.diagnostics);

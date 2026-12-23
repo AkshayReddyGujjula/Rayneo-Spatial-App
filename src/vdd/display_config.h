@@ -44,6 +44,9 @@ struct ConfiguredDisplay {
 
 constexpr int kVirtualDisplayWaitMs = 5000;
 int parse_vdd_driver_index(const std::wstring& device_id);
+// Rate for a physical display (the glasses re-attach): the preference, else the
+// closest listed rate below it, else the lowest above. The virtual desktops use
+// choose_desktop_refresh_rate (vdd/refresh_rate.h), which rounds up instead.
 int choose_refresh_rate(const std::vector<int>& available, int preferred);
 std::vector<VirtualDisplayInfo> enumerate_virtual_displays();
 bool wait_for_virtual_displays(const std::vector<int>& driver_indices, int timeout_ms,
@@ -378,6 +381,7 @@ struct MigrationSeed {
     bool have_laptop_home = false;
 };
 
+// `preferred_hz` is the session's desktop refresh target (vdd/refresh_rate.h).
 // `width` x `height` is the landscape base mode the VDD must expose; each
 // planned desktop carries its own (possibly rotated) extent and orientation.
 bool apply_workspace_topology(const std::vector<DisplayModeSnapshot>& snapshots,

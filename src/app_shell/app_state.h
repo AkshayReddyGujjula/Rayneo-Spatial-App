@@ -101,6 +101,9 @@ enum UiId : int {
     kUiMagTrackHardIron = 1484,  // earbud magnet compensation (--mag-track-hard-iron)
     kUiCalEarbuds = 1485,        // compass calibration "earbuds in" (--earbuds)
     kUiDisplayScaleBase = 1490,  // + index into kDisplayScaleChoices (Windows default/100..175%)
+    kUiRefreshHzBase = 1500,     // + index into kRefreshHzChoices (120/60 Hz)
+    kUiExactRefreshOn = 1504,    // register the driver's exact 120 Hz mode (elevated helper)
+    kUiExactRefreshOff = 1505,   // ... and its undo
 };
 
 inline bool ui_is_wizard(int id) {
@@ -308,6 +311,9 @@ struct AppState {
     // Magnetic heading lock as reported by the engine status file ("mag"),
     // refreshed by poll_engine(); Unknown while no fresh status exists.
     HeadingLockState heading_lock = HeadingLockState::Unknown;
+    // Exact 120 Hz mode of the virtual-display driver (Settings page); the
+    // registry half is refreshed with the expensive checks.
+    ExactRefreshState exact_refresh;
 
     void add_event(const std::wstring& text);
     void set_banner(const std::wstring& text, Severity severity);

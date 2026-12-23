@@ -26,13 +26,15 @@ target_include_directories(rayneo_layout PUBLIC src)
 target_link_libraries(rayneo_layout PUBLIC nlohmann_json::nlohmann_json)
 
 add_library(rayneo_vdd STATIC
+  src/vdd/custom_mode.cpp
   src/vdd/display_config.cpp
   src/vdd/display_scale.cpp
+  src/vdd/refresh_rate.cpp
   src/vdd/vdd_client.cpp
   src/vdd/workspace_reload.cpp
 )
 target_include_directories(rayneo_vdd PUBLIC src)
-target_link_libraries(rayneo_vdd PUBLIC setupapi cfgmgr32)
+target_link_libraries(rayneo_vdd PUBLIC setupapi cfgmgr32 advapi32)
 
 add_library(rayneo_capture STATIC
   src/capture/desktop_duplication.cpp
@@ -102,9 +104,11 @@ add_library(rayneo_app_ui STATIC
   src/app_shell/diagnostics.cpp
   src/app_shell/engine_client.cpp
   src/app_shell/paths.cpp
+  src/app_shell/refresh_setup.cpp
   src/app_shell/tray_icon.cpp
   src/app_shell/ui_onboarding.cpp
   src/app_shell/ui_page_layout.cpp
+  src/app_shell/ui_page_refresh.cpp
   src/app_shell/ui_pages.cpp
   src/app_shell/ui_paint.cpp
   src/app_shell/ui_theme.cpp

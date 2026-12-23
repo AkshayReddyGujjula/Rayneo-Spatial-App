@@ -147,6 +147,10 @@ bool build_engine_launch_command(const std::string& engine_executable,
         error = "screen scaling must be 0 (Windows default), 100, 125, 150 or 175";
         return false;
     }
+    if (refresh_hz_choice_index(options.refresh_hz) < 0) {
+        error = "refresh rate must be 120 or 60 Hz";
+        return false;
+    }
 
     EngineLaunchCommand built;
     built.executable = engine_executable;
@@ -190,6 +194,11 @@ bool build_engine_launch_command(const std::string& engine_executable,
     if (mode == LaunchMode::Workspace && options.display_scale_pct != 0) {
         built.arguments.push_back(kEngineArgDisplayScale);
         built.arguments.push_back(std::to_string(options.display_scale_pct));
+    }
+    // The preview shows on the glasses too, so it follows the choice as well.
+    if (options.refresh_hz != kRefreshHzDefault) {
+        built.arguments.push_back(kEngineArgRefreshHz);
+        built.arguments.push_back(std::to_string(options.refresh_hz));
     }
     if (!telemetry_path.empty()) {
         built.arguments.push_back(kEngineArgLog);

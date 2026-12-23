@@ -198,6 +198,12 @@ bool read_ui_fields(const Json& document, AppConfig& parsed, std::string& error)
             display_scale_choice_index(parsed.engine.display_scale_pct) < 0) {
             parsed.engine.display_scale_pct = 0;
         }
+        // Same rule for the refresh rate.
+        std::string refresh_error;
+        if (!read_int(node, "refresh_hz", parsed.engine.refresh_hz, refresh_error) ||
+            refresh_hz_choice_index(parsed.engine.refresh_hz) < 0) {
+            parsed.engine.refresh_hz = kRefreshHzDefault;
+        }
     }
     return true;
 }
@@ -379,7 +385,8 @@ std::string app_config_to_json_text(const AppConfig& config) {
         {"last_page", app_page_key(config.last_page)},
         {"engine_options", Json{{"predict_ms", config.engine.predict_ms},
                                 {"mag_track_hard_iron", config.engine.mag_track_hard_iron},
-                                {"display_scale_pct", config.engine.display_scale_pct}}},
+                                {"display_scale_pct", config.engine.display_scale_pct},
+                                {"refresh_hz", config.engine.refresh_hz}}},
     };
     return document.dump(2) + "\n";
 }

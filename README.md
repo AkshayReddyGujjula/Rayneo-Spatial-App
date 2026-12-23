@@ -102,7 +102,7 @@ controller runs it for you.
 
 | | |
 |---|---|
-| **Glasses** | RayNeo GT on USB, set to **Extend** (<kbd>Win</kbd>+<kbd>P</kbd> → Extend) so they appear as a separate display. 1920×1080 at 120 Hz gives the best feel. |
+| **Glasses** | RayNeo GT on USB, set to **Extend** (<kbd>Win</kbd>+<kbd>P</kbd> → Extend) so they appear as a separate display. They run at 1920×1080, 120 Hz while the engine runs. |
 | **OS** | Windows 10 (1809 or later) or Windows 11, x64 |
 | **Virtual monitors** | The signed Parsec VDD driver, installed by you (it is never bundled or installed by this project; see step 1 below). Without it, **Start preview** still renders labelled test screens. |
 | **The app** | A staged portable folder (`RayNeoSpatial\`). To make one yourself, see [Build from source](#build-from-source). |
@@ -195,6 +195,13 @@ Settings > Display > Scale value, not the resolution) on each virtual screen onl
 glasses or the laptop panel, and puts every screen back to its own previous scale when the
 workspace stops or a screen is removed. 175% is the most Windows allows on a 1080p screen; a
 higher engine value (`--display-scale`) is clamped and logged. It applies at the next start.
+
+**Refresh rate** (Settings page): 120 Hz (default) or 60 Hz to save battery. While the engine
+runs, the glasses are switched to that rate if they offer it, and get their own rate back when it
+stops. The virtual screens follow the glasses. The virtual-display driver has no 120 Hz mode of
+its own, so they run at 144 Hz until you press **Enable exact 120 Hz** on the same page (Windows
+asks for administrator permission once). Exact 120 Hz is better on 120 Hz glasses: every frame is
+shown once, and Windows draws about 17% fewer frames than at 144 Hz. It applies at the next start.
 
 Calibration needs the sensor to itself, so stop the engine before calibrating.
 
