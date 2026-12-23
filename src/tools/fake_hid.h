@@ -31,6 +31,7 @@ std::atomic<uint64_t> g_target{0};
 enum class Stall { silent, repeats, garbage };
 std::atomic<Stall> g_stall{Stall::silent};
 std::atomic<int> g_opened{0};
+std::atomic<bool> g_ignores_stop{false};  // goes on sending after stream-off
 int g_pending_ack = 0;
 bool g_streaming = false;
 
@@ -123,7 +124,7 @@ int HID_API_EXPORT HID_API_CALL hid_read_timeout(hid_device*, unsigned char* dat
         data[0] = 0x99;
         data[1] = 0xc8;
         data[8] = static_cast<unsigned char>(g_pending_ack);
-        g_streaming = g_pending_ack == gt::kCmdStreamOn;
+        g_streaming = g_pending_ack == gt::kCmdStreamOn || g_ignores_stop.load();
         g_pending_ack = 0;
         return 64;
     }

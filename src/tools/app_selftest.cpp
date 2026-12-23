@@ -1418,6 +1418,15 @@ void test_recent_sessions(const std::filesystem::path& directory) {
     gt::note_windows_ending(log_dir);
     check(!std::filesystem::exists(log_dir / gt::kSessionOpenMarker, fs_error), "no marker without a session");
 
+    // A damaged start time must not lead to a folder that is not ours.
+    std::filesystem::create_directories(recent / "unknown_vanished", fs_error);
+    open.started = static_cast<std::time_t>(9000000000000000000LL);
+    check(gt::save_recent_session(log_dir, open, gt::SessionEnding::Vanished, "", name, error) &&
+              gt::is_recent_session_name(name) && std::filesystem::exists(recent / "unknown_vanished", fs_error),
+          "an impossible start time is replaced by now");
+    std::filesystem::remove_all(recent / "unknown_vanished", fs_error);
+    std::filesystem::remove_all(recent / name, fs_error);
+
     // Five are kept, whatever the ending, and long logs keep both ends.
     std::string long_log = "first line\n";
     while (long_log.size() < 5u << 20) {

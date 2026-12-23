@@ -868,7 +868,7 @@ void MagHeadingLock::note_recenter() {
     if (cfg_.observe_only || state_ == State::acquiring) {
         return;
     }
-    if (state_ == State::disturbed) {
+    if (state_ == State::disturbed || silent_s_ > cfg_.error_valid_s) {
         // The error since the last good sample is unknown, and returning to the
         // old reference would pull the view off its new centre by all of it.
         // Straight ahead is what it is now: take a new reference.

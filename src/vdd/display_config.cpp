@@ -1538,7 +1538,17 @@ ArrangementResult hold_workspace_arrangement(const ArrangementRepairOps& ops, in
         // The laptop panel goes last: it may be the primary display, and only
         // the re-pin gives the desktop another one.
         std::string detail;
-        const bool ok = ops.reattach(detail) && ops.reposition(detail) && ops.redetach(detail);
+        bool attached = ops.reattach(detail);
+        constexpr int kStepMs = 250;
+        for (int waited = 0; !attached && ops.pause && waited < kReattachPatienceMs; waited += kStepMs) {
+            ops.pause(kStepMs);
+            detail.clear();
+            attached = ops.reattach(detail);
+            if (attached) {
+                std::printf("  the virtual displays were back after %d ms\n", waited + kStepMs);
+            }
+        }
+        const bool ok = attached && ops.reposition(detail) && ops.redetach(detail);
         if (ops.holds()) {
             error.clear();
             return ArrangementResult::Repaired;

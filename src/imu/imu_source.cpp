@@ -134,7 +134,10 @@ void ImuSource::run() {
 
         device.send_command_verified(kCmdStreamOff, 300, nullptr);
         uint8_t drain[64];
-        while (device.read_report(drain, sizeof(drain), 10) > 0) {
+        // Bounded: a broken sensor may go on sending after "stop".
+        const auto drain_until = SteadyClock::now() + std::chrono::milliseconds(500);
+        while (running_.load() && SteadyClock::now() < drain_until &&
+               device.read_report(drain, sizeof(drain), 10) > 0) {
         }
         std::string ack_error;
         if (!device.send_command_verified(kCmdStreamOn, 500, &ack_error)) {
@@ -157,23 +160,27 @@ void ImuSource::run() {
         sample_rate_hz_.store(0.0, std::memory_order_relaxed);
 
         std::FILE* raw_log = nullptr;
-        if (!raw_log_path_.empty()) {
+        // Opened with the first sample that is used: a start that fails before
+        // must not empty the recording of an earlier session.
+        const auto open_raw_log = [&] {
+            if (!raw_log_path_.empty()) {
 #ifdef _WIN32
-            if (_wfopen_s(&raw_log, path_from_utf8(raw_log_path_).c_str(),
-                          raw_log_opened ? L"ab" : L"wb") != 0) {
-                raw_log = nullptr;
-            }
+                if (_wfopen_s(&raw_log, path_from_utf8(raw_log_path_).c_str(),
+                              raw_log_opened ? L"ab" : L"wb") != 0) {
+                    raw_log = nullptr;
+                }
 #else
-            raw_log = std::fopen(raw_log_path_.c_str(), raw_log_opened ? "ab" : "wb");
+                raw_log = std::fopen(raw_log_path_.c_str(), raw_log_opened ? "ab" : "wb");
 #endif
-            if (raw_log) {
-                std::setvbuf(raw_log, nullptr, _IOFBF, kRawLogBufferBytes);
+                if (raw_log) {
+                    std::setvbuf(raw_log, nullptr, _IOFBF, kRawLogBufferBytes);
+                }
+                if (raw_log && !raw_log_opened) {
+                    raw_log_opened = true;
+                    std::fputs(kRawLogHeader, raw_log);
+                }
             }
-            if (raw_log && !raw_log_opened) {
-                raw_log_opened = true;
-                std::fputs(kRawLogHeader, raw_log);
-            }
-        }
+        };
         const auto raw_log_epoch = SteadyClock::now();
 
         auto rate_window_start = SteadyClock::now();
@@ -215,9 +222,12 @@ void ImuSource::run() {
                 break;
             }
             const Report r = n > 0 ? decode_report(buffer, static_cast<size_t>(n)) : Report{};
-            const bool measured = n > 0 && r.kind == ReportKind::Imu;
+            // The same time stamp again is no new measurement: fusing it would
+            // go on turning the view. (No repeat in 14 million recorded samples.)
+            const bool measured = n > 0 && r.kind == ReportKind::Imu &&
+                                  (!have_sample_tick || r.imu.tick_100us != sample_tick);
             const auto now = SteadyClock::now();
-            if (measured && (!have_sample_tick || r.imu.tick_100us != sample_tick)) {
+            if (measured) {
                 last_new_sample = now;
                 have_sample_tick = true;
                 sample_tick = r.imu.tick_100us;
@@ -266,6 +276,7 @@ void ImuSource::run() {
                     continue;
                 }
                 started = true;
+                open_raw_log();
                 if (was_held) estimator.configure(estimator_config);
             }
 

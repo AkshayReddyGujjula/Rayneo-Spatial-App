@@ -1659,6 +1659,7 @@ int wmain(int argc, wchar_t** argv) {
             return detail.empty();
         };
         repair.stop_rate_requests = [&] { glasses_rate.accept_current(); };
+        repair.pause = [](int ms) { Sleep(static_cast<DWORD>(ms)); };
         std::string repair_error;
         const auto held = gt::hold_workspace_arrangement(repair, 3, repair_error);
         if (held == gt::ArrangementResult::Failed) {
@@ -2173,15 +2174,15 @@ int wmain(int argc, wchar_t** argv) {
             // Every screen is captured again in this very frame, and the view
             // starts at the pose of now instead of gliding there.
             std::fill(capture_states.begin(), capture_states.end(), gt::CaptureTier{});
-            if (was_dark) {
-                state.view_smoother.reset();
-                old_pictures.wake(elapsed);
-            }
+            if (was_dark) state.view_smoother.reset();
             std::printf("[%.1fs] rest: awake after %.0f s (%s)\n", elapsed, rest.rested_s(),
                         rest.wake_reason());
         } else if (rest_event == gt::RestMode::Event::Resting) {
             std::printf("[%.1fs] rest: the glasses lie still, picture off\n", elapsed);
         }
+        // Every dark turn: something further down can still end the rest in this
+        // very turn, and the screens are then captured before the next one.
+        if (rest.dark()) old_pictures.darken(elapsed);
         if (rest_event != gt::RestMode::Event::None) {
             g_status.resting = rest.resting();
             g_status.elapsed_s = elapsed;

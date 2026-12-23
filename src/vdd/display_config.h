@@ -314,7 +314,12 @@ struct ArrangementRepairOps {
     std::function<bool(std::string&)> reposition;   // planned slots, centre as primary
     std::function<bool(std::string&)> redetach;     // the laptop panel, when it is back
     std::function<void()> stop_rate_requests;       // before the last attempt
+    // Optional: sleeps. While Windows is still rearranging, a virtual display
+    // can be off and list no modes for seconds, which looks as if it were gone.
+    // With it each attempt asks for up to kReattachPatienceMs.
+    std::function<void(int ms)> pause;
 };
+inline constexpr int kReattachPatienceMs = 4000;
 enum class ArrangementResult { Held, Repaired, Failed };
 ArrangementResult hold_workspace_arrangement(const ArrangementRepairOps& ops, int attempts,
                                              std::string& error);

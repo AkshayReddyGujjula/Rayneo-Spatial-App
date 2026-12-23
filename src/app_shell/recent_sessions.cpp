@@ -185,10 +185,14 @@ bool save_recent_session(const std::filesystem::path& log_dir, const OpenSession
     EngineStatusFile status;
     const bool has_status = read_status(log_dir, status);
     const std::time_t last_sign = has_status ? static_cast<std::time_t>(status.updated_unix) : 0;
-    const std::time_t started = session.started > 0 ? session.started
-                                : last_sign > 0     ? last_sign
-                                                    : std::time(nullptr);
-    name = local_time_text(started, "%Y-%m-%d_%H-%M-%S") + "_" + session_ending_name(ending);
+    std::time_t started = session.started > 0 ? session.started : last_sign;
+    const auto folder_name = [&] {
+        return local_time_text(started, "%Y-%m-%d_%H-%M-%S") + "_" + session_ending_name(ending);
+    };
+    // A damaged start time has no folder name of ours, and what has such a name
+    // is replaced further down.
+    if (!is_recent_session_name(folder_name())) started = std::time(nullptr);
+    name = folder_name();
 
     std::string story = "How it ended:       " + std::string(ending_sentence(ending)) + "\n";
     if (!detail.empty()) story += "What is known:      " + one_line(detail) + "\n";

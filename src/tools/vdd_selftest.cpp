@@ -705,6 +705,8 @@ struct FakeArrangement {
     int blinks_left = 0;          // the glasses' rate switch blinks this many more times
     int reattaches = 0;
     std::string reattach_error;
+    int ready_after_ms = 0;       // until then Windows lists no adapter to attach
+    int paused_ms = 0;
 
     void blink() { dropped = panel_attached = panel_primary = true; }
     gt::ArrangementRepairOps ops() {
@@ -712,7 +714,7 @@ struct FakeArrangement {
         made.holds = [this] { return !dropped && !panel_attached; };
         made.reattach = [this](std::string& error) {
             ++reattaches;
-            error = reattach_error;
+            error = paused_ms < ready_after_ms ? "no adapter to attach" : reattach_error;
             if (error.empty()) dropped = false;
             return error.empty();
         };
@@ -768,6 +770,24 @@ void test_arrangement_repair() {
                       gt::ArrangementResult::Failed &&
                   error == "refused" && fake.reattaches == 3,
               "three failed attempts end the start with the reason");
+    }
+    for (const int ready_after_ms : {1500, 60000}) {
+        // Live 2026-12-23: for seconds after the rate switch no virtual display
+        // could be attached, and three quick attempts gave up on them.
+        FakeArrangement fake;
+        fake.blink();
+        fake.ready_after_ms = ready_after_ms;
+        auto ops = fake.ops();
+        ops.pause = [&fake](int ms) { fake.paused_ms += ms; };
+        const auto result = gt::hold_workspace_arrangement(ops, 3, error);
+        if (ready_after_ms == 1500) {
+            check(result == gt::ArrangementResult::Repaired && fake.paused_ms == 1500 && fake.rate_requests,
+                  "displays that Windows brings back late are waited for");
+        } else {
+            check(result == gt::ArrangementResult::Failed && fake.paused_ms == 3 * gt::kReattachPatienceMs &&
+                      error == "no adapter to attach",
+                  "displays that never come back end the start after 12 s");
+        }
     }
     {
         // Windows remembers a new virtual display as switched off: waiting

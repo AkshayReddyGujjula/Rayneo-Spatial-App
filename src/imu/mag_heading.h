@@ -398,8 +398,11 @@ public:
     // Total time locked since reset().
     float locked_age_s() const { return locked_age_s_; }
     // The rate error (deg/s about earth Z) that would leave the lag the lock
-    // sees now: a proportional loop trails a steady rate by rate * tau.
-    float implied_rate_error_degs() const { return error_mean_deg_ / scheduled_tau_s(settle_age_s_); }
+    // sees now: a proportional loop trails a steady rate by rate * tau. 0 when
+    // the compass is silent: an old reading is no evidence.
+    float implied_rate_error_degs() const {
+        return silent_s_ > cfg_.error_valid_s ? 0.0f : error_mean_deg_ / scheduled_tau_s(settle_age_s_);
+    }
     // Locked at least once since reset().
     bool was_locked() const { return was_locked_; }
     float field_ut() const { return field_ut_; }

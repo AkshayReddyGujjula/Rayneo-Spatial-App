@@ -534,6 +534,29 @@ int main() {
         check(lock.state() == MagHeadingLock::State::locked, "locked on the new centre",
               static_cast<float>(lock.state()), 2.0f);
     }
+    for (const bool repeats : {true, false}) {
+        // The compass repeats one reading, or sees no horizontal field: it
+        // still counts as locked, but knows as little as a disturbed one.
+        MagHeadingLock lock;
+        lock.configure(MagHeadingLock::Config{});
+        float yaw_error = 0.0f;
+        run_loop(lock, yaw_error, 0.0f, 3.0f);
+        run_loop(lock, yaw_error, 0.6f, 2.0f);  // a lag, so there is an error to forget
+        const float implied = std::fabs(lock.implied_rate_error_degs());
+        for (int i = 0; i < 5 * 476; ++i) {
+            lock.update(repeats ? Vec3{} : Vec3{1.0f, 1.0f, -50.0f}, !repeats, 0.0f, 1.0f / 476.0f);
+        }
+        const float implied_later = std::fabs(lock.implied_rate_error_degs());
+        yaw_error = 10.0f;
+        lock.note_recenter();
+        run_loop(lock, yaw_error, 0.0f, 30.0f);
+        std::printf("  %s: moved %.3f deg, implied bias error %.3f then %.3f deg/s\n",
+                    repeats ? "repeated reading" : "weak field", std::fabs(yaw_error - 10.0f), implied, implied_later);
+        check(std::fabs(yaw_error - 10.0f) < 0.05f, "a silent compass does not pull the new centre away",
+              std::fabs(yaw_error - 10.0f), 0.05f);
+        check(implied > 0.0f && implied_later == 0.0f, "and what it said before is no evidence any more", implied_later,
+              0.0f);
+    }
     {
         // Recentered just after the field came back, while the lock still sees
         // the whole drift: all of it belongs to the old centre.

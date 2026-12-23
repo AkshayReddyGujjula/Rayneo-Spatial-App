@@ -237,7 +237,7 @@ void test_policy() {
     {
         gt::OldPictures old;
         check(!old.hidden(0, 1.0), "nothing is hidden before a rest");
-        old.wake(100.0);
+        old.darken(100.0);
         check(old.hidden(0, 100.0) && old.hidden(1, 100.0) && old.hidden(2, 100.0),
               "after a rest no screen shows its old picture");
         old.updated(0);
@@ -251,7 +251,7 @@ void test_policy() {
         check(!old.hidden(2, 100.02), "then its screen is back");
         old.capture_restarted(2);
         check(!old.hidden(2, 100.03), "a restart in normal use hides nothing");
-        old.wake(200.0);
+        old.darken(200.0);
         old.capture_restarted(0);
         check(old.hidden(0, 201.9) && !old.hidden(0, 202.0), "a capture that never delivers hides it for 2 s at most");
     }

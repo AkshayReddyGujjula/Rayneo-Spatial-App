@@ -1433,12 +1433,15 @@ void test_sharp_strength() {
             std::vector<uint32_t> pixels;
             UINT w = 0;
             UINT h = 0;
+            bool set = true;
             for (size_t s = 0; s < layout.screens.size(); ++s) {
-                renderer.set_screen_texture(s, view.Get(), error);
+                set = renderer.set_screen_texture(s, view.Get(), error) && set;
             }
             renderer.set_sharp_text(true, pct);
             renderer.render(pose, 46.0f, 0.0f);
-            read_texture(renderer.device(), renderer.context(), renderer.target(), pixels, w, h);
+            check(set && read_texture(renderer.device(), renderer.context(), renderer.target(), pixels, w, h) &&
+                      w == kW && h == kH,
+                  "sharpness: picture drawn and read");
             return pixels;
         };
         gt::Renderer fresh;
@@ -1450,6 +1453,7 @@ void test_sharp_strength() {
         for (const int pct : {50, 100}) {
             const auto label = picture(fresh, none, pct);
             const auto expected = picture(fresh, fresh_view, pct);
+            check(narrow_view && fresh_view && expected != label, "sharpness: the desktop is drawn, not the label");
             picture(r, black_view, pct);
             check(picture(r, narrow_view, pct) == expected && picture(r, none, pct) == label &&
                       picture(r, narrow_view, pct) == expected,

@@ -146,6 +146,56 @@ void run_stall(const char* label, Stall stall) {
     g_stall = Stall::silent;
 }
 
+// The same report again is not more of the same turn.
+void run_stall_in_a_turn() {
+    std::printf("\n== the sensor stalls in the middle of a turn ==\n");
+    g_delivered = 0;
+    g_target = 0;
+    gt::ImuSource source;
+    source.set_sensor_to_head({1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f});
+    source.start();
+    check(deliver_until(static_cast<uint64_t>(12.5 * kRateHz)) && source.has_pose(), "turning at 30 deg/s");
+    const gt::Quat before = source.orientation();
+    g_stall = Stall::repeats;
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    const gt::Quat turn = gt::quat_multiply(gt::quat_conjugate(before), source.orientation());
+    const float moved =
+        2.0f * std::asin(std::min(1.0f, std::hypot(turn.x, turn.y, turn.z))) * 180.0f / 3.14159265f;
+    std::printf("  the view moved %.3f deg in the second after it\n", moved);
+    check(source.has_pose() && moved < 0.01f, "the view stays where the sensor last saw it");
+    source.stop();
+    g_stall = Stall::silent;
+}
+
+// A broken sensor may not even obey "stop sending".
+void run_ignores_stop() {
+    std::printf("\n== the sensor goes on sending whatever it is told ==\n");
+    g_delivered = 0;
+    g_target = 0;
+    gt::ImuSource source;
+    source.set_sensor_to_head({1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f});
+    source.start();
+    check(deliver_until(1000), "streaming");
+    g_ignores_stop = true;
+    g_stall = Stall::garbage;
+    const int opened = g_opened.load();
+    check(wait_for(8.0, [&] { return g_opened.load() >= opened + 2; }) >= 0.0, "it is connected again and again");
+    std::atomic<bool> stopped{false};
+    std::thread stopper([&] {
+        source.stop();
+        stopped = true;
+    });
+    if (wait_for(5.0, [&] { return stopped.load(); }) < 0.0) {
+        check(false, "the engine can still stop");
+        std::fflush(stdout);
+        std::_Exit(1);  // the worker never ends
+    }
+    check(true, "the engine can still stop");
+    stopper.join();
+    g_ignores_stop = false;
+    g_stall = Stall::silent;
+}
+
 }  // namespace
 
 int main() {
@@ -153,10 +203,12 @@ int main() {
     run_case("not held", 0.0, 4.0f, 6.0);
     run_case("held for 8 s, like a takeover", 8.0, 2.0f, 4.0);
     run_case("released after 1.5 s", 1.5, 4.0f - 713.0f / 476.0f, 4.5);
+    run_stall_in_a_turn();
     make_reports(true);
     run_stall("silence", Stall::silent);
     run_stall("the same report again and again", Stall::repeats);
     run_stall("garbage", Stall::garbage);
+    run_ignores_stop();
     std::printf("imu_start_selftest: %s (%d failures)\n", g_failures == 0 ? "PASS" : "FAIL", g_failures);
     return g_failures == 0 ? 0 : 1;
 }

@@ -100,7 +100,8 @@ public:
     // A capture that cannot deliver must not hide its screen for good.
     static constexpr double kLongestHiddenS = 2.0;
 
-    void wake(double now_s) {
+    // While the picture is off; the last call counts.
+    void darken(double now_s) {
         screens_.fill(State::Unknown);
         until_s_ = now_s + kLongestHiddenS;
     }

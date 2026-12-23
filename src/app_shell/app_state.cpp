@@ -74,14 +74,20 @@ void file_unfinished_session_logs(AppState& state) {
     SessionEnding ending = SessionEnding::Vanished;
     std::string name;
     std::string error;
+    // Asked once, so that both steps below agree about it.
+    OpenSession session;
+    if (!read_open_session(state.paths.log_dir, session) || engine_process_runs(session.engine_pid)) {
+        return;
+    }
+    const auto ended = [](unsigned long) { return false; };
     // First the taskbar: it must not depend on the logs being writable.
-    const int taskbar = take_taskbar_state_left_behind(state.paths.log_dir, engine_process_runs,
+    const int taskbar = take_taskbar_state_left_behind(state.paths.log_dir, ended,
                                                        gt::query_taskbar_state(), std::time(nullptr));
     if (taskbar >= 0) {
         state.taskbar_state_at_engine_start = taskbar;
         restore_taskbar_after_churn(state);
     }
-    if (file_unfinished_session(state.paths.log_dir, engine_process_runs, ending, name, error)) {
+    if (file_unfinished_session(state.paths.log_dir, ended, ending, name, error)) {
         state.add_event((ending == SessionEnding::Vanished
                              ? std::wstring(L"the last session stopped unexpectedly; its log is in logs\\recent\\")
                              : std::wstring(L"the last session ended while this app was closed; its log is in "
