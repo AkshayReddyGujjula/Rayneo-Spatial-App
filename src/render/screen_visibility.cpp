@@ -78,4 +78,13 @@ bool screen_in_view(const std::array<ScreenGeometryVertex, 6>& quad, const Quat&
     return true;
 }
 
+int looked_at_screen(int nearest, int zoomed,
+                     std::span<const std::array<ScreenGeometryVertex, 6>> quads, const Quat& head,
+                     const CameraSigns& signs) {
+    if (zoomed < 0 || static_cast<size_t>(zoomed) >= quads.size()) return nearest;
+    constexpr ViewCone kStraightAhead{1e-4f, 1e-4f};
+    return screen_in_view(quads[static_cast<size_t>(zoomed)], head, signs, kStraightAhead) ? zoomed
+                                                                                          : nearest;
+}
+
 }  // namespace gt

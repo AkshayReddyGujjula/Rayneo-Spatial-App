@@ -231,6 +231,8 @@ Json comfort_to_json(const ViewComfort& comfort) {
         {"night_tint_pct", comfort.night_tint_pct},
         {"sharp_text", comfort.sharp_text},
         {"rest_on_table", comfort.rest_on_table},
+        {"sharp_text_pct", comfort.sharp_text_pct},
+        {"zoom_pct", comfort.zoom_pct},
     };
 }
 
@@ -283,7 +285,9 @@ bool read_comfort(const Json& document, ViewComfort& comfort, std::string& error
            read_bool(node, "night_tint", comfort.night_tint, error) &&
            read_int(node, "night_tint_pct", comfort.night_tint_pct, error) &&
            read_bool(node, "sharp_text", comfort.sharp_text, error) &&
-           read_bool(node, "rest_on_table", comfort.rest_on_table, error);
+           read_bool(node, "rest_on_table", comfort.rest_on_table, error) &&
+           read_int(node, "sharp_text_pct", comfort.sharp_text_pct, error) &&
+           read_int(node, "zoom_pct", comfort.zoom_pct, error);
 }
 
 }  // namespace

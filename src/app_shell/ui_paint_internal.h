@@ -60,6 +60,8 @@ enum EngineHelpRow : int {
     kRowExactRefresh = 27,
     kRowSharpText = 28,
     kRowRestOnTable = 34,
+    kRowSharpStrength = 29,
+    kRowZoom = 30,
 };
 
 // Fixed rows inside kHelpTools.

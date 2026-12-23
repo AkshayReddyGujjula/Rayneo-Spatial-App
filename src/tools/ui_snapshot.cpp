@@ -1002,6 +1002,27 @@ std::vector<Shot> shots() {
                         s.engine_status.resting = true;
                         s.engine_status.fps = 4.0;
                     }});
+    // The strength slider and the zoom card, whole page in one picture.
+    const auto comfort_all = [](bool dark, int strength, int zoom_pct) {
+        return [=](AppState& s) {
+            base_state(s, dark);
+            running_state(s);
+            s.page = AppPage::Comfort;
+            s.config.comfort.sharp_text = true;
+            s.config.comfort.sharp_text_pct = strength;
+            s.config.comfort.zoom_pct = zoom_pct;
+        };
+    };
+    // Dark only: the check looks for the knob's white dot.
+    const auto strength_knob = [](const std::string& name, const AppState& s, const uint32_t* bits,
+                                  const auto& hotspots) {
+        check_slider_knob(name, 1280, 96, bits, hotspots, gt::kUiSharpStrength,
+                          static_cast<float>(s.config.comfort.sharp_text_pct) / 100.0f);
+    };
+    list.push_back({"comfort-all-1280x1300", 1280, 1300, 96, true, comfort_all(true, 50, 150), strength_knob});
+    list.push_back({"comfort-all-1280x1300-light", 1280, 1300, 96, false, comfort_all(false, 100, 200)});
+    list.push_back({"comfort-all-820x1300-light", 820, 1300, 96, false, comfort_all(false, 30, 125)});
+    list.push_back({"comfort-all-820x1300", 820, 1300, 96, true, comfort_all(true, 80, 150)});
     list.push_back({"tracking-calibrating-1280x800", 1280, 800, 96, true, [](AppState& s) {
                         base_state(s, true);
                         s.page = AppPage::Tracking;
@@ -1089,6 +1110,8 @@ std::vector<Shot> shots() {
                                      L"engine log for the full output)",
                                      gt::Severity::Warning);
                     }});
+    list.push_back({"settings-all-1280x1500", 1280, 1500, 96, true, page(AppPage::Settings, true, false)});
+    list.push_back({"settings-all-820x1700-light", 820, 1700, 96, false, page(AppPage::Settings, false, false)});
     list.push_back({"settings-1280x800-light", 1280, 800, 96, false, page(AppPage::Settings, true, false)});
     // Refresh rate card: mode on, off with 60 Hz chosen, restart pending.
     list.push_back({"settings-refresh-on-1280x800", 1280, 800, 96, true, [](AppState& s) {
@@ -1238,7 +1261,7 @@ std::vector<Shot> shots() {
                         check_status_dot(name, 1280, 800, 96, bits, gt::ui::current_theme(s).text_faint, "faint");
                     }});
     // Slider knobs at both ends and the middle sit where a press maps.
-    list.push_back({"comfort-slider-ends-1280x900", 1280, 900, 96, true,
+    list.push_back({"comfort-slider-ends-1280x1100", 1280, 1100, 96, true,
                     [](AppState& s) {
                         base_state(s, true);
                         s.page = AppPage::Comfort;

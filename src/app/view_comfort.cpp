@@ -36,7 +36,8 @@ bool operator==(const ViewComfort& a, const ViewComfort& b) {
            a.screen_brightness_pct == b.screen_brightness_pct &&
            a.focus_dim_pct == b.focus_dim_pct && a.night_tint == b.night_tint &&
            a.night_tint_pct == b.night_tint_pct && a.sharp_text == b.sharp_text &&
-           a.rest_on_table == b.rest_on_table;
+           a.rest_on_table == b.rest_on_table &&
+           a.sharp_text_pct == b.sharp_text_pct && a.zoom_pct == b.zoom_pct;
 }
 
 const char* stabilise_level_name(int level) {
@@ -89,6 +90,14 @@ bool validate_view_comfort(const ViewComfort& comfort, std::string& error) {
     }
     if (!in_range(comfort.night_tint_pct, 0, 100)) {
         error = "night tint strength must be 0..100 %";
+        return false;
+    }
+    if (!in_range(comfort.sharp_text_pct, 0, 100)) {
+        error = "sharper text strength must be 0..100 %";
+        return false;
+    }
+    if (!in_range(comfort.zoom_pct, kZoomPctMin, kZoomPctMax)) {
+        error = "zoom size must be 110..300 %";
         return false;
     }
     return true;
@@ -177,6 +186,14 @@ void append_view_comfort_args(const ViewComfort& comfort, std::vector<std::strin
     if (comfort.sharp_text) {
         arguments.push_back("--sharp-text");
         arguments.push_back("on");
+        if (comfort.sharp_text_pct != defaults.sharp_text_pct) {
+            arguments.push_back("--sharp-strength");
+            arguments.push_back(std::to_string(comfort.sharp_text_pct));
+        }
+    }
+    if (comfort.zoom_pct != defaults.zoom_pct) {
+        arguments.push_back("--zoom");
+        arguments.push_back(std::to_string(comfort.zoom_pct));
     }
     if (!comfort.rest_on_table) {
         arguments.push_back("--rest");
@@ -191,7 +208,8 @@ bool parse_view_comfort_arg(int argc, char** argv, int& index, ViewComfort& comf
     const bool known = name == "--stabilise" || name == "--dim-mode" ||
                        name == "--screen-brightness" || name == "--focus-dim" ||
                        name == "--night-tint" || name == "--sharp-text" ||
-                       name == "--rest";
+                       name == "--rest" ||
+                       name == "--sharp-strength" || name == "--zoom";
     if (!known) {
         return true;
     }
@@ -256,6 +274,22 @@ bool parse_view_comfort_arg(int argc, char** argv, int& index, ViewComfort& comf
             return false;
         }
         comfort.rest_on_table = value == "on";
+        return true;
+    }
+    if (name == "--sharp-strength") {
+        if (!parse_int(value, number) || !in_range(number, 0, 100)) {
+            error = "--sharp-strength expects 0..100";
+            return false;
+        }
+        comfort.sharp_text_pct = number;
+        return true;
+    }
+    if (name == "--zoom") {
+        if (!parse_int(value, number) || !in_range(number, kZoomPctMin, kZoomPctMax)) {
+            error = "--zoom expects 110..300";
+            return false;
+        }
+        comfort.zoom_pct = number;
         return true;
     }
     if (name == "--focus-dim") {

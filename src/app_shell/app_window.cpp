@@ -112,6 +112,10 @@ int* comfort_slider_target(ViewComfort& comfort, int id, int& minimum) {
         minimum = 0;
         return &comfort.night_tint_pct;
     }
+    if (id == kUiSharpStrength) {
+        minimum = 0;
+        return &comfort.sharp_text_pct;
+    }
     return nullptr;
 }
 
@@ -1363,6 +1367,7 @@ void AppWindow::adjust_focused(WPARAM key) {
     };
     const Group groups[] = {{kUiStabiliseBase, kComfortStabiliseLevels},
                             {kUiDimModeBase, kDimModeCount},
+                            {kUiZoomBase, static_cast<int>(kZoomPctChoices.size())},
                             {kUiThemeBase, kThemeModeCount},
                             {kUiPredictBase, kPredictMsChoiceCount},
                             {kUiDisplayScaleBase, kDisplayScaleChoiceCount},
@@ -1713,6 +1718,13 @@ void AppWindow::execute(int id, int arg) {
         push_comfort_setting(state_, id);
         state_.show_toast(L"Reading stabilisation: " +
                           wide_from_utf8(stabilise_level_name(state_.config.comfort.stabilise_level)));
+        invalidate();
+        return;
+    }
+    if (id >= kUiZoomBase && id < kUiZoomBase + static_cast<int>(kZoomPctChoices.size())) {
+        state_.config.comfort.zoom_pct = kZoomPctChoices[static_cast<size_t>(id - kUiZoomBase)];
+        save_comfort(state_);
+        push_comfort_setting(state_, kUiZoomBase);
         invalidate();
         return;
     }

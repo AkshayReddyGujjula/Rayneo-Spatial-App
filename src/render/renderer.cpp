@@ -2,6 +2,7 @@
 #include "render/renderer.h"
 #include "render/screen_geometry.h"
 #include "render/screen_overlap.h"
+#include "render/screen_zoom.h"
 
 #include <DirectXMath.h>
 #include <d3dcompiler.h>
@@ -40,7 +41,8 @@ cbuffer CursorInfo : register(b1) {
 // Per-screen colour multiplier: brightness (dimming) times the night tint,
 // and the upright-desktop-UV -> captured-surface-UV transform for the screen's
 // texture (identity unless a rotated DXGI output delivered an unrotated
-// scan-out surface; see render/desktop_rotation.h).
+// scan-out surface; see render/desktop_rotation.h). g_surface_u.w is the
+// strength of the sharper filter (render/sharpness.h).
 cbuffer ScreenColor : register(b2) {
     float4 g_screen_color;
     float4 g_surface_u;
@@ -125,6 +127,55 @@ float4 ps_rotated_sharp(PSInput input) : SV_TARGET {
     return float4(texel.rgb * g_screen_color.rgb, texel.a);
 }
 
+// The sharper filter at any other strength. Softer: part of the way from the
+// bilinear read to the default picture. Sharper: the same step continued, but
+// held per colour channel between the four texels around the point (or the
+// default picture where that already lies outside them). So it never rings more
+// than the default does, adds no colour the text does not have, and leaves a
+// point that sits exactly on a texel alone.
+float4 sample_tuned(float2 uv) {
+    float amount = g_surface_u.w;
+    float4 sharp = sample_sharp(uv);
+    [branch] if (amount <= 1.0f) {
+        return lerp(g_texture.SampleLevel(g_sampler, uv, 0), sharp, amount);
+    }
+    float2 size;
+    g_texture.GetDimensions(size.x, size.y);
+    float2 position = uv * size;
+    float2 centre = floor(position - 0.5f) + 0.5f;
+    float2 f = position - centre;
+    float2 corner = (centre + 0.5f) / size;
+    // Gather order: bottom left, bottom right, top right, top left.
+    float4 r = g_texture.GatherRed(g_sampler, corner);
+    float4 g = g_texture.GatherGreen(g_sampler, corner);
+    float4 b = g_texture.GatherBlue(g_sampler, corner);
+    float4 weights = float4((1.0f - f.x) * f.y, f.x * f.y, f.x * (1.0f - f.y),
+                            (1.0f - f.x) * (1.0f - f.y));
+    float3 plain = float3(dot(r, weights), dot(g, weights), dot(b, weights));
+    // A texel counts towards the limits only as far as the point leans on it.
+    // Without this the limits would jump where the group of four changes.
+    float4 reach = saturate(weights * 8.0f);
+    r = plain.r + (r - plain.r) * reach;
+    g = plain.g + (g - plain.g) * reach;
+    b = plain.b + (b - plain.b) * reach;
+    float3 low = float3(min(min(r.x, r.y), min(r.z, r.w)), min(min(g.x, g.y), min(g.z, g.w)),
+                        min(min(b.x, b.y), min(b.z, b.w)));
+    float3 high = float3(max(max(r.x, r.y), max(r.z, r.w)), max(max(g.x, g.y), max(g.z, g.w)),
+                         max(max(b.x, b.y), max(b.z, b.w)));
+    float3 pushed = plain + (sharp.rgb - plain) * amount;
+    return float4(clamp(pushed, min(low, sharp.rgb), max(high, sharp.rgb)), sharp.a);
+}
+
+float4 ps_tuned(PSInput input) : SV_TARGET {
+    float4 texel = sample_tuned(input.uv);
+    return float4(texel.rgb * g_screen_color.rgb, texel.a);
+}
+
+float4 ps_rotated_tuned(PSInput input) : SV_TARGET {
+    float4 texel = sample_tuned(surface_uv(input.uv));
+    return float4(texel.rgb * g_screen_color.rgb, texel.a);
+}
+
 float4 ps_cursor_raw(PSInput input) {
     float4 cursor = g_texture.Sample(g_sampler, input.uv);
     float2 desktop_uv = g_cursor_rect.xy + input.uv * g_cursor_rect.zw;
@@ -182,6 +233,11 @@ float4 ps_seam(SeamInput input) : SV_TARGET {
 float4 ps_seam_sharp(SeamInput input) : SV_TARGET {
     clip_seams(input.world);
     return ps_rotated_sharp(input.base);
+}
+
+float4 ps_seam_tuned(SeamInput input) : SV_TARGET {
+    clip_seams(input.world);
+    return ps_rotated_tuned(input.base);
 }
 
 float4 ps_cursor_seam(SeamInput input) : SV_TARGET {
@@ -593,6 +649,9 @@ bool Renderer::create_pipeline(std::string& error) {
     ComPtr<ID3DBlob> sharp_ps_blob;
     ComPtr<ID3DBlob> sharp_rotated_ps_blob;
     ComPtr<ID3DBlob> sharp_seam_ps_blob;
+    ComPtr<ID3DBlob> tuned_ps_blob;
+    ComPtr<ID3DBlob> tuned_rotated_ps_blob;
+    ComPtr<ID3DBlob> tuned_seam_ps_blob;
     if (!compiler.compile("vs_main", "vs_5_0", vs_blob, error) ||
         !compiler.compile("ps_main", "ps_5_0", ps_blob, error) ||
         !compiler.compile("ps_rotated", "ps_5_0", rotated_ps_blob, error) ||
@@ -602,7 +661,10 @@ bool Renderer::create_pipeline(std::string& error) {
         !compiler.compile("ps_cursor_seam", "ps_5_0", seam_cursor_ps_blob, error) ||
         !compiler.compile("ps_sharp", "ps_5_0", sharp_ps_blob, error) ||
         !compiler.compile("ps_rotated_sharp", "ps_5_0", sharp_rotated_ps_blob, error) ||
-        !compiler.compile("ps_seam_sharp", "ps_5_0", sharp_seam_ps_blob, error)) {
+        !compiler.compile("ps_seam_sharp", "ps_5_0", sharp_seam_ps_blob, error) ||
+        !compiler.compile("ps_tuned", "ps_5_0", tuned_ps_blob, error) ||
+        !compiler.compile("ps_rotated_tuned", "ps_5_0", tuned_rotated_ps_blob, error) ||
+        !compiler.compile("ps_seam_tuned", "ps_5_0", tuned_seam_ps_blob, error)) {
         return false;
     }
     const auto create_vertex_shader = [&](ID3DBlob* blob, ComPtr<ID3D11VertexShader>& shader) {
@@ -622,7 +684,10 @@ bool Renderer::create_pipeline(std::string& error) {
         !create_pixel_shader(cursor_ps_blob.Get(), cursor_pixel_shader_) ||
         !create_pixel_shader(sharp_ps_blob.Get(), sharp_pixel_shader_) ||
         !create_pixel_shader(sharp_rotated_ps_blob.Get(), sharp_rotated_pixel_shader_) ||
-        !create_pixel_shader(sharp_seam_ps_blob.Get(), sharp_seam_pixel_shader_)) {
+        !create_pixel_shader(sharp_seam_ps_blob.Get(), sharp_seam_pixel_shader_) ||
+        !create_pixel_shader(tuned_ps_blob.Get(), tuned_pixel_shader_) ||
+        !create_pixel_shader(tuned_rotated_ps_blob.Get(), tuned_rotated_pixel_shader_) ||
+        !create_pixel_shader(tuned_seam_ps_blob.Get(), tuned_seam_pixel_shader_)) {
         error = "shader creation failed";
         return false;
     }
@@ -803,6 +868,9 @@ bool Renderer::set_layout(const Layout& layout, std::string& error,
     context_->Unmap(vertex_buffer_.Get(), 0);
 
     picture_changed_ = true;
+    zoom_screen_ = -1;
+    zoom_factor_ = 1.0f;
+    geometry_dirty_ = false;
     screen_draws_ = std::move(new_draws);
     cursor_batch_dirty_ = true;
     draw_order_ = occlusion.order;
@@ -813,6 +881,43 @@ bool Renderer::set_layout(const Layout& layout, std::string& error,
         context_->OMSetRenderTargets(1, targets, nullptr);  // drops the context's reference
         depth_view_.Reset();
     }
+    return true;
+}
+
+bool Renderer::set_zoom(int screen_index, float factor) {
+    if (screen_index < 0 || static_cast<size_t>(screen_index) >= screen_draws_.size() ||
+        !(factor > 1.0f)) {
+        screen_index = -1;
+        factor = 1.0f;
+    }
+    if (screen_index == zoom_screen_ && factor == zoom_factor_) return false;
+    if (zoom_screen_ >= 0 && zoom_screen_ != screen_index) {
+        ScreenDraw& old = screen_draws_[static_cast<size_t>(zoom_screen_)];
+        old.geometry = make_screen_quad(old.layout);
+    }
+    if (screen_index >= 0) {
+        ScreenDraw& screen = screen_draws_[static_cast<size_t>(screen_index)];
+        screen.geometry = make_screen_quad(zoomed_screen(screen.layout, factor));
+    }
+    zoom_screen_ = screen_index;
+    zoom_factor_ = factor;
+    geometry_dirty_ = true;
+    cursor_batch_dirty_ = true;
+    picture_changed_ = true;
+    return true;
+}
+
+bool Renderer::upload_geometry() {
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(context_->Map(vertex_buffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+        return false;
+    }
+    for (const ScreenDraw& screen : screen_draws_) {
+        std::memcpy(static_cast<Vertex*>(mapped.pData) + screen.vertex_start,
+                    screen.geometry.data(), sizeof(screen.geometry));
+    }
+    context_->Unmap(vertex_buffer_.Get(), 0);
+    geometry_dirty_ = false;
     return true;
 }
 
@@ -882,6 +987,9 @@ void Renderer::shutdown() {
     sharp_pixel_shader_.Reset();
     sharp_rotated_pixel_shader_.Reset();
     sharp_seam_pixel_shader_.Reset();
+    tuned_pixel_shader_.Reset();
+    tuned_rotated_pixel_shader_.Reset();
+    tuned_seam_pixel_shader_.Reset();
     vertex_shader_.Reset();
     seam_vertex_shader_.Reset();
     seam_pixel_shader_.Reset();
@@ -900,6 +1008,9 @@ void Renderer::shutdown() {
     cursor_blend_state_.Reset();
     sampler_.Reset();
     screen_draws_.clear();
+    zoom_screen_ = -1;
+    zoom_factor_ = 1.0f;
+    geometry_dirty_ = false;
     cursor_count_ = 0;
     cursor_batch_dirty_ = true;
     context_.Reset();
@@ -917,6 +1028,7 @@ void Renderer::upload_screen_constants(ScreenDraw& screen) {
         constants.surface_u[i] = t.row0[i];
         constants.surface_v[i] = t.row1[i];
     }
+    constants.surface_u[3] = sharpness_;
     if (screen.uploaded_constants &&
         std::memcmp(&*screen.uploaded_constants, &constants, sizeof(constants)) == 0) {
         return;
@@ -1000,6 +1112,7 @@ void Renderer::render(const Quat& head, float fov_horizontal_deg, float time_s) 
     drawn_fov_ = fov_horizontal_deg;
     const float clear_color[4] = {0.02f * output_level_, 0.02f * output_level_,
                                   0.03f * output_level_, 1.0f};
+    if (geometry_dirty_ && !upload_geometry()) picture_changed_ = true;  // draw again
     context_->ClearRenderTargetView(render_target_.Get(), clear_color);
     if (output_level_ <= 0.0f) return;
     if (depth_test_) {
@@ -1043,21 +1156,30 @@ void Renderer::render(const Quat& head, float fov_horizontal_deg, float time_s) 
 
     context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ID3D11PixelShader* bound_shader = nullptr;
-    for (const size_t index : draw_order_) {
-        ScreenDraw& screen = screen_draws_[index];
+    const auto filter_shader = [&](const ComPtr<ID3D11PixelShader>& plain,
+                                   const ComPtr<ID3D11PixelShader>& sharp,
+                                   const ComPtr<ID3D11PixelShader>& tuned) {
+        return sharpness_ == 0.0f ? plain.Get() : sharpness_ == 1.0f ? sharp.Get() : tuned.Get();
+    };
+    ID3D11PixelShader* const seam_shader =
+        filter_shader(seam_pixel_shader_, sharp_seam_pixel_shader_, tuned_seam_pixel_shader_);
+    ID3D11PixelShader* const upright_shader =
+        filter_shader(pixel_shader_, sharp_pixel_shader_, tuned_pixel_shader_);
+    ID3D11PixelShader* const rotated_shader = filter_shader(
+        rotated_pixel_shader_, sharp_rotated_pixel_shader_, tuned_rotated_pixel_shader_);
+    // on_top: the zoomed screen covers its neighbours, so no seam cuts it.
+    const auto draw_screen = [&](ScreenDraw& screen, bool on_top) {
         screen.in_view = !outside_view(screen.geometry, matrix);
-        if (!screen.in_view) continue;
+        if (!screen.in_view) return;
         upload_screen_constants(screen);
-        const auto& seam_shader = sharp_text_ ? sharp_seam_pixel_shader_ : seam_pixel_shader_;
-        const auto& upright_shader = sharp_text_ ? sharp_pixel_shader_ : pixel_shader_;
-        const auto& rotated_shader = sharp_text_ ? sharp_rotated_pixel_shader_ : rotated_pixel_shader_;
+        const bool seam = screen.seam_planes && !on_top;
         ID3D11PixelShader* shader =
-            screen.seam_planes                                  ? seam_shader.Get()
-            : screen.live_rotation == DesktopRotation::Identity ? upright_shader.Get()
-                                                                : rotated_shader.Get();
+            seam                                                ? seam_shader
+            : screen.live_rotation == DesktopRotation::Identity ? upright_shader
+                                                                : rotated_shader;
         if (shader != bound_shader) {
-            context_->VSSetShader(
-                screen.seam_planes ? seam_vertex_shader_.Get() : vertex_shader_.Get(), nullptr, 0);
+            context_->VSSetShader(seam ? seam_vertex_shader_.Get() : vertex_shader_.Get(), nullptr,
+                                  0);
             context_->PSSetShader(shader, nullptr, 0);
             bound_shader = shader;
         }
@@ -1067,37 +1189,52 @@ void Renderer::render(const Quat& head, float fov_horizontal_deg, float time_s) 
         ID3D11Buffer* constants[] = {screen.constants.Get(), screen.seam_planes.Get()};
         context_->PSSetConstantBuffers(2, 2, constants);
         context_->Draw(6, screen.vertex_start);
-    }
-
-    if (!update_cursor_batch()) {
-        picture_changed_ = true;  // the cursor is missing: draw again
-        return;
-    }
-    if (cursor_count_ == 0) return;
-    ID3D11Buffer* cursor_buffers[] = {cursor_vertex_buffer_.Get()};
-    context_->IASetVertexBuffers(0, 1, cursor_buffers, &stride, &offset);
-    if (depth_test_) context_->OMSetDepthStencilState(cursor_depth_state_.Get(), 0);
+    };
+    const bool cursors_ready = update_cursor_batch();
+    if (!cursors_ready) picture_changed_ = true;  // the cursor is missing: draw again
     const float blend_factor[4] = {};
-    context_->OMSetBlendState(cursor_blend_state_.Get(), blend_factor, 0xFFFFFFFFu);
-    for (size_t cursor_index = 0; cursor_index < cursor_count_; ++cursor_index) {
-        const ScreenDraw& screen = screen_draws_[cursor_screens_[cursor_index]];
-        if (!screen.in_view) continue;
-        // The screen's own draw above uploaded its colour and rotation.
-        const bool seam = screen.cursor_seam_planes.Get() != nullptr;
-        context_->VSSetShader(seam ? seam_vertex_shader_.Get() : vertex_shader_.Get(), nullptr, 0);
-        context_->PSSetShader(
-            seam ? seam_cursor_pixel_shader_.Get() : cursor_pixel_shader_.Get(), nullptr, 0);
-        ID3D11Buffer* constants[] = {screen.cursor_constants.Get(), screen.constants.Get(),
-                                     screen.cursor_seam_planes.Get()};
-        context_->PSSetConstantBuffers(1, 3, constants);
-        ID3D11ShaderResourceView* textures[] = {screen.cursor_view.Get(),
-                                                screen.live_texture.Get()};
-        context_->PSSetShaderResources(0, 2, textures);
-        context_->Draw(6, static_cast<UINT>(cursor_index * 6));
+    // The cursors of the zoomed screen, or those of all the others.
+    const auto draw_cursors = [&](bool zoomed) {
+        if (!cursors_ready || cursor_count_ == 0) return;
+        ID3D11Buffer* cursor_buffers[] = {cursor_vertex_buffer_.Get()};
+        context_->IASetVertexBuffers(0, 1, cursor_buffers, &stride, &offset);
+        if (depth_test_ && !zoomed) context_->OMSetDepthStencilState(cursor_depth_state_.Get(), 0);
+        context_->OMSetBlendState(cursor_blend_state_.Get(), blend_factor, 0xFFFFFFFFu);
+        for (size_t cursor_index = 0; cursor_index < cursor_count_; ++cursor_index) {
+            const size_t index = cursor_screens_[cursor_index];
+            const ScreenDraw& screen = screen_draws_[index];
+            if (!screen.in_view || (static_cast<int>(index) == zoom_screen_) != zoomed) continue;
+            // The screen's own draw uploaded its colour and rotation.
+            const bool seam = screen.cursor_seam_planes && !zoomed;
+            context_->VSSetShader(seam ? seam_vertex_shader_.Get() : vertex_shader_.Get(), nullptr, 0);
+            context_->PSSetShader(
+                seam ? seam_cursor_pixel_shader_.Get() : cursor_pixel_shader_.Get(), nullptr, 0);
+            ID3D11Buffer* constants[] = {screen.cursor_constants.Get(), screen.constants.Get(),
+                                         screen.cursor_seam_planes.Get()};
+            context_->PSSetConstantBuffers(1, 3, constants);
+            ID3D11ShaderResourceView* textures[] = {screen.cursor_view.Get(),
+                                                    screen.live_texture.Get()};
+            context_->PSSetShaderResources(0, 2, textures);
+            context_->Draw(6, static_cast<UINT>(cursor_index * 6));
+        }
+        ID3D11ShaderResourceView* unbound[] = {nullptr, nullptr};
+        context_->PSSetShaderResources(0, 2, unbound);
+        context_->OMSetBlendState(nullptr, blend_factor, 0xFFFFFFFFu);
+    };
+
+    for (const size_t index : draw_order_) {
+        if (static_cast<int>(index) != zoom_screen_) draw_screen(screen_draws_[index], false);
     }
-    ID3D11ShaderResourceView* unbound[] = {nullptr, nullptr};
-    context_->PSSetShaderResources(0, 2, unbound);
-    context_->OMSetBlendState(nullptr, blend_factor, 0xFFFFFFFFu);
+    draw_cursors(false);
+    if (zoom_screen_ < 0) return;
+    // Last and without a depth test: in front of everything drawn so far. It
+    // only grows around its own centre, so it also covers the seam its
+    // neighbours leave to it.
+    context_->OMSetDepthStencilState(no_depth_state_.Get(), 0);
+    context_->IASetVertexBuffers(0, 1, buffers, &stride, &offset);
+    bound_shader = nullptr;
+    draw_screen(screen_draws_[static_cast<size_t>(zoom_screen_)], true);
+    draw_cursors(true);
 }
 
 void Renderer::wait_for_frame() {

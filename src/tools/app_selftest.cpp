@@ -101,6 +101,7 @@ void test_engine_protocol() {
         gt::kEngineMessageSetScreenBrightness, gt::kEngineMessageSetNightTint,
         gt::kEngineMessageCursorToCenter, gt::kEngineMessageSetSharpText,
         gt::kEngineMessageSetRestOnTable,
+        gt::kEngineMessageSetZoom,
     };
     std::set<unsigned> seen;
     bool all_private = true;
@@ -1717,6 +1718,16 @@ void test_view_comfort(const std::filesystem::path& directory) {
     bad = defaults;
     bad.night_tint_pct = 101;
     check(!gt::validate_view_comfort(bad, error), "night tint above 100 % is rejected");
+    bad = defaults;
+    bad.sharp_text_pct = 101;
+    check(!gt::validate_view_comfort(bad, error), "sharper text strength above 100 % is rejected");
+    bad = defaults;
+    bad.zoom_pct = 100;
+    check(!gt::validate_view_comfort(bad, error), "a zoom that does not zoom is rejected");
+    check(gt::sharpness_amount(gt::kSharpnessDefaultPct) == 1.0f && gt::sharpness_amount(0) == 0.0f &&
+              gt::sharpness_amount(25) == 0.5f && gt::sharpness_amount(100) == 2.0f &&
+              defaults.sharp_text_pct == gt::kSharpnessDefaultPct,
+          "sharper text: the default slider position is the standard filter");
 
     // Every non-default setting survives the engine command line.
     auto round_trip = [&](const gt::ViewComfort& in, gt::ViewComfort& out) {
@@ -1746,6 +1757,8 @@ void test_view_comfort(const std::filesystem::path& directory) {
     manual.night_tint_pct = 70;
     manual.sharp_text = true;
     manual.rest_on_table = false;
+    manual.sharp_text_pct = 80;
+    manual.zoom_pct = 200;
     gt::ViewComfort parsed;
     check(round_trip(manual, parsed) && parsed == manual,
           "ultra + manual dimming + night tint round-trip through the engine switches");
@@ -1778,6 +1791,18 @@ void test_view_comfort(const std::filesystem::path& directory) {
         check(!gt::parse_view_comfort_arg(2, rest_argv, index, target, handled, error) && handled &&
                   target.rest_on_table,
               "rest on the table accepts only on and off");
+        char strength[] = "--sharp-strength";
+        char zoom[] = "--zoom";
+        char half[] = "50%";
+        char huge[] = "900";
+        char* strength_argv[] = {strength, half};
+        char* zoom_argv[] = {zoom, huge};
+        int first = 0;
+        int second = 0;
+        check(!gt::parse_view_comfort_arg(2, strength_argv, first, target, handled, error) &&
+                  !gt::parse_view_comfort_arg(2, zoom_argv, second, target, handled, error) &&
+                  target == gt::ViewComfort{},
+              "malformed sharpness and zoom values are rejected");
     }
 
     // Maths the renderer uses.
@@ -1835,6 +1860,9 @@ void test_view_comfort(const std::filesystem::path& directory) {
     check(gt::load_app_config(directory / "comfort-older.json", loaded, error) &&
               loaded.comfort.sharp_text && loaded.comfort.rest_on_table,
           "an app.json written before the rest switch loads with it on");
+    check(loaded.comfort.sharp_text && loaded.comfort.sharp_text_pct == gt::kSharpnessDefaultPct &&
+              loaded.comfort.zoom_pct == gt::ViewComfort{}.zoom_pct,
+          "an app.json from before the strength slider keeps the look it had");
     {
         std::ofstream broken(directory / "comfort-broken.json");
         broken << "{\"version\": 1, \"view_comfort\": {\"stabilise\": \"max\"}}\n";

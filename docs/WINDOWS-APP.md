@@ -169,7 +169,8 @@ and is reported in the status panel).
 The existing global hotkeys keep working: `Ctrl+Shift+R` recenter, `Ctrl+Alt+Y` yaw,
 `Ctrl+Alt+P` pitch, `Ctrl+Alt+S` reading stabilisation (cycles off / low / medium / high / ultra;
 the dashboard adopts and remembers the level), `Ctrl+Alt+F` cursor to the middle of the centre
-screen, `Ctrl+Alt+Q` quit.
+screen, `Ctrl+Alt+H` cursor to the middle of the screen you look at, `Ctrl+Alt+X` zoom that screen
+(again: put it back), `Ctrl+Alt+Q` quit.
 
 ### View comfort
 
@@ -179,9 +180,12 @@ start and applied live while it runs:
 | Setting | Choices | Effect |
 |---|---|---|
 | Reading stabilisation | Off, Low, Medium (default), High, Ultra | Holds the screens steady while your head is nearly still (a soft deadband after the 1-euro filter). Higher holds harder and trails more on a turn; Ultra is the maximum (1.0 deg hold). |
+| Sharper text | off (default) / on, strength 0..100 % (default 50) | A sharper filter for the desktop images. 50 % is the standard look, 0 % the plain one, 100 % pushes as far again beyond the standard. |
 | Screen dimming | Off (default), Manual, Focus | Manual: one brightness slider per screen (10..100 %). Focus: the screen you look at stays bright, the others fade to the *Screens you are not looking at* level (0.25 s fade). |
 | Night tint | off (default) / on, warmth 0..100 % | Warms every screen by cutting blue and some green; 100 % is roughly a warm-white lamp. |
+| Zoom a screen | 1.25x, 1.5x (default), 2x; `Ctrl+Alt+X` | How big the screen you look at gets. The same shortcut puts it back, wherever you look by then. A view effect only: the layout, the Windows desktops and the mouse are untouched. A layout reload ends it. |
 | Cursor to centre screen | button, or `Ctrl+Alt+F` | Moves the pointer to the middle of the layout screen nearest straight ahead. |
+| Cursor to the looked-at screen | `Ctrl+Alt+H` | Moves the pointer to the middle of the screen nearest the middle of your view. |
 
 ### Keyboard
 

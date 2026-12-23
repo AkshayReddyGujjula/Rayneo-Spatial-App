@@ -74,6 +74,8 @@ enum UiId : int {
     kUiCursorToCenter = 1333,
     kUiSharpText = 1334,
     kUiRestOnTable = 1340,
+    kUiSharpStrength = 1335,
+    kUiZoomBase = 1336,  // + index into kZoomPctChoices
     // Redesigned shell (sidebar pages, setup guide, in-app calibration).
     kUiNavBase = 1400,    // + AppPage: sidebar navigation
     kUiGoBase = 1410,     // + AppPage: in-page "go to" links
@@ -114,7 +116,7 @@ inline bool ui_is_wizard(int id) {
 
 inline bool ui_is_comfort_slider(int id) {
     return (id >= kUiBrightnessBase && id < kUiBrightnessBase + kComfortMaxScreens) ||
-           id == kUiFocusDim || id == kUiNightTintStrength;
+           id == kUiFocusDim || id == kUiNightTintStrength || id == kUiSharpStrength;
 }
 
 inline int ui_user_preset_id(size_t index) {

@@ -26,6 +26,8 @@
 #include "render/desktop_rotation.h"
 #include "render/screen_geometry.h"
 #include "render/screen_visibility.h"
+#include "render/screen_overlap.h"
+#include "render/screen_zoom.h"
 
 #include <DirectXMath.h>
 
@@ -1134,6 +1136,94 @@ static void run_frame_loop_checks(const gt::Layout& layout, const gt::CameraSign
     }
 }
 
+// The zoom shortcut: movement, geometry, and which screen counts as looked at.
+void run_zoom_checks(const gt::Layout& layout, const gt::CameraSigns& signs) {
+    std::printf("\n== zoom shortcut ==\n");
+    for (const float hz : {60.0f, 120.0f}) {
+        gt::ScreenZoom zoom;
+        zoom.toggle(2);
+        float previous = 1.0f;
+        float largest_step = 0.0f;
+        bool rises = true;
+        int frames = 0;
+        while (zoom.factor(1.5f) < 1.5f && frames < 1000) {
+            zoom.update(1.0f / hz);
+            const float now = zoom.factor(1.5f);
+            rises = rises && now >= previous;
+            largest_step = std::max(largest_step, now - previous);
+            previous = now;
+            ++frames;
+        }
+        std::printf("  %.0f Hz: full size after %.0f ms, largest step %.3f\n", hz,
+                    1000.0f * static_cast<float>(frames) / hz, largest_step);
+        check(rises && zoom.screen() == 2 && std::fabs(static_cast<float>(frames) / hz - 0.2f) < 0.02f,
+              "zoom grows smoothly to full size in about 200 ms");
+        zoom.toggle(0);  // looking at another screen by now: still puts it back
+        for (int i = 0; i < static_cast<int>(hz * 0.1f); ++i) zoom.update(1.0f / hz);
+        const float halfway = zoom.factor(1.5f);
+        check(zoom.screen() == 2 && halfway > 1.05f && halfway < 1.45f, "the second press moves it back");
+        zoom.toggle(2);
+        zoom.update(1.0f / hz);
+        check(zoom.screen() == 2 && zoom.factor(1.5f) > halfway, "a press on the way back turns it around");
+        zoom.toggle(2);
+        for (int i = 0; i < static_cast<int>(hz * 0.25f); ++i) zoom.update(1.0f / hz);
+        check(zoom.screen() == -1 && zoom.factor(1.5f) == 1.0f, "afterwards nothing is zoomed");
+    }
+    {
+        gt::ScreenZoom zoom;
+        zoom.toggle(-1);
+        check(zoom.screen() == -1, "no screen, no zoom");
+        zoom.toggle(1);
+        zoom.update(3.0f);
+        check(zoom.factor(2.0f) > 1.0f && zoom.factor(2.0f) < 1.5f, "a stalled frame does not skip the movement");
+        zoom.cancel();
+        check(zoom.screen() == -1 && zoom.factor(2.0f) == 1.0f, "a layout change ends the zoom at once");
+        zoom.toggle(0);
+        zoom.update(0.02f);
+        zoom.toggle(0);
+        zoom.toggle(1);
+        check(zoom.screen() == 1 && zoom.factor(2.0f) == 1.0f, "a zoom of another screen starts from its own size");
+    }
+
+    const auto quads_with = [&](int zoomed, float factor) {
+        std::vector<std::array<gt::ScreenGeometryVertex, 6>> quads;
+        for (const gt::ScreenLayout& screen : layout.screens) {
+            quads.push_back(gt::make_screen_quad(static_cast<int>(quads.size()) == zoomed
+                                                     ? gt::zoomed_screen(screen, factor) : screen));
+        }
+        return quads;
+    };
+    const auto plain = quads_with(-1, 1.0f);
+    const auto near_right = quads_with(2, 1.5f);
+    // Seen from the wearer, every corner moves outwards on the line from the
+    // screen's centre by exactly the factor.
+    bool magnified = true;
+    const gt::ScreenPlane from = gt::screen_plane(plain[2]);
+    for (const size_t corner : {0, 1, 2, 5}) {
+        const auto offset = [&](const gt::ScreenGeometryVertex& p) {
+            const double along = from.x * p.x + from.y * p.y + from.z * p.z;
+            return std::array<double, 3>{p.x / along - from.x, p.y / along - from.y, p.z / along - from.z};
+        };
+        const auto a = offset(plain[2][corner]);
+        const auto b = offset(near_right[2][corner]);
+        for (size_t i = 0; i < 3; ++i) magnified = magnified && std::fabs(b[i] - 1.5 * a[i]) < 1e-5;
+    }
+    check(magnified, "the zoomed screen is 1.5 times as big around its own centre and still faces the wearer");
+    // The capture must run at the full rate as soon as a grown edge shows.
+    const gt::ViewCone cone = gt::make_view_cone(layout.fov_deg, 16.0f / 9.0f, 0.0f);
+    const gt::Quat left_of_centre = head_from_applied_euler(-5.0f, 0.0f, 0.0f);
+    check(!gt::screen_in_view(plain[2], left_of_centre, signs, cone) &&
+              gt::screen_in_view(near_right[2], left_of_centre, signs, cone),
+          "a zoomed screen counts as in view where only its grown edge shows");
+    const gt::Quat at_grown_edge = head_from_applied_euler(18.0f, 0.0f, 0.0f);
+    const gt::Quat straight = head_from_applied_euler(0.0f, 0.0f, 0.0f);
+    check(gt::looked_at_screen(1, -1, plain, at_grown_edge, signs) == 1 &&
+              gt::looked_at_screen(1, 2, near_right, at_grown_edge, signs) == 2 &&
+              gt::looked_at_screen(1, 2, near_right, straight, signs) == 1 &&
+              gt::looked_at_screen(1, 7, near_right, straight, signs) == 1,
+          "a zoomed screen is the looked-at one wherever it covers the middle of the view");
+}
+
 int main(int argc, char** argv) {
     const std::string out_dir = argc > 1 ? argv[1] : "scratch";
     std::error_code ec;
@@ -1322,6 +1412,7 @@ int main(int argc, char** argv) {
     run_portrait_checks(layout, signs, out_dir);
     run_capture_state_checks();
     run_frame_loop_checks(layout, signs, out_dir);
+    run_zoom_checks(layout, signs);
 
     std::printf("\nview_selftest: %s (%d failures)\n", g_failures == 0 ? "PASS" : "FAIL", g_failures);
     return g_failures == 0 ? 0 : 1;

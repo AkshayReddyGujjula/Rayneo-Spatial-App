@@ -198,7 +198,7 @@ private:
 };
 
 template <typename Impl>
-int run(int frames, std::FILE* json) {
+int run(int frames, std::FILE* json, int sharp) {
     typename Impl::Renderer renderer;
     std::string error;
     if (!renderer.init_offscreen(kWidth, kHeight, error)) {
@@ -253,6 +253,11 @@ int run(int frames, std::FILE* json) {
         s.height_m = 0.95625f;
     }
     const std::vector<std::optional<size_t>> keep{0, 1, 2};
+    if constexpr (std::is_same_v<Impl, Current>) {
+        renderer.set_sharp_text(sharp >= 0, sharp);
+    } else {
+        (void)sharp;
+    }
 
     uint64_t images = 0;
     const auto frame_work = [&](int frame) {
@@ -372,20 +377,23 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool legacy = false;
     int frames = 240;
+    int sharp = -1;
     std::FILE* json = nullptr;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--legacy") == 0) {
             legacy = true;
         } else if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
             frames = (std::max)(1, std::atoi(argv[++i]));
+        } else if (std::strcmp(argv[i], "--sharp") == 0 && i + 1 < argc) {
+            sharp = std::atoi(argv[++i]);  // strength of the sharper filter
         } else if (std::strcmp(argv[i], "--json") == 0 && i + 1 < argc && json == nullptr) {
             if (fopen_s(&json, argv[++i], "w") != 0) json = nullptr;
         } else {
-            std::printf("usage: perf_bench [--legacy] [--frames N] [--json FILE]\n");
+            std::printf("usage: perf_bench [--legacy] [--sharp 0..100] [--frames N] [--json FILE]\n");
             return 2;
         }
     }
-    const int result = legacy ? run<Legacy>(frames, json) : run<Current>(frames, json);
+    const int result = legacy ? run<Legacy>(frames, json, sharp) : run<Current>(frames, json, sharp);
     if (json != nullptr) std::fclose(json);
     return result;
 }

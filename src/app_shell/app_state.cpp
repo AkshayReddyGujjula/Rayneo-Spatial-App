@@ -489,9 +489,13 @@ void push_comfort_setting(AppState& state, int ui_id) {
         sent = state.engine.send_command(
             kEngineMessageSetNightTint,
             static_cast<WPARAM>(comfort.night_tint ? comfort.night_tint_pct : 0), 0, error);
-    } else if (ui_id == kUiSharpText) {
+    } else if (ui_id == kUiSharpText || ui_id == kUiSharpStrength) {
         sent = state.engine.send_command(kEngineMessageSetSharpText,
-                                         static_cast<WPARAM>(comfort.sharp_text ? 1 : 0), 0, error);
+                                         static_cast<WPARAM>(comfort.sharp_text ? 1 : 0),
+                                         static_cast<LPARAM>(comfort.sharp_text_pct + 1), error);
+    } else if (ui_id == kUiZoomBase) {
+        sent = state.engine.send_command(kEngineMessageSetZoom,
+                                         static_cast<WPARAM>(comfort.zoom_pct), 0, error);
     } else if (ui_id == kUiRestOnTable) {
         sent = state.engine.send_command(kEngineMessageSetRestOnTable,
                                          static_cast<WPARAM>(comfort.rest_on_table ? 1 : 0), 0, error);

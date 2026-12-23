@@ -30,6 +30,8 @@ const char* engine_message_name(unsigned message) {
             return "set-sharp-text";
         case kEngineMessageSetRestOnTable:
             return "set-rest-on-table";
+        case kEngineMessageSetZoom:
+            return "set-zoom";
         case kEngineMessageCursorToCenter:
             return "cursor-to-center";
         default:
