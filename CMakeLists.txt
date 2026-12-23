@@ -42,6 +42,7 @@ target_link_libraries(rayneo_capture PUBLIC d3d11 dxgi)
 
 add_library(rayneo_core STATIC
   src/imu/gt_protocol.cpp
+  src/imu/raw_log.cpp
   src/imu/gt_hid.cpp
   src/imu/fusion.cpp
   src/imu/orientation_calibration.cpp
@@ -62,6 +63,7 @@ add_executable(imu_bench
   src/tools/imu_bench.cpp
   src/imu/imu_source.cpp
   src/imu/gt_protocol.cpp
+  src/imu/raw_log.cpp
   src/imu/gt_hid.cpp
   src/imu/fusion.cpp
   src/imu/pose_estimator.cpp
