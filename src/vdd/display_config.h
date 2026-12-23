@@ -304,6 +304,43 @@ struct RedetachOps {
 bool redetach_internal_display(const RedetachOps& ops, const RECT& pristine_laptop,
                                const RECT& center_rect, std::vector<MigratedWindow>& migrated,
                                std::string& error);
+// The glasses' link can blink when their refresh rate changes, and Windows then
+// builds its own arrangement for the monitors it sees: measured live
+// 2026-12-23, the laptop panel came back as the primary display and one virtual
+// desktop was dropped from the desktop. These steps put the workspace back.
+struct ArrangementRepairOps {
+    std::function<bool()> holds;                    // as planned, and stays so for a moment
+    std::function<bool(std::string&)> reattach;     // virtual displays Windows dropped
+    std::function<bool(std::string&)> reposition;   // planned slots, centre as primary
+    std::function<bool(std::string&)> redetach;     // the laptop panel, when it is back
+    std::function<void()> stop_rate_requests;       // before the last attempt
+};
+enum class ArrangementResult { Held, Repaired, Failed };
+ArrangementResult hold_workspace_arrangement(const ArrangementRepairOps& ops, int attempts,
+                                             std::string& error);
+// Read-only: every virtual desktop is attached where `displays` says, the
+// centre is the primary, and `panel_name` (may be empty) is detached.
+bool workspace_arrangement_holds(const std::vector<ConfiguredDisplay>& displays, int center_driver,
+                                 const std::wstring& panel_name);
+// Attaches the virtual displays of `displays` that are not part of the desktop
+// (right of everything; the caller positions them). True when all are attached.
+bool reattach_virtual_displays(const std::vector<ConfiguredDisplay>& displays, std::string& error);
+// wait_for_virtual_displays() for displays that were just added. Windows
+// remembers "this display is off" for a set of monitors (left behind by a
+// rebuilt arrangement, or by "Disconnect this display" in Settings), and a new
+// virtual display then never becomes active by itself: measured live
+// 2026-12-23, every start failed until it was attached. After half the time the
+// missing ones are attached explicitly.
+bool wait_for_added_virtual_displays(const std::vector<int>& driver_indices, int timeout_ms,
+                                     const char* phase, std::vector<VirtualDisplayInfo>& displays,
+                                     std::string& error);
+// The steps of the wait above, injectable for the selftest.
+struct AddedDisplayWaitOps {
+    std::function<bool(int timeout_ms, std::string&)> wait;
+    std::function<int()> attach_inactive;  // how many were switched on
+};
+bool wait_for_added_virtual_displays(const AddedDisplayWaitOps& ops, int timeout_ms,
+                                     std::string& error);
 // True when the named GDI device is currently attached to the desktop.
 // Used to verify a detach or a re-attach actually landed; an unknown name
 // reports false.

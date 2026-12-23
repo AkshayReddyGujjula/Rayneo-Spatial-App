@@ -691,6 +691,111 @@ void test_refresh_selection() {
           "an unknown glasses rate keeps the option");
 }
 
+// Windows rebuilt the arrangement after the glasses' link blinked: the laptop
+// panel is the primary again and one virtual desktop is off the desktop. Fake
+// desktop with the rules that make the order of the repair matter.
+struct FakeArrangement {
+    bool dropped = false;         // a virtual desktop is not part of the desktop
+    bool panel_attached = false;
+    bool panel_primary = false;
+    bool rate_requests = true;
+    int blinks_left = 0;          // the glasses' rate switch blinks this many more times
+    int reattaches = 0;
+    std::string reattach_error;
+
+    void blink() { dropped = panel_attached = panel_primary = true; }
+    gt::ArrangementRepairOps ops() {
+        gt::ArrangementRepairOps made;
+        made.holds = [this] { return !dropped && !panel_attached; };
+        made.reattach = [this](std::string& error) {
+            ++reattaches;
+            error = reattach_error;
+            if (error.empty()) dropped = false;
+            return error.empty();
+        };
+        made.reposition = [this](std::string& error) {
+            if (dropped) error = "a virtual desktop is missing";
+            else panel_primary = false;
+            return error.empty();
+        };
+        made.redetach = [this](std::string& error) {
+            if (panel_primary) error = "the primary display cannot be detached";
+            else panel_attached = false;
+            if (rate_requests && blinks_left > 0) {
+                --blinks_left;
+                blink();
+            }
+            return error.empty();
+        };
+        made.stop_rate_requests = [this] { rate_requests = false; };
+        return made;
+    }
+};
+
+void test_arrangement_repair() {
+    std::string error;
+    {
+        FakeArrangement fake;
+        check(gt::hold_workspace_arrangement(fake.ops(), 3, error) == gt::ArrangementResult::Held &&
+                  fake.reattaches == 0,
+              "an arrangement that holds is left alone");
+    }
+    {
+        FakeArrangement fake;
+        fake.blink();
+        check(gt::hold_workspace_arrangement(fake.ops(), 3, error) ==
+                      gt::ArrangementResult::Repaired &&
+                  error.empty() && fake.reattaches == 1 && fake.rate_requests,
+              "a dropped desktop and a returned laptop panel are put right in one go");
+    }
+    {
+        FakeArrangement fake;
+        fake.blink();
+        fake.blinks_left = 100;
+        check(gt::hold_workspace_arrangement(fake.ops(), 3, error) ==
+                      gt::ArrangementResult::Repaired &&
+                  fake.reattaches == 3 && !fake.rate_requests,
+              "a rate switch that blinks every time is given up on the last attempt");
+    }
+    {
+        FakeArrangement fake;
+        fake.blink();
+        fake.reattach_error = "refused";
+        check(gt::hold_workspace_arrangement(fake.ops(), 3, error) ==
+                      gt::ArrangementResult::Failed &&
+                  error == "refused" && fake.reattaches == 3,
+              "three failed attempts end the start with the reason");
+    }
+    {
+        // Windows remembers a new virtual display as switched off: waiting
+        // alone never ends well.
+        bool off = true;
+        int attaches = 0;
+        std::vector<int> waits;
+        gt::AddedDisplayWaitOps ops;
+        ops.wait = [&](int timeout_ms, std::string& detail) {
+            waits.push_back(timeout_ms);
+            if (off) detail = "timed out";
+            return !off;
+        };
+        ops.attach_inactive = [&] {
+            ++attaches;
+            off = false;
+            return 1;
+        };
+        check(gt::wait_for_added_virtual_displays(ops, 5000, error) && attaches == 1 &&
+                  waits == std::vector<int>({2500, 2500}),
+              "a new virtual display that Windows keeps switched off is attached");
+        check(gt::wait_for_added_virtual_displays(ops, 5000, error) && attaches == 1,
+              "displays that arrive by themselves are not touched");
+    }
+    std::vector<gt::ConfiguredDisplay> ghost(1);
+    ghost[0].device_name = L"\\\\.\\DISPLAY9999";
+    check(!gt::workspace_arrangement_holds(ghost, 0, {}) &&
+              gt::workspace_arrangement_holds({}, 0, {}),
+          "a virtual desktop that is not attached means the arrangement does not hold");
+}
+
 // Fake glasses for GlassesRateSession: one monitor, its live mode, its stored
 // (registry) mode and what the driver answers.
 struct FakeGlasses {
@@ -1530,6 +1635,7 @@ int main() {
     check(status != gt::VddDriverStatus::Inaccessible, "Windows display class is accessible");
 
     const int taskbar_state = gt::query_taskbar_state();
+    test_arrangement_repair();
     std::printf("  detected taskbar state: %d\n", taskbar_state);
     check(taskbar_state >= 0 && taskbar_state <= 3,
           "taskbar state query returns valid ABM_GETSTATE bits");

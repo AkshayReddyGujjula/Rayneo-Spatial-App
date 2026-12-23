@@ -1478,6 +1478,95 @@ int wmain(int argc, wchar_t** argv) {
         }
         refresh_target();
     }
+    // The laptop panel the takeover detached: its live GDI name (empty when it
+    // no longer enumerates; its old name may then belong to another panel, bug
+    // 15) and its home rectangle.
+    const auto find_detached_panel = [&](std::wstring& panel_name, RECT& home) {
+        if (!topology_guard.armed || topology_guard.topo.detached_device.empty()) {
+            return false;
+        }
+        for (const auto& entry : topology_guard.topo.snapshots) {
+            if (entry.device_name != topology_guard.topo.detached_device) continue;
+            home.left = entry.mode.dmPosition.x;
+            home.top = entry.mode.dmPosition.y;
+            home.right = home.left + static_cast<LONG>(entry.mode.dmPelsWidth);
+            home.bottom = home.top + static_cast<LONG>(entry.mode.dmPelsHeight);
+            panel_name = entry.monitor_id.empty() ? entry.device_name : std::wstring{};
+            for (const auto& [name, id] : gt::live_device_identities()) {
+                if (!entry.monitor_id.empty() && id == entry.monitor_id) {
+                    panel_name = name;
+                    break;
+                }
+            }
+            return true;
+        }
+        return false;
+    };
+    // Puts dropped virtual desktops back and re-pins all of them, the centre as
+    // the primary. A panel that Windows brought back moves aside.
+    const auto repin_desktops = [&](std::string& detail) {
+        std::vector<gt::VirtualDisplayInfo> live;
+        gt::WorkspacePlan plan;
+        std::vector<gt::ConfiguredDisplay> pinned;
+        if (!gt::wait_for_virtual_displays(vdd.display_indices(), 2000, "re-pin", live, detail) ||
+            !gt::plan_workspace_for_layout(layout, vdd.display_indices(), plan, detail) ||
+            !gt::reposition_virtual_displays(plan.desktops, gt::active_virtual_display_names(live),
+                                             plan.center_driver, 1920, 1080, session_hz, pinned,
+                                             detail)) {
+            return false;
+        }
+        virtual_displays = std::move(pinned);
+        return true;
+    };
+    if (opt.virtual_displays) {
+        int center_driver = -1;
+        for (const auto& display : virtual_displays) {
+            if (display.x == 0 && display.y == 0) center_driver = display.driver_index;
+        }
+        gt::ArrangementRepairOps repair;
+        repair.holds = [&] {
+            std::wstring panel;
+            RECT home{};
+            find_detached_panel(panel, home);
+            int steady = 0;
+            for (int waited = 0; waited < 10 && steady < 3; ++waited) {
+                if (waited > 0) Sleep(100);
+                steady = gt::workspace_arrangement_holds(virtual_displays, center_driver, panel)
+                             ? steady + 1
+                             : 0;
+            }
+            return steady == 3;
+        };
+        repair.reattach = [&](std::string& detail) {
+            return gt::reattach_virtual_displays(virtual_displays, detail);
+        };
+        repair.reposition = repin_desktops;
+        repair.redetach = [&](std::string& detail) {
+            std::wstring panel;
+            RECT home{};
+            if (find_detached_panel(panel, home)) {
+                gt::redetach_internal_display(panel, home, gt::center_desktop_rect(virtual_displays),
+                                              topology_guard.topo.migrated_windows, detail);
+            }
+            glasses_rate.reassert();
+            return detail.empty();
+        };
+        repair.stop_rate_requests = [&] { glasses_rate.accept_current(); };
+        std::string repair_error;
+        const auto held = gt::hold_workspace_arrangement(repair, 3, repair_error);
+        if (held == gt::ArrangementResult::Failed) {
+            std::printf("display landscape at failure:\n%s", gt::describe_display_landscape().c_str());
+            g_status.state = gt::kStatusFailed;
+            g_status.error = gt::engine_status_sanitize(
+                "the workspace displays did not stay in place: " + repair_error);
+            publish_status(g_status);
+            return 1;
+        }
+        if (held == gt::ArrangementResult::Repaired) {
+            std::printf("the workspace arrangement is back in place\n");
+            refresh_target();
+        }
+    }
     const int render_hz = gt::current_refresh_rate(target.name);
     const int planned_hz = session_hz;
     session_hz = gt::session_refresh_target(opt.refresh_hz, render_hz);
@@ -1706,39 +1795,29 @@ int wmain(int argc, wchar_t** argv) {
     // may then hold released duplicators, so the engine must leave through the
     // normal display restore before the next capture poll.
     const auto reassert_laptop_detach = [&]() -> std::string {
-        if (!topology_guard.armed || topology_guard.topo.detached_device.empty()) {
-            return {};
-        }
-        const auto pristine_panel = std::find_if(
-            topology_guard.topo.snapshots.begin(), topology_guard.topo.snapshots.end(),
-            [&](const auto& entry) {
-                return entry.device_name == topology_guard.topo.detached_device;
-            });
-        if (pristine_panel == topology_guard.topo.snapshots.end()) {
-            return {};
-        }
+        std::wstring panel_name;
         RECT pristine_rect{};
-        pristine_rect.left = pristine_panel->mode.dmPosition.x;
-        pristine_rect.top = pristine_panel->mode.dmPosition.y;
-        pristine_rect.right =
-            pristine_rect.left + static_cast<LONG>(pristine_panel->mode.dmPelsWidth);
-        pristine_rect.bottom =
-            pristine_rect.top + static_cast<LONG>(pristine_panel->mode.dmPelsHeight);
+        if (!find_detached_panel(panel_name, pristine_rect)) {
+            return {};
+        }
+        // Windows can drop a virtual desktop as well when it brings the panel
+        // back (and makes that the primary): those go first.
+        if (std::any_of(virtual_displays.begin(), virtual_displays.end(), [](const auto& display) {
+                return !gt::is_display_attached(display.device_name);
+            })) {
+            std::string attach_error;
+            const auto bound = virtual_displays;  // what the captures are bound to
+            std::printf("Windows dropped a virtual desktop; attaching it again\n");
+            if (!gt::reattach_virtual_displays(virtual_displays, attach_error) ||
+                !repin_desktops(attach_error)) {
+                std::printf("warning: could not put the virtual desktops back yet: %s\n",
+                            attach_error.c_str());
+            }
+            virtual_displays = bound;  // the re-pin below compares and rebinds
+            repin_pending = true;
+        }
         // The centre desktop's own extent (1080 x 1920 when it is portrait).
         const RECT center_rect = gt::center_desktop_rect(virtual_displays);
-        // The panel the takeover detached, by stable monitor id (bug 15). With
-        // a known id that no longer enumerates, nothing is touched: its old
-        // GDI name may now belong to another panel.
-        std::wstring panel_name = pristine_panel->device_name;
-        if (!pristine_panel->monitor_id.empty()) {
-            panel_name.clear();
-            for (const auto& [name, id] : gt::live_device_identities()) {
-                if (id == pristine_panel->monitor_id) {
-                    panel_name = name;
-                    break;
-                }
-            }
-        }
         const size_t known_windows = topology_guard.topo.migrated_windows.size();
         std::string redetach_error;
         if (gt::redetach_internal_display(panel_name, pristine_rect, center_rect,
@@ -1949,6 +2028,10 @@ int wmain(int argc, wchar_t** argv) {
                     status_heartbeat.start();  // a mode set can take seconds
                     glasses_rate.reassert();
                     status_heartbeat.stop();
+                    // Glasses that went away and came back can have brought
+                    // the laptop panel with them.
+                    redetach_watch_until = std::max(redetach_watch_until, elapsed + 15.0);
+                    redetach_failures = 0;
                 }
                 fit_window_to_display(hwnd, render_monitor_id);
             }
@@ -1997,7 +2080,11 @@ int wmain(int argc, wchar_t** argv) {
                             }
                             return resized;
                         },
-                        gt::wait_for_virtual_displays,
+                        [](const std::vector<int>& indices, int timeout_ms, const char* phase,
+                           std::vector<gt::VirtualDisplayInfo>& displays, std::string& detail) {
+                            return gt::wait_for_added_virtual_displays(indices, timeout_ms, phase,
+                                                                       displays, detail);
+                        },
                         reposition_desktops,
                         [&](const auto& displays, std::string& detail) {
                             return bind_desktop_captures(renderer, candidate, displays, captures,
