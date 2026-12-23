@@ -1,0 +1,996 @@
+// Pixel proof for the capture and render paths.
+//
+// Capture: random desktop activity is driven through the real
+// DesktopDuplicator over an in-memory duplication, next to the frozen original
+// implementation, and every resulting texture is compared byte for byte with
+// the desktop image. Renderer: the original draw path and the current one
+// render the same scenes and the frames are compared pixel by pixel.
+// Runs on any D3D11 device (hardware or WARP), needs no display.
+
+#include "capture/desktop_duplication.h"
+#include "capture/dirty_rects.h"
+#include "layout/layout.h"
+#include "render/renderer.h"
+#include "render/screen_overlap.h"
+#include "tools/fake_duplication.h"
+#include "tools/legacy/legacy_desktop_duplication.h"
+#include "tools/legacy/legacy_renderer.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <random>
+#include <string>
+#include <vector>
+
+using Microsoft::WRL::ComPtr;
+
+namespace {
+
+int g_failures = 0;
+
+void check(bool ok, const std::string& name) {
+    std::printf("[%s] %s\n", ok ? "PASS" : "FAIL", name.c_str());
+    if (!ok) ++g_failures;
+}
+
+using Rng = std::mt19937;
+
+int pick(Rng& rng, int low, int high) {  // inclusive; same sequence on every compiler
+    return low + static_cast<int>(rng() % static_cast<uint32_t>(high - low + 1));
+}
+
+bool chance(Rng& rng, int percent) {
+    return pick(rng, 0, 99) < percent;
+}
+
+RECT random_rect(Rng& rng, UINT width, UINT height, int max_size) {
+    const int w = pick(rng, 1, (std::min)(max_size, static_cast<int>(width)));
+    const int h = pick(rng, 1, (std::min)(max_size, static_cast<int>(height)));
+    const int x = pick(rng, 0, static_cast<int>(width) - w);
+    const int y = pick(rng, 0, static_cast<int>(height) - h);
+    return RECT{x, y, x + w, y + h};
+}
+
+bool read_texture(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* texture,
+                  std::vector<uint32_t>& pixels, UINT& width, UINT& height) {
+    D3D11_TEXTURE2D_DESC desc{};
+    texture->GetDesc(&desc);
+    width = desc.Width;
+    height = desc.Height;
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    desc.MiscFlags = 0;
+    ComPtr<ID3D11Texture2D> staging;
+    if (FAILED(device->CreateTexture2D(&desc, nullptr, &staging))) return false;
+    context->CopyResource(staging.Get(), texture);
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
+    pixels.resize(static_cast<size_t>(width) * height);
+    for (UINT y = 0; y < height; ++y) {
+        std::memcpy(pixels.data() + static_cast<size_t>(y) * width,
+                    static_cast<const uint8_t*>(mapped.pData) + static_cast<size_t>(y) * mapped.RowPitch,
+                    width * 4);
+    }
+    context->Unmap(staging.Get(), 0);
+    return true;
+}
+
+bool read_view(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11ShaderResourceView* view,
+               std::vector<uint32_t>& pixels) {
+    ComPtr<ID3D11Resource> resource;
+    view->GetResource(&resource);
+    ComPtr<ID3D11Texture2D> texture;
+    UINT width = 0;
+    UINT height = 0;
+    return SUCCEEDED(resource.As(&texture)) &&
+           read_texture(device, context, texture.Get(), pixels, width, height);
+}
+
+// ---------------------------------------------------------------- pure parts
+
+void test_copy_plan() {
+    Rng rng(1);
+    bool covered = true;
+    bool inside = true;
+    bool bounded = true;
+    size_t partial = 0;
+    size_t merged_from = 0;
+    size_t merged_to = 0;
+    for (int round = 0; round < 3000; ++round) {
+        const int width = pick(rng, 16, 900);
+        const int height = pick(rng, 16, 900);
+        gt::FrameCopyPlan plan(static_cast<uint32_t>(width), static_cast<uint32_t>(height));
+        std::vector<uint8_t> wanted(static_cast<size_t>(width) * height);
+        const int rects = pick(rng, 1, 60);
+        const int size = pick(rng, 1, 120);
+        for (int i = 0; i < rects; ++i) {
+            const RECT r = random_rect(rng, static_cast<UINT>(width), static_cast<UINT>(height), size);
+            plan.add({r.left, r.top, r.right, r.bottom});
+            for (long y = r.top; y < r.bottom; ++y) {
+                std::fill_n(wanted.begin() + y * width + r.left, r.right - r.left, uint8_t{1});
+            }
+        }
+        if (plan.full_copy()) continue;
+        ++partial;
+        merged_from += static_cast<size_t>(rects);
+        merged_to += plan.size();
+        bounded = bounded && plan.size() <= gt::FrameCopyPlan::kMaxRects;
+        for (size_t i = 0; i < plan.size(); ++i) {
+            const gt::CaptureRect& r = plan[i];
+            if (r.left < 0 || r.top < 0 || r.right > width || r.bottom > height) {
+                inside = false;
+                continue;
+            }
+            for (long y = r.top; y < r.bottom; ++y) {
+                std::fill_n(wanted.begin() + y * width + r.left, r.right - r.left, uint8_t{0});
+            }
+        }
+        covered = covered && std::find(wanted.begin(), wanted.end(), uint8_t{1}) == wanted.end();
+    }
+    std::printf("  copy plan: %zu partial plans of 3000, %.1f rects in -> %.1f copies on average\n",
+                partial, static_cast<double>(merged_from) / static_cast<double>(partial),
+                static_cast<double>(merged_to) / static_cast<double>(partial));
+    check(partial > 500 && covered, "copy plan covers every changed pixel");
+    check(inside, "copy plan stays inside the surface");
+    check(bounded, "copy plan is capped at 32 copies");
+
+    gt::FrameCopyPlan outside(100, 100);
+    outside.add({90, 90, 101, 95});
+    gt::FrameCopyPlan negative(100, 100);
+    negative.add({-1, 0, 5, 5});
+    gt::FrameCopyPlan inverted(100, 100);
+    inverted.add({20, 10, 10, 20});
+    check(outside.full_copy() && negative.full_copy() && inverted.full_copy(),
+          "a malformed rect forces a full copy");
+    gt::FrameCopyPlan empty(100, 100);
+    empty.add({5, 5, 5, 9});
+    check(!empty.full_copy() && empty.size() == 0, "an empty rect is ignored");
+    gt::FrameCopyPlan most(100, 100);
+    most.add({0, 0, 100, 76});
+    gt::FrameCopyPlan some(100, 100);
+    some.add({0, 0, 100, 70});
+    check(most.full_copy() && !some.full_copy(), "most of the surface changed: one full copy");
+}
+
+bool quad_contains(const gt::ScreenQuad& quad, double x, double y, double z) {
+    // Same side of all four edge planes through the origin.
+    constexpr size_t kCorners[4] = {0, 1, 2, 5};
+    int positive = 0;
+    int negative = 0;
+    for (size_t i = 0; i < 4; ++i) {
+        const auto& a = quad[kCorners[i]];
+        const auto& b = quad[kCorners[(i + 1) % 4]];
+        const double side = (static_cast<double>(a.y) * b.z - static_cast<double>(a.z) * b.y) * x +
+                            (static_cast<double>(a.z) * b.x - static_cast<double>(a.x) * b.z) * y +
+                            (static_cast<double>(a.x) * b.y - static_cast<double>(a.y) * b.x) * z;
+        positive += side > 0;
+        negative += side < 0;
+    }
+    // The centre is within 90 degrees of the whole cone; its mirror is not.
+    const double facing = (quad[0].x + quad[2].x) * x + (quad[0].y + quad[2].y) * y +
+                          (quad[0].z + quad[2].z) * z;
+    return (positive == 4 || negative == 4) && facing > 0;
+}
+
+void test_overlap() {
+    Rng rng(2);
+    int overlapping = 0;
+    int separate = 0;
+    int missed = 0;
+    int cautious = 0;
+    for (int round = 0; round < 4000; ++round) {
+        gt::ScreenLayout screens[2];
+        for (gt::ScreenLayout& s : screens) {
+            s.yaw_deg = static_cast<float>(pick(rng, -900, 900)) / 10.0f;
+            s.pitch_deg = static_cast<float>(pick(rng, -600, 600)) / 10.0f;
+            s.roll_deg = static_cast<float>(pick(rng, -450, 450)) / 10.0f;
+            s.distance_m = static_cast<float>(pick(rng, 5, 50)) / 10.0f;
+            s.width_m = static_cast<float>(pick(rng, 2, 40)) / 10.0f;
+            s.height_m = static_cast<float>(pick(rng, 2, 40)) / 10.0f;
+        }
+        const gt::ScreenQuad a = gt::make_screen_quad(screens[0]);
+        const gt::ScreenQuad b = gt::make_screen_quad(screens[1]);
+        bool hit = false;
+        for (int i = 0; i <= 24 && !hit; ++i) {
+            for (int j = 0; j <= 24 && !hit; ++j) {
+                const double u = i / 24.0;
+                const double v = j / 24.0;
+                const auto at = [&](float gt::ScreenGeometryVertex::*m) {
+                    return a[0].*m + (a[1].*m - a[0].*m) * u + (a[5].*m - a[0].*m) * v;
+                };
+                hit = quad_contains(b, at(&gt::ScreenGeometryVertex::x),
+                                    at(&gt::ScreenGeometryVertex::y),
+                                    at(&gt::ScreenGeometryVertex::z));
+            }
+        }
+        const bool reported = gt::screens_may_overlap(a, b);
+        overlapping += hit;
+        separate += !hit;
+        missed += hit && !reported;
+        cautious += !hit && reported;
+    }
+    std::printf("  overlap: %d overlapping pairs, %d missed; %d separate pairs, %d reported anyway "
+                "(slivers below the sampling grid or the 0.06 deg margin)\n",
+                overlapping, missed, separate, cautious);
+    check(overlapping > 500 && separate > 500 && missed == 0, "no overlapping pair is missed");
+    check(cautious * 20 < separate, "separate screens are recognised (< 5% cautious)");
+}
+
+// ------------------------------------------------------------------- capture
+
+struct CaptureRig {
+    gt::fake::Desktop desktop;
+    std::unique_ptr<gt::DesktopDuplicator> current;
+    std::unique_ptr<gt::legacy::DesktopDuplicator> legacy;
+    std::vector<uint32_t> shown;  // image the capture texture must hold
+    std::vector<uint32_t> texture;
+};
+
+void paint(gt::fake::Desktop& d, const RECT& r, uint32_t seed) {
+    for (LONG y = r.top; y < r.bottom; ++y) {
+        for (LONG x = r.left; x < r.right; ++x) {
+            seed = seed * 1664525u + 1013904223u;
+            d.pixels[static_cast<size_t>(y) * d.width + static_cast<size_t>(x)] = seed ^ (seed >> 13);
+        }
+    }
+}
+
+// One random desktop event, applied identically to every desktop in the list.
+void random_activity(Rng& rng, const std::vector<gt::fake::Desktop*>& desktops, bool allow_mode) {
+    const int kind = pick(rng, 0, 99);
+    const uint32_t seed = rng();
+    gt::fake::Desktop& first = *desktops[0];
+    if (kind < 45) {  // repaint a few areas
+        const int count = pick(rng, 1, chance(rng, 5) ? 80 : 5);
+        const int size = chance(rng, 10) ? 400 : pick(rng, 2, 60);
+        for (int i = 0; i < count; ++i) {
+            const RECT r = random_rect(rng, first.width, first.height, size);
+            for (gt::fake::Desktop* d : desktops) {
+                paint(*d, r, seed + static_cast<uint32_t>(i));
+                d->dirty.push_back(r);
+            }
+        }
+        for (gt::fake::Desktop* d : desktops) {
+            d->image_pending = true;
+            ++d->accumulated;
+        }
+    } else if (kind < 65) {  // move a block (scroll), repaint what it uncovered
+        const RECT from = random_rect(rng, first.width, first.height, 120);
+        const LONG w = from.right - from.left;
+        const LONG h = from.bottom - from.top;
+        const LONG x = pick(rng, 0, static_cast<int>(first.width - w));
+        const LONG y = pick(rng, 0, static_cast<int>(first.height - h));
+        const bool as_dirty = chance(rng, 30);
+        for (gt::fake::Desktop* d : desktops) {
+            const std::vector<uint32_t> before = d->pixels;
+            for (LONG row = 0; row < h; ++row) {
+                std::copy_n(before.begin() + (from.top + row) * static_cast<LONG>(d->width) + from.left,
+                            w, d->pixels.begin() + (y + row) * static_cast<LONG>(d->width) + x);
+            }
+            const RECT to{x, y, x + w, y + h};
+            if (as_dirty) {
+                d->dirty.push_back(to);
+            } else {
+                d->moves.push_back(DXGI_OUTDUPL_MOVE_RECT{{from.left, from.top}, to});
+            }
+            paint(*d, from, seed);
+            d->dirty.push_back(from);
+            d->image_pending = true;
+            ++d->accumulated;
+        }
+    } else if (kind < 80) {
+        const LONG x = pick(rng, -20, static_cast<int>(first.width));
+        const LONG y = pick(rng, -20, static_cast<int>(first.height));
+        const bool visible = chance(rng, 80);
+        const bool shape = chance(rng, 20);
+        for (gt::fake::Desktop* d : desktops) {
+            d->pointer = {visible, x, y};
+            d->pointer_pending = true;
+            if (shape) {
+                d->shape = {};
+                d->shape.Type = DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR;
+                d->shape.Width = 8;
+                d->shape.Height = 8;
+                d->shape.Pitch = 32;
+                d->shape_pixels.assign(8 * 32, static_cast<uint8_t>(seed));
+                d->shape_pending = true;
+            }
+        }
+    } else if (kind < 84 && allow_mode) {
+        const UINT width = static_cast<UINT>(pick(rng, 5, 40) * 16);
+        const UINT height = static_cast<UINT>(pick(rng, 5, 40) * 16);
+        const bool keep_size = chance(rng, 40);
+        const auto rotation = static_cast<DXGI_MODE_ROTATION>(pick(rng, 1, 4));
+        const bool pointer_first = chance(rng, 50);
+        for (gt::fake::Desktop* d : desktops) {
+            d->resize(keep_size ? d->width : width, keep_size ? d->height : height, rotation);
+            d->pixels.assign(static_cast<size_t>(d->width) * d->height, 0);
+            paint(*d, RECT{0, 0, static_cast<LONG>(d->width), static_cast<LONG>(d->height)}, seed);
+            d->first_frame_pointer_only = pointer_first;
+        }
+    } else if (kind < 88) {
+        for (gt::fake::Desktop* d : desktops) d->access_lost = true;
+    } else {
+        const int fault = pick(rng, 0, 7);
+        for (gt::fake::Desktop* d : desktops) {
+            switch (fault) {
+                case 0: d->fail_dirty_rects = true; break;
+                case 1: d->fail_move_rects = true; break;
+                case 2: d->omit_metadata = true; break;
+                case 3: d->omit_present_time = true; break;
+                case 4: d->fail_shape = true; break;
+                case 5: d->fail_acquire = true; break;
+                case 6: d->masked = !d->masked; break;
+                default: d->lose_on_release = true; break;
+            }
+        }
+    }
+}
+
+template <typename Frame>
+std::string describe(const Frame& f) {
+    std::string text = std::to_string(f.width) + "x" + std::to_string(f.height) + " " +
+                       std::to_string(f.surface_width) + "x" + std::to_string(f.surface_height) +
+                       " r" + std::to_string(static_cast<int>(f.rotation)) + " u" +
+                       std::to_string(f.desktop_updated) + " m" +
+                       std::to_string(f.protected_content_masked) + " p" +
+                       std::to_string(f.pointer.position_updated) + std::to_string(f.pointer.visible) +
+                       " " + std::to_string(f.pointer.x) + "," + std::to_string(f.pointer.y) + " s" +
+                       std::to_string(f.pointer.shape_updated) + " b" +
+                       std::to_string(f.pointer.pixels.size()) + (f.texture ? " t" : "");
+    for (const uint8_t b : f.pointer.pixels) text += static_cast<char>('a' + b % 26);
+    return text;
+}
+
+void test_capture(ID3D11Device* device, ID3D11DeviceContext* context, bool hold) {
+    Rng rng(hold ? 11u : 10u);
+    CaptureRig rig;
+    gt::fake::Desktop reference;  // same activity, polled by the original code
+    std::vector<gt::fake::Desktop*> desktops{&rig.desktop};
+    if (!hold) desktops.push_back(&reference);
+    for (gt::fake::Desktop* d : desktops) {
+        d->device = device;
+        d->context = context;
+        d->width = 480;
+        d->height = 320;
+        d->pixels.assign(480 * 320, 0);
+        paint(*d, RECT{0, 0, 480, 320}, 7);
+    }
+    std::string error;
+    rig.current = std::make_unique<gt::DesktopDuplicator>();
+    rig.current->set_hold_frames(hold);
+    bool ready = rig.current->initialize_for_test(
+        device, context,
+        [&](IDXGIOutputDuplication** out) { return gt::fake::Duplication::create(rig.desktop, out); },
+        error);
+    if (!hold) {
+        rig.legacy = std::make_unique<gt::legacy::DesktopDuplicator>();
+        ready = ready && rig.legacy->initialize_for_test(
+                             device, context,
+                             [&](IDXGIOutputDuplication** out) {
+                                 return gt::fake::Duplication::create(reference, out);
+                             },
+                             error);
+    }
+    const std::string mode = hold ? "capture (hold until next poll): " : "capture: ";
+    if (!ready) {
+        check(false, mode + "initialises: " + error);
+        return;
+    }
+
+    constexpr int kPolls = 2500;
+    int frames = 0;
+    int image_frames = 0;
+    int reinitialized = 0;
+    int failed = 0;
+    int wrong_pixels = 0;
+    int differs_from_original = 0;
+    uint64_t full_bytes = 0;
+    ID3D11ShaderResourceView* last_view = nullptr;
+    gt::CapturedDesktop frame;  // reused, as the engine may do
+    std::vector<uint32_t> reference_texture;
+    for (int poll = 0; poll < kPolls; ++poll) {
+        for (int events = pick(rng, 0, 3); events > 0; --events) {
+            random_activity(rng, desktops, true);
+        }
+        const gt::CapturePollResult result = rig.current->poll(frame, error);
+        failed += result == gt::CapturePollResult::Failed;
+        reinitialized += result == gt::CapturePollResult::Reinitialized;
+        // Also on a poll that fails after the copy (pointer shape): the
+        // texture then already shows the newer image, as it always did.
+        if (frame.desktop_updated) {
+            ++image_frames;
+            rig.shown = rig.desktop.acquired_pixels;
+            full_bytes += rig.shown.size() * 4;
+            last_view = frame.texture.Get();
+        }
+        if (result == gt::CapturePollResult::Frame) {
+            ++frames;
+            if (frame.texture.Get() != last_view ||
+                !read_view(device, context, frame.texture.Get(), rig.texture) ||
+                rig.texture != rig.shown) {
+                if (wrong_pixels++ == 0) std::printf("  first wrong texture at poll %d\n", poll);
+            }
+        }
+        if (hold) continue;
+        gt::legacy::CapturedDesktop original;
+        const gt::legacy::CapturePollResult original_result = rig.legacy->poll(original, error);
+        bool same = static_cast<int>(result) == static_cast<int>(original_result);
+        if (same && result == gt::CapturePollResult::Frame) {
+            same = describe(frame) == describe(original) &&
+                   read_view(device, context, original.texture.Get(), reference_texture) &&
+                   reference_texture == rig.texture;
+        }
+        if (!same && differs_from_original++ == 0) {
+            std::printf("  first difference at poll %d: result %d/%d\n    now      %s\n"
+                        "    original %s\n",
+                        poll, static_cast<int>(result), static_cast<int>(original_result),
+                        describe(frame).substr(0, 90).c_str(),
+                        describe(original).substr(0, 90).c_str());
+        }
+    }
+    const double copied = static_cast<double>(rig.current->bytes_copied()) / static_cast<double>(full_bytes);
+    std::printf("  %s%d polls, %d frames (%d with a new image), %d re-duplications, %d failures; "
+                "copied %.1f%% of the bytes of full copies\n",
+                mode.c_str(), kPolls, frames, image_frames, reinitialized, failed, copied * 100.0);
+    check(image_frames > 700 && reinitialized > 50 && failed > 20,
+          mode + "the random run covers images, access loss and failures");
+    check(wrong_pixels == 0, mode + "every texture equals the desktop byte for byte");
+    check(copied < 0.8, mode + "partial copies are actually used");
+    if (hold) {
+        check(rig.desktop.held_frames <= 1, mode + "at most one frame is held");
+    } else {
+        check(differs_from_original == 0,
+              mode + "results, metadata and pixels equal the original implementation");
+        check(rig.desktop.held_frames == 0, mode + "no frame stays held between polls");
+    }
+    rig.current.reset();
+    check(rig.desktop.held_frames == 0 && rig.desktop.live_duplications == 0,
+          mode + "destruction releases the frame and the duplication");
+}
+
+// The comparison above must be able to fail: change pixels without a rect.
+void test_capture_control(ID3D11Device* device, ID3D11DeviceContext* context) {
+    gt::fake::Desktop desktop;
+    desktop.device = device;
+    desktop.context = context;
+    desktop.width = 64;
+    desktop.height = 64;
+    desktop.pixels.assign(64 * 64, 0xFF102030u);
+    gt::DesktopDuplicator capture;
+    std::string error;
+    gt::CapturedDesktop frame;
+    std::vector<uint32_t> texture;
+    const auto source = [&](IDXGIOutputDuplication** out) {
+        return gt::fake::Duplication::create(desktop, out);
+    };
+    if (!capture.initialize_for_test(device, context, source, error) ||
+        capture.poll(frame, error) != gt::CapturePollResult::Frame) {
+        check(false, "control: capture starts");
+        return;
+    }
+    desktop.pixels[0] = 1;
+    desktop.pixels[2000] = 2;
+    desktop.dirty.push_back(RECT{0, 0, 1, 1});
+    desktop.image_pending = true;
+    bool ok = capture.poll(frame, error) == gt::CapturePollResult::Frame &&
+              read_view(device, context, frame.texture.Get(), texture);
+    check(ok && texture[0] == 1 && texture[2000] != 2,
+          "control: an unreported change is visible to the comparison");
+    desktop.pixels[2001] = 3;
+    desktop.dirty.push_back(RECT{0, 0, 1, 1});
+    desktop.image_pending = true;
+    capture.set_full_copies(true);
+    ok = capture.poll(frame, error) == gt::CapturePollResult::Frame &&
+         read_view(device, context, frame.texture.Get(), texture);
+    check(ok && texture == desktop.pixels, "set_full_copies ignores the dirty rects");
+}
+
+// ------------------------------------------------------------------ renderer
+
+struct DesktopImage {
+    UINT width = 0;
+    UINT height = 0;
+    std::vector<uint32_t> pixels;
+    ComPtr<ID3D11ShaderResourceView> original;  // on each renderer's own device
+    ComPtr<ID3D11ShaderResourceView> reference;
+    ComPtr<ID3D11ShaderResourceView> current;
+    ComPtr<ID3D11ShaderResourceView> shipping;
+};
+
+ComPtr<ID3D11ShaderResourceView> upload(ID3D11Device* device, const DesktopImage& image) {
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = image.width;
+    desc.Height = image.height;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA data{image.pixels.data(), image.width * 4, 0};
+    ComPtr<ID3D11Texture2D> texture;
+    ComPtr<ID3D11ShaderResourceView> view;
+    if (SUCCEEDED(device->CreateTexture2D(&desc, &data, &texture))) {
+        device->CreateShaderResourceView(texture.Get(), nullptr, &view);
+    }
+    return view;
+}
+
+struct Difference {
+    int64_t any = 0;
+    int64_t large = 0;  // by more than 1/255
+    int largest = 0;
+
+    void add(const std::vector<uint32_t>& a, const std::vector<uint32_t>& b) {
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (a[i] == b[i]) continue;
+            int worst = 0;
+            for (int shift = 0; shift < 32; shift += 8) {
+                worst = (std::max)(worst, std::abs(static_cast<int>((a[i] >> shift) & 0xFF) -
+                                                   static_cast<int>((b[i] >> shift) & 0xFF)));
+            }
+            ++any;
+            large += worst > 1;
+            largest = (std::max)(largest, worst);
+        }
+    }
+    std::string text() const {
+        return std::to_string(any) + " pixels differ, " + std::to_string(large) +
+               " by more than 1/255 (largest " + std::to_string(largest) + ")";
+    }
+};
+
+// How far apart the two nearest screens are in the direction of a pixel,
+// relative to their distance. A pixel on a screen's outline counts both ways.
+double nearest_gap(const gt::Layout& layout, const gt::Quat& head, float fov, int px, int py,
+                   int width, int height) {
+    DirectX::XMFLOAT4X4 view;
+    DirectX::XMStoreFloat4x4(&view, gt::camera_view_matrix(head, gt::CameraSigns{}));
+    const double tan_x = std::tan(fov * 3.14159265358979 / 360.0);
+    const double tan_y = tan_x * height / width;
+    const double cx = ((px + 0.5) / width * 2.0 - 1.0) * tan_x;
+    const double cy = (1.0 - (py + 0.5) / height * 2.0) * tan_y;
+    // The view matrix is a pure rotation: its transpose turns the ray back.
+    const double x = cx * view._11 + cy * view._12 + view._13;
+    const double y = cx * view._21 + cy * view._22 + view._23;
+    const double z = cx * view._31 + cy * view._32 + view._33;
+    std::vector<double> hits;
+    for (const gt::ScreenLayout& s : layout.screens) {
+        const gt::ScreenPlane p = gt::screen_plane(gt::make_screen_quad(s));
+        const double along = p.x * x + p.y * y + p.z * z;
+        if (along <= 0.0) continue;
+        gt::ScreenLayout grown = s;  // include the outline pixels
+        grown.width_m *= 1.003f;
+        grown.height_m *= 1.003f;
+        if (quad_contains(gt::make_screen_quad(grown), x, y, z)) hits.push_back(p.distance / along);
+    }
+    std::sort(hits.begin(), hits.end());
+    return hits.size() < 2 ? 1.0 : (hits[1] - hits[0]) / hits[0];
+}
+
+// Four renderers get the same calls:
+//   original   the untouched draw path
+//   reference  the same without the vertex colour (a factor of exactly 1 that
+//              software rasterisers interpolate to 0.9999999)
+//   current    must equal the reference; a depth buffer stays bound (unused)
+//              so that both run through the same path of the D3D11 emulation
+//   shipping   as the engine uses it, without a depth buffer where possible
+struct RenderRig {
+    gt::legacy::Renderer original;
+    gt::legacy::Renderer reference;
+    gt::Renderer current;
+    gt::Renderer shipping;
+    gt::Layout layout;
+    int equally_near = 0;  // differing pixels where two screens tie for nearest
+    std::vector<DesktopImage> images;
+    std::vector<uint32_t> a;
+    std::vector<uint32_t> b;
+    std::vector<uint32_t> c;
+    std::vector<uint32_t> d;
+    int frames = 0;
+    int not_blank = 0;
+    Difference from_reference;
+    Difference from_original;
+    std::string error;
+
+    void add_image(Rng& rng, UINT width, UINT height) {
+        DesktopImage image;
+        image.width = width;
+        image.height = height;
+        image.pixels.resize(static_cast<size_t>(width) * height);
+        for (UINT y = 0; y < height; ++y) {
+            for (UINT x = 0; x < width; ++x) {
+                // Text-like strokes over noise: worst case for any sampling shift.
+                const uint32_t noise = rng();
+                const bool stroke = ((x / 3 + y / 5) % 4) == 0;
+                image.pixels[static_cast<size_t>(y) * width + x] =
+                    stroke ? 0xFF000000u : (noise | 0xFF000000u);
+            }
+        }
+        image.original = upload(original.device(), image);
+        image.reference = upload(reference.device(), image);
+        image.current = upload(current.device(), image);
+        image.shipping = upload(shipping.device(), image);
+        images.push_back(std::move(image));
+    }
+
+    bool set_layout(const gt::Layout& next,
+                    const std::vector<std::optional<size_t>>& sources = {}) {
+        layout = next;
+        return original.set_layout(next, error, sources) &&
+               reference.set_layout(next, error, sources) &&
+               current.set_layout(next, error, sources) &&
+               shipping.set_layout(next, error, sources);
+    }
+    bool set_texture(size_t screen, int image, gt::DesktopRotation rotation) {
+        const DesktopImage* chosen = image < 0 ? nullptr : &images[static_cast<size_t>(image)];
+        return original.set_screen_texture(screen, chosen ? chosen->original.Get() : nullptr, error,
+                                           rotation) &&
+               reference.set_screen_texture(screen, chosen ? chosen->reference.Get() : nullptr,
+                                            error, rotation) &&
+               current.set_screen_texture(screen, chosen ? chosen->current.Get() : nullptr, error,
+                                          rotation) &&
+               shipping.set_screen_texture(screen, chosen ? chosen->shipping.Get() : nullptr,
+                                           error, rotation);
+    }
+    bool set_cursor(size_t screen, const gt::CursorUpdate& u) {
+        gt::legacy::CursorUpdate old;
+        old.position_updated = u.position_updated;
+        old.visible = u.visible;
+        old.x = u.x;
+        old.y = u.y;
+        old.desktop_width = u.desktop_width;
+        old.desktop_height = u.desktop_height;
+        old.shape_updated = u.shape_updated;
+        old.mode = static_cast<gt::legacy::CursorShapeMode>(u.mode);
+        old.shape_width = u.shape_width;
+        old.shape_height = u.shape_height;
+        old.shape_pitch = u.shape_pitch;
+        old.shape_pixels = u.shape_pixels;
+        old.shape_bytes = u.shape_bytes;
+        return original.update_screen_cursor(screen, old, error) &&
+               reference.update_screen_cursor(screen, old, error) &&
+               current.update_screen_cursor(screen, u, error) &&
+               shipping.update_screen_cursor(screen, u, error);
+    }
+    void set_color(size_t screen, float r, float g, float b_value) {
+        original.set_screen_color(screen, r, g, b_value);
+        reference.set_screen_color(screen, r, g, b_value);
+        current.set_screen_color(screen, r, g, b_value);
+        shipping.set_screen_color(screen, r, g, b_value);
+    }
+
+    bool compare(const gt::Quat& head, float fov) {
+        original.render(head, fov, 0.0f);
+        reference.render(head, fov, 0.0f);
+        current.render(head, fov, 0.0f);
+        shipping.render(head, fov, 0.0f);
+        UINT width = 0;
+        UINT height = 0;
+        if (!read_texture(original.device(), original.context(), original.target(), a, width, height) ||
+            !read_texture(reference.device(), reference.context(), reference.target(), b, width,
+                          height) ||
+            !read_texture(current.device(), current.context(), current.target(), c, width,
+                          height) ||
+            !read_texture(shipping.device(), shipping.context(), shipping.target(), d, width,
+                          height)) {
+            return false;
+        }
+        ++frames;
+        int64_t lit = 0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            lit += a[i] != a[0];
+        }
+        if (current.uses_seams()) {
+            // Where two screens are equally near, the original's choice was
+            // depth-buffer rounding. Such pixels are counted, not compared.
+            // 2e-5 of the distance is 0.04 mm at 2 m, or the crossing line
+            // within about 1/25 pixel of the pixel's centre. Measured on
+            // Windows' software rasteriser (WARP): ties up to 1.06e-5.
+            for (size_t i = 0; i < b.size(); ++i) {
+                if (b[i] == c[i]) continue;
+                const double gap = nearest_gap(layout, head, fov, static_cast<int>(i % width),
+                                               static_cast<int>(i / width), static_cast<int>(width),
+                                               static_cast<int>(height));
+                if (gap < 2e-5) {
+                    ++equally_near;
+                    c[i] = b[i];
+                } else {
+                    std::printf("    frame %d pixel (%d,%d): nearest screens %.2e apart, "
+                                "reference %08X, current %08X\n",
+                                frames, static_cast<int>(i % width), static_cast<int>(i / width),
+                                gap, b[i], c[i]);
+                }
+            }
+        }
+        from_reference.add(b, c);
+        from_original.add(a, d);
+        not_blank += lit > 1000;
+        return true;
+    }
+};
+
+gt::Quat head_pose(float yaw_deg, float pitch_deg, float roll_deg) {
+    // Head frame: X right (nod), Y forward (tilt), Z up (turn).
+    const auto axis = [](float degrees, float x, float y, float z) {
+        const float half = degrees * 3.14159265f / 360.0f;
+        const float s = std::sin(half);
+        return gt::Quat{std::cos(half), x * s, y * s, z * s};
+    };
+    const auto multiply = [](const gt::Quat& p, const gt::Quat& q) {
+        return gt::Quat{p.w * q.w - p.x * q.x - p.y * q.y - p.z * q.z,
+                        p.w * q.x + p.x * q.w + p.y * q.z - p.z * q.y,
+                        p.w * q.y - p.x * q.z + p.y * q.w + p.z * q.x,
+                        p.w * q.z + p.x * q.y - p.y * q.x + p.z * q.w};
+    };
+    return multiply(axis(yaw_deg, 0, 0, 1),
+                    multiply(axis(pitch_deg, 1, 0, 0), axis(roll_deg, 0, 1, 0)));
+}
+
+struct CursorShape {
+    gt::CursorUpdate update;
+    std::vector<uint8_t> pixels;
+};
+
+CursorShape make_cursor(Rng& rng, gt::CursorShapeMode mode) {
+    CursorShape shape;
+    shape.update.shape_updated = true;
+    shape.update.mode = mode;
+    shape.update.shape_width = 32;
+    if (mode == gt::CursorShapeMode::Monochrome) {
+        shape.update.shape_height = 64;
+        shape.update.shape_pitch = 4;
+    } else {
+        shape.update.shape_height = 48;
+        shape.update.shape_pitch = 32 * 4;
+    }
+    shape.pixels.resize(static_cast<size_t>(shape.update.shape_pitch) * shape.update.shape_height);
+    for (uint8_t& b : shape.pixels) b = static_cast<uint8_t>(rng());
+    if (mode == gt::CursorShapeMode::MaskedColor) {
+        for (size_t i = 3; i < shape.pixels.size(); i += 4) shape.pixels[i] = (rng() & 1) ? 255 : 0;
+    }
+    return shape;
+}
+
+gt::ScreenLayout screen(const char* id, int index, float yaw, float pitch, float distance,
+                        float width, float height) {
+    gt::ScreenLayout s;
+    s.id = id;
+    s.vdd_index = index;
+    s.yaw_deg = yaw;
+    s.pitch_deg = pitch;
+    s.distance_m = distance;
+    s.width_m = width;
+    s.height_m = height;
+    s.portrait = height > width;
+    return s;
+}
+
+struct Scene {
+    const char* name;
+    gt::Layout layout;
+    char hiding;  // expected: '-' no overlap, 's' seams, 'd' depth buffer
+    std::vector<gt::DesktopRotation> rotation;  // per screen, default upright
+};
+
+std::vector<Scene> scenes() {
+    using R = gt::DesktopRotation;
+    std::vector<Scene> list;
+    const auto add = [&](const char* name, std::vector<gt::ScreenLayout> screens, char hiding,
+                         std::vector<R> rotation = {}) {
+        Scene s{name, gt::Layout{}, hiding, std::move(rotation)};
+        s.layout.screens = std::move(screens);
+        s.rotation.resize(s.layout.screens.size(), R::Identity);
+        list.push_back(std::move(s));
+    };
+    add("built-in default (1.6 m)", gt::default_layout().screens, '-');
+    add("shipped default (1.7 m, screens cross at the seams)",
+        {screen("left", 1, -45, 0, 2, 1.7f, 0.95625f), screen("centre", 2, 0, 0, 2, 1.7f, 0.95625f),
+         screen("right", 3, 45, 0, 2, 1.7f, 0.95625f)},
+        's');
+    add("four screens crossing deeply",
+        {screen("a", 1, -40, 0, 2, 1.7f, 0.95625f), screen("b", 2, 0, 0, 2, 1.7f, 0.95625f),
+         screen("c", 3, 40, 0, 2, 1.7f, 0.95625f), screen("d", 4, 80, 0, 2, 1.7f, 0.95625f)},
+        's', {R::Identity, R::Rotate180, R::Rotate180, R::Identity});
+    add("two rows crossing",
+        {screen("top", 1, 0, 26, 2, 1.7f, 0.95625f), screen("centre", 2, 0, 0, 2, 1.7f, 0.95625f)},
+        's');
+    add("portrait beside the centre",
+        {screen("left", 1, -36, 0, 2, 0.9f, 1.6f), screen("centre", 2, 0, 0, 2, 1.6f, 0.9f),
+         screen("right", 3, 36, 0, 2, 0.9f, 1.6f)},
+        '-', {R::Rotate90, R::Identity, R::Rotate270});
+    add("upside down", {screen("only", 1, 5, -4, 2, 1.6f, 0.9f)}, '-', {R::Rotate180});
+    add("overlapping at different distances",
+        {screen("far", 1, -8, 3, 3, 1.7f, 0.95f), screen("near", 2, 6, -4, 1.5f, 0.8f, 0.45f),
+         screen("middle", 3, 14, 6, 2, 1.2f, 0.7f)},
+        'd');
+    add("stacked",
+        {screen("centre", 1, 0, 0, 2, 1.6f, 0.9f), screen("top", 2, 0, 30, 2, 1.6f, 0.9f),
+         screen("side", 3, 47, 0, 2, 1.6f, 0.9f)},
+        '-');
+    return list;
+}
+
+void test_renderer() {
+    Rng rng(20);
+    RenderRig rig;
+    rig.reference.set_no_vertex_colour();
+    if (!rig.original.init_offscreen(1280, 720, rig.error) ||
+        !rig.reference.init_offscreen(1280, 720, rig.error) ||
+        !rig.current.init_offscreen(1280, 720, rig.error, true) ||
+        !rig.shipping.init_offscreen(1280, 720, rig.error)) {
+        check(false, "renderer: offscreen start: " + rig.error);
+        return;
+    }
+    rig.add_image(rng, 480, 270);
+    rig.add_image(rng, 480, 270);
+    rig.add_image(rng, 480, 270);
+    const gt::Quat poses[] = {head_pose(0, 0, 0),       head_pose(3.3f, -2.1f, 1.7f),
+                              head_pose(22.5f, 0, 0),   head_pose(-31, 8, -6),
+                              head_pose(-47, -3, 12),   head_pose(1, 24, 0),
+                              head_pose(120, 10, 30)};
+    CursorShape shapes[] = {make_cursor(rng, gt::CursorShapeMode::Color),
+                            make_cursor(rng, gt::CursorShapeMode::MaskedColor),
+                            make_cursor(rng, gt::CursorShapeMode::Monochrome)};
+    const auto cursor_at = [&](size_t s, const Scene& scene, CursorShape* shape, int x, int y) {
+        gt::CursorUpdate u;
+        if (shape != nullptr) {
+            u = shape->update;
+            u.shape_pixels = shape->pixels.data();
+            u.shape_bytes = shape->pixels.size();
+        }
+        const bool swapped = gt::desktop_rotation_swaps_axes(scene.rotation[s]);
+        u.position_updated = true;
+        u.visible = true;
+        u.desktop_width = swapped ? 270 : 480;
+        u.desktop_height = swapped ? 480 : 270;
+        u.x = x;
+        u.y = y;
+        return rig.set_cursor(s, u);
+    };
+    const auto report = [&](const std::string& name, bool ran) {
+        const int64_t pixels = static_cast<int64_t>(rig.frames) * 1280 * 720;
+        std::printf("  %s: %d frames of 1280x720\n    against the reference: %s; %d pixels where "
+                    "two screens are equally near\n    against the original:  %s\n",
+                    name.c_str(), rig.frames, rig.from_reference.text().c_str(), rig.equally_near,
+                    rig.from_original.text().c_str());
+        check(ran && rig.not_blank > 0 && rig.from_reference.any == 0,
+              "renderer: " + name + ": identical to the reference");
+        check(rig.equally_near < 10 * rig.frames,
+              "renderer: " + name + ": at most 10 equally-near seam pixels per frame");
+        // Rounding of a colour factor of 0.9999999 (up to 1/255), and single
+        // pixels where an emulation layer handles a missing depth buffer
+        // differently (seen on wined3d; D3D11 itself makes no difference).
+        check(rig.from_original.any * 100 < pixels && rig.from_original.large * 100000 < pixels,
+              "renderer: " + name + ": original within 1/255 except < 0.001% of the pixels");
+        rig.frames = rig.not_blank = rig.equally_near = 0;
+        rig.from_reference = rig.from_original = Difference{};
+    };
+
+    for (const Scene& scene : scenes()) {
+        bool ran = rig.set_layout(scene.layout);
+        const size_t count = scene.layout.screens.size();
+        const char hiding =
+            rig.shipping.uses_depth() ? 'd' : (rig.shipping.uses_seams() ? 's' : '-');
+        check(hiding == scene.hiding,
+              std::string("renderer: ") + scene.name + ": " +
+                  (hiding == 'd' ? "depth buffer" : hiding == 's' ? "seam planes" : "no overlap"));
+        for (const gt::Quat& pose : poses) ran = ran && rig.compare(pose, 46.0f);  // labels
+        for (size_t s = 0; s < count; ++s) {
+            ran = ran && rig.set_texture(s, static_cast<int>(s % 3), scene.rotation[s]);
+        }
+        for (const gt::Quat& pose : poses) ran = ran && rig.compare(pose, 46.0f);
+        // Cursors of all three kinds, one per screen, inside and across edges.
+        for (size_t s = 0; s < count; ++s) {
+            ran = ran && cursor_at(s, scene, &shapes[s % 3], 200, 120);
+        }
+        ran = ran && rig.compare(poses[0], 46.0f) && rig.compare(poses[2], 46.0f);
+        for (size_t s = 0; s < count; ++s) ran = ran && cursor_at(s, scene, nullptr, -12, 255);
+        for (const gt::Quat& pose : poses) ran = ran && rig.compare(pose, 46.0f);
+        for (size_t s = 0; s < count; ++s) {  // other shapes, dimming and tint
+            ran = ran && cursor_at(s, scene, &shapes[(s + 1) % 3], 140, 90);
+            rig.set_color(s, 0.35f + 0.2f * static_cast<float>(s), 0.31f, 0.2f);
+        }
+        for (const gt::Quat& pose : poses) ran = ran && rig.compare(pose, 46.0f);
+        report(scene.name, ran);
+    }
+
+    // Everything mixed: any order of updates the engine could send. This is
+    // what catches a stale cached constant, cursor batch or depth decision.
+    std::vector<Scene> all = scenes();
+    const Scene* scene = &all[0];
+    bool ran = rig.set_layout(scene->layout);
+    for (int step = 0; step < 250 && ran; ++step) {
+        const size_t count = scene->layout.screens.size();
+        const size_t s = static_cast<size_t>(pick(rng, 0, static_cast<int>(count) - 1));
+        switch (pick(rng, 0, 7)) {
+            case 0: {
+                scene = &all[static_cast<size_t>(pick(rng, 0, static_cast<int>(all.size()) - 1))];
+                std::vector<std::optional<size_t>> sources;
+                if (chance(rng, 70)) {
+                    std::vector<size_t> order(count);
+                    for (size_t i = 0; i < count; ++i) order[i] = i;
+                    for (size_t i = count; i > 1; --i) {
+                        std::swap(order[i - 1],
+                                  order[static_cast<size_t>(pick(rng, 0, static_cast<int>(i) - 1))]);
+                    }
+                    for (size_t i = 0; i < scene->layout.screens.size(); ++i) {
+                        sources.push_back(i < count && chance(rng, 80) ? std::optional<size_t>(order[i])
+                                                                       : std::nullopt);
+                    }
+                }
+                ran = rig.set_layout(scene->layout, sources);
+                break;
+            }
+            case 1: ran = rig.set_texture(s, -1, gt::DesktopRotation::Identity); break;
+            case 2:
+            case 3:
+                ran = rig.set_texture(s, pick(rng, 0, 2),
+                                      static_cast<gt::DesktopRotation>(pick(rng, 0, 3)));
+                break;
+            case 4: ran = cursor_at(s, *scene, &shapes[pick(rng, 0, 2)], pick(rng, -40, 480),
+                                    pick(rng, -40, 270));
+                break;
+            case 5: ran = cursor_at(s, *scene, nullptr, pick(rng, -40, 480), pick(rng, -40, 270)); break;
+            case 6: {
+                gt::CursorUpdate hide;
+                hide.position_updated = true;
+                hide.desktop_width = 480;
+                hide.desktop_height = 270;
+                ran = rig.set_cursor(s, hide);
+                break;
+            }
+            default:
+                rig.set_color(s, static_cast<float>(pick(rng, 0, 100)) / 100.0f,
+                              static_cast<float>(pick(rng, 0, 100)) / 100.0f, 1.0f);
+                break;
+        }
+        const gt::Quat pose =
+            head_pose(static_cast<float>(pick(rng, -600, 600)) / 10.0f,
+                      static_cast<float>(pick(rng, -300, 300)) / 10.0f,
+                      static_cast<float>(pick(rng, -200, 200)) / 10.0f);
+        ran = ran && rig.compare(pose, static_cast<float>(pick(rng, 30, 100)));
+    }
+    if (!ran) std::printf("  stopped: %s\n", rig.error.c_str());
+    report("250 random updates", ran);
+    rig.original.shutdown();
+    rig.reference.shutdown();
+    rig.current.shutdown();
+    rig.shipping.shutdown();
+}
+
+}  // namespace
+
+int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    test_copy_plan();
+    test_overlap();
+
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    D3D_FEATURE_LEVEL level{};
+    for (const D3D_DRIVER_TYPE type : {D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP}) {
+        if (SUCCEEDED(D3D11CreateDevice(nullptr, type, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                        nullptr, 0, D3D11_SDK_VERSION, &device, &level, &context))) {
+            break;
+        }
+    }
+    if (!device) {
+        std::printf("gpu_selftest: SKIPPED the capture and renderer checks: this machine cannot "
+                    "create any D3D11 device (hardware or WARP)\n");
+        return g_failures == 0 ? 0 : 1;
+    }
+    test_capture(device.Get(), context.Get(), false);
+    test_capture(device.Get(), context.Get(), true);
+    test_capture_control(device.Get(), context.Get());
+    test_renderer();
+    std::printf("gpu_selftest: %s (%d failures)\n", g_failures == 0 ? "PASS" : "FAIL", g_failures);
+    return g_failures == 0 ? 0 : 1;
+}

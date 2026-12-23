@@ -68,6 +68,19 @@ jobs:
           build\shell_bench.exe
           build\ui_snapshot.exe --bench 40 --bench-size 2880x1760@168 --only 1280x800
 
+      - name: Capture and draw benchmark, original then current (informational)
+        if: always()
+        continue-on-error: true
+        shell: cmd
+        run: |
+          build\perf_bench.exe --legacy --frames 120
+          build\perf_bench.exe --frames 120
+
+      - name: Pixel comparison report
+        if: always()
+        shell: bash
+        run: build/gpu_selftest.exe || true
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:

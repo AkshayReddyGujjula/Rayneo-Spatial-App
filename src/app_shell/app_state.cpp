@@ -117,6 +117,11 @@ bool start_engine(AppState& state, LaunchMode mode, std::wstring& error) {
         error = L"the engine is already running";
         return false;
     }
+    if (state.exact_refresh.working) {
+        // The helper may be restarting the virtual-display driver right now.
+        error = L"the display driver is being set up; try again in a moment";
+        return false;
+    }
     if (state.engine.adopt_if_running()) {
         state.starting = false;
         state.clear_banner();

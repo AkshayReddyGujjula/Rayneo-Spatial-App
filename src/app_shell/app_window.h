@@ -121,11 +121,17 @@ private:
     static INT_PTR CALLBACK preset_name_dlg_proc(HWND dlg, UINT message, WPARAM wparam,
                                                  LPARAM lparam);
 
+    void start_exact_refresh_helper(bool enable);
+    void poll_exact_refresh_helper();
+    void read_exact_refresh_registration();
+
     AppState state_;
     FontSet fonts_;
     TrayIcon tray_;
     CalibrationRunner calibration_;
     CalGuideWindow cal_guide_window_;
+    HANDLE refresh_helper_ = nullptr;  // the elevated one-shot helper, while it runs
+    bool refresh_helper_enables_ = false;
     std::vector<Hotspot> hotspots_;
     RetainedFrame frame_;  // what back_bitmap_ shows; repaints only changes
     HWND hwnd_ = nullptr;

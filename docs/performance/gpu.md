@@ -1,0 +1,81 @@
+# Capture and drawing
+
+## What changed
+
+| Part | Before | Now |
+|---|---|---|
+| Desktop capture | every new image copied the whole desktop (8.3 MB) | only the changed and moved rectangles; a full copy when they cover 75% or more, or when anything is uncertain |
+| Hidden parts of screens | depth buffer and depth test, always | no depth buffer when screens do not overlap; a plane test at the seam when neighbours cross (the shipped 1.7 m default); depth buffer only for real overlaps |
+| Draw calls | every screen, every frame | screens outside the view are skipped |
+| Constants and cursor geometry | rewritten every frame | uploaded when they change |
+| Upright screens | rotation maths and vertex colour for every pixel | neither |
+| Shader compiler DLL | loaded for the whole session | loaded while compiling at start, then freed |
+
+A full capture copy is made after every (re)start of the duplication, a lost update, a change of
+protected-content masking, or missing or malformed rectangle data.
+
+## Measured
+
+`perf_bench` and `perf_bench --legacy`: three 1920x1080 desktops, 1920x1080 output, the shipped
+layout, 150 frames, median of three alternating runs. Cloud Linux machine, Wine, software
+rasteriser. No GPU was available.
+
+| Scenario | MB copied per frame | CPU ms per frame, whole process | Frame time, ms |
+|---|---:|---:|---:|
+| Idle desktop | 0 -> 0 | 37.9 -> 26.3 | 11.0 -> 7.6 |
+| Typing | 1.106 -> 0.0005 | 40.1 -> 26.7 | 11.6 -> 7.9 |
+| Mouse moving | 0 -> 0 | 36.4 -> 29.8 | 10.6 -> 8.7 |
+| Scrolling a window | 4.147 -> 1.946 | 40.4 -> 29.4 | 11.7 -> 8.8 |
+| Video on the centre screen | 4.147 -> 4.147 | 40.2 -> 30.2 | 11.6 -> 8.8 |
+| Video on all three | 12.442 -> 12.442 | 44.3 -> 33.3 | 12.6 -> 9.8 |
+
+- **Bytes copied** depend only on the workload and carry over to real hardware for the same rectangles.
+- **The times do not carry over.** Here the CPU also does the GPU's work. They show less work per
+  frame, not what the laptop will save. Single runs varied by up to about 30%.
+- Our own drawing code takes about 0.01-0.03 ms per frame before and after (driver work excluded).
+- **Memory: no measurable change here** (about 274 MB private in both). Wine's shader compiler is not
+  Microsoft's, so this says nothing about unloading the real one. Without a depth buffer,
+  1920x1080x4 = 8.3 MB of graphics memory is not allocated (calculated).
+
+## Is the picture the same?
+
+`gpu_selftest` runs the frozen original code (`src/tools/legacy`) next to the new code.
+
+- Capture: 2500 random polls with moves, access loss and failures. Every texture equals the desktop
+  and the original's texture byte for byte.
+- Drawing: 8 layouts and 250 random updates. Compared with the original minus its vertex colour, and
+  with a depth buffer bound in both, **0 pixels differ**, apart from the seam pixels below.
+- Seam pixels: where two crossing screens are equally near, the original's choice was depth-buffer
+  rounding. 26 such pixels over 30 frames of 1280x720 in the shipped layout. They are counted, not
+  compared.
+- Compared with the untouched original there are small differences: usually 1/255 (the vertex colour
+  interpolates to 0.9999999 instead of 1), plus 61 larger ones in 30 frames of the shipped layout.
+  The larger ones appear only when no depth buffer is bound. This is attributed to the emulation
+  layer, and is **not yet confirmed on real Direct3D**.
+- Removing the seam test makes the suite fail.
+
+## Left out
+
+- **Holding a frame until the next poll.** Microsoft recommends it, but this app polls without
+  waiting, and a slowly polled screen might then miss every other update. The code is there
+  (`set_hold_frames`), off. `capture_smoketest` prints the comparison on real Windows; decide from that.
+- **Setting pipeline state only once.** All our per-frame code is about 0.01-0.03 ms, so there is
+  almost nothing to gain, and a missed state would be a visible bug.
+- **Comparing frames in the GDI fallback.** It needs another 8.3 MB per screen and the screen read
+  still has to happen.
+- **Label textures** stay: they are what is shown while a screen has no capture.
+
+## Still to check
+
+- Windows build with the Microsoft compiler, and the CI output of `gpu_selftest`, `perf_bench` and
+  `capture_smoketest` (it compares partial copies of a real desktop with full ones).
+- With the glasses: the seams between the screens while turning the head, scrolling and dragging
+  windows (no stale patches), the cursor crossing a seam, a portrait screen, protected video.
+- GPU and power use on the laptop, before and after.
+
+## If a screen ever shows a stale patch
+
+Set the environment variable `RAYNEO_FULL_CAPTURE_COPIES=1` before starting `RayNeo Spatial.exe`
+(the engine inherits it). Every new desktop image is then copied whole, as before this change, and
+`logs/engine.log` says so per screen. If the patch disappears, the display driver reported incomplete
+changed areas; if it stays, the cause is elsewhere.

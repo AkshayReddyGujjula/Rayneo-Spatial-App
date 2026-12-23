@@ -90,6 +90,13 @@ inline constexpr const char* kEngineArgMagTrackHardIron = "--mag-track-hard-iron
 // Windows display scale % on the virtual displays while the workspace runs
 // (restored on exit). Absent or 0 = Windows is left alone.
 inline constexpr const char* kEngineArgDisplayScale = "--display-scale";
+// Target refresh rate of the glasses and the virtual displays for the session
+// (engine default 120). Accepts whole numbers in the range below.
+inline constexpr const char* kEngineArgRefreshHz = "--refresh-hz";
+inline constexpr int kEngineRefreshHzMin = 30;
+inline constexpr int kEngineRefreshHzMax = 240;
+// Strict: "120hz", "" or an out-of-range value is refused, not read as 0.
+bool parse_engine_refresh_hz(const char* text, int& hz);
 
 // Status-file keys and values (one "key=value" per line, LF terminated).
 inline constexpr const char* kStatusKeyState = "state";

@@ -17,6 +17,12 @@ Controller process, window maximised (1920x1054 client), Home page, 60 s per sta
 | Hidden, no engine | 110 | 20 | 45.8 | 33.1 |
 | Hidden, engine running (stand-in) | 60 | 30 | 45.7 | 33.2 |
 
+The table was measured before the refresh-rate setting was merged. With it merged the CPU figures hold
+(shown with the stand-in engine 200-250 ms, hidden 0-30 ms), but private memory is about 6 MiB higher in
+every state: 46.9 MiB shown and 39.2 MiB hidden. A separate build of each side shows the increase comes with
+the refresh-rate build; it is heap memory and its cause was not traced. So the merged app saves about
+7 MiB while hidden and nothing while shown.
+
 The back buffer freed while hidden is width x height x 4 bytes: 7.7 MiB here, 19.3 MiB at 2880x1760
 (calculated).
 
@@ -67,9 +73,10 @@ Log volume, unchanged: `imu_raw.csv` about 86 bytes x 476 Hz = 147 MB per hour (
 
 ## How sameness was checked
 
-- Retained frames: 1268 frames over all 69 page shots, each compared with a full repaint byte for byte.
+- Retained frames: 1321 frames over all page shots (merged build), each compared with a full repaint byte for byte.
   Shrinking the recorded bounds on purpose makes the check fail.
-- The 69 snapshot PNGs have the same hashes as before.
+- The 69 snapshot PNGs had the same hashes as before; after merging the refresh-rate setting only the four
+  that show the Settings page differ.
 - Raw-log text: 4.5 million values equal to printf; a one-million-row log equal in every column except the
   host clock.
 - Pose: `pose_selftest`, `pose_scenarios` and `mag_heading_selftest` print the same text; the hashes of the

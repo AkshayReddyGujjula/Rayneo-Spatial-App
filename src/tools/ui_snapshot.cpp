@@ -1034,6 +1034,27 @@ std::vector<Shot> shots() {
                                      gt::Severity::Warning);
                     }});
     list.push_back({"settings-1280x800-light", 1280, 800, 96, false, page(AppPage::Settings, true, false)});
+    // Refresh rate card: mode on, off with 60 Hz chosen, restart pending.
+    list.push_back({"settings-refresh-on-1280x800", 1280, 800, 96, true, [](AppState& s) {
+                        base_state(s, true);
+                        s.page = AppPage::Settings;
+                        s.exact_refresh.registered = true;
+                        s.exact_refresh.ours = true;
+                    }});
+    list.push_back({"settings-refresh-off-1920x1080-150-light", 1920, 1080, 144, false, [](AppState& s) {
+                        base_state(s, true);
+                        s.page = AppPage::Settings;
+                        s.config.engine.refresh_hz = 60;
+                    }});
+    list.push_back({"settings-refresh-restart-820x640", 820, 640, 96, true, [](AppState& s) {
+                        base_state(s, true);
+                        s.page = AppPage::Settings;
+                        s.exact_refresh.registered = true;
+                        s.exact_refresh.ours = true;
+                        s.exact_refresh.restart_needed = true;
+                        s.scroll[gt::kScrollPage].offset = 150;
+                        s.scroll[gt::kScrollPage].max_offset = 150;
+                    }});
     list.push_back({"settings-focus-1280x800", 1280, 800, 96, true, [](AppState& s) {
                         base_state(s, true);
                         s.page = AppPage::Settings;
