@@ -292,6 +292,7 @@ ignored within version 1, while an unsupported version is rejected explicitly.
 | `engine_options.predict_ms` | int 0..100 (default 35; UI offers 0/20/35/50) | `--predict-ms`: turn prediction horizon, 0 = off; applies at the next engine start. An old `motion_prediction` key is ignored |
 | `engine_options.mag_track_hard_iron` | bool (default false) | `--mag-track-hard-iron`: experimental earbud magnet compensation; applies at the next engine start |
 | `engine_options.refresh_hz` | `120` (default) or `60`; anything else loads as 120 | `--refresh-hz`: target rate of the glasses and the virtual screens; applies at the next engine start |
+| `view_comfort.rest_on_table` | `true` (default) or `false` | `--rest off`: no rest while the glasses lie on a table ([rest.md](performance/rest.md)); applies live |
 
 The controller writes this file at runtime (window placement, last mode, last engine error), so a
 dirty working tree after running the app is expected.
