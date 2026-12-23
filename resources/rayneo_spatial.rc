@@ -9,6 +9,8 @@
 
 #include <winver.h>
 
+#include "app_shell/app_version.h"
+
 #define IDI_APP_ICON 101
 
 1 24 "app.manifest"
@@ -16,8 +18,8 @@
 IDI_APP_ICON ICON "app.ico"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 1,0,0,0
- PRODUCTVERSION 1,0,0,0
+ FILEVERSION RAYNEO_VERSION_MAJOR,RAYNEO_VERSION_MINOR,RAYNEO_VERSION_PATCH,0
+ PRODUCTVERSION RAYNEO_VERSION_MAJOR,RAYNEO_VERSION_MINOR,RAYNEO_VERSION_PATCH,0
  FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
  FILEFLAGS 0
  FILEOS VOS_NT_WINDOWS32
@@ -30,12 +32,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "RayNeo Spatial"
             VALUE "FileDescription", "RayNeo Spatial controller for the RayNeo GT"
-            VALUE "FileVersion", "1.0.0.0"
+            VALUE "FileVersion", RAYNEO_VERSION_TEXT
             VALUE "InternalName", "RayNeo Spatial"
             VALUE "LegalCopyright", "See docs/THIRD_PARTY_NOTICES.md"
             VALUE "OriginalFilename", "RayNeo Spatial.exe"
             VALUE "ProductName", "RayNeo Spatial"
-            VALUE "ProductVersion", "1.0.0.0"
+            VALUE "ProductVersion", RAYNEO_VERSION_TEXT
         END
     END
     BLOCK "VarFileInfo"

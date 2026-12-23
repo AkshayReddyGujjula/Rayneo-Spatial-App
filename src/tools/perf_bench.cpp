@@ -3,7 +3,7 @@
 // and Renderer into an offscreen 1920x1080 target, with a fixed synthetic
 // workload. --legacy runs the frozen original code on the same workload.
 //
-//   perf_bench [--legacy] [--frames N] [--json FILE]
+//   perf_bench [--legacy] [--sharp N] [--frames N] [--only SCENARIO] [--json FILE]
 //
 // Every scenario prints a readable line and one "@@bench {json}" line. Frames
 // run back to back, each one finished on the GPU before the next. On a software
@@ -171,11 +171,22 @@ public:
             read(context, begin_.Get(), &from, sizeof(from)) &&
             read(context, end_.Get(), &to, sizeof(to)) && !disjoint.Disjoint && to > from &&
             disjoint.Frequency != 0) {
-            total_ms_ += static_cast<double>(to - from) * 1000.0 / static_cast<double>(disjoint.Frequency);
-            ++count_;
+            ms_.push_back(static_cast<double>(to - from) * 1000.0 / static_cast<double>(disjoint.Frequency));
         }
     }
-    double mean_ms() const { return count_ == 0 ? -1.0 : total_ms_ / count_; }
+    // The mean moves with whatever else uses the graphics chip; the median and
+    // the fastest frame hardly do, so compare builds by those.
+    double mean_ms() const {
+        if (ms_.empty()) return -1.0;
+        double total = 0.0;
+        for (const double ms : ms_) total += ms;
+        return total / static_cast<double>(ms_.size());
+    }
+    double quantile_ms(double q) {
+        if (ms_.empty()) return -1.0;
+        std::sort(ms_.begin(), ms_.end());
+        return ms_[static_cast<size_t>(q * static_cast<double>(ms_.size() - 1))];
+    }
 
 private:
     bool usable() const { return disjoint_ && begin_ && end_; }
@@ -193,18 +204,19 @@ private:
     ComPtr<ID3D11Query> disjoint_;
     ComPtr<ID3D11Query> begin_;
     ComPtr<ID3D11Query> end_;
-    double total_ms_ = 0.0;
-    int count_ = 0;
+    std::vector<double> ms_;
 };
 
 template <typename Impl>
-int run(int frames, std::FILE* json) {
+int run(int frames, std::FILE* json, int sharp, const std::string& only) {
     typename Impl::Renderer renderer;
     std::string error;
+    const double init_from = now_ms();
     if (!renderer.init_offscreen(kWidth, kHeight, error)) {
         std::printf("perf_bench: no usable D3D11 device: %s\n", error.c_str());
         return 1;
     }
+    std::printf("perf_bench: renderer ready after %.1f ms\n", now_ms() - init_from);
     ID3D11Device* device = renderer.device();
     ID3D11DeviceContext* context = renderer.context();
 
@@ -253,6 +265,11 @@ int run(int frames, std::FILE* json) {
         s.height_m = 0.95625f;
     }
     const std::vector<std::optional<size_t>> keep{0, 1, 2};
+    if constexpr (std::is_same_v<Impl, Current>) {
+        renderer.set_sharp_text(sharp >= 0, sharp);
+    } else {
+        (void)sharp;
+    }
 
     uint64_t images = 0;
     const auto frame_work = [&](int frame) {
@@ -299,14 +316,15 @@ int run(int frames, std::FILE* json) {
     };
 
     std::printf("perf_bench %s: %d frames of %ux%u per scenario\n", Impl::kName, frames, kWidth, kHeight);
-    std::printf("  %-22s %12s %12s %12s %10s %12s\n", "scenario", "MB copied/f", "submit ms/f",
-                "process ms/f", "frame ms", "gpu ms/f");
+    std::printf("  %-22s %12s %12s %12s %10s %12s %10s %8s\n", "scenario", "MB copied/f",
+                "submit ms/f", "process ms/f", "frame ms", "gpu ms/f", "median", "min");
     const auto emit = [&](const std::string& line) {
         std::printf("@@bench %s\n", line.c_str());
         if (json != nullptr) std::fprintf(json, "%s\n", line.c_str());
     };
     char line[512];
     for (const Scenario& scenario : make_scenarios()) {
+        if (!only.empty() && only != scenario.name) continue;
         if (!renderer.set_layout(scenario.separate_screens ? separate : shipped, error, keep)) {
             std::printf("perf_bench: set_layout failed: %s\n", error.c_str());
             return 1;
@@ -334,14 +352,16 @@ int run(int frames, std::FILE* json) {
         const double wall = (now_ms() - start) / frames;
         const double cpu = (process_cpu_ms() - cpu_before) / frames;
         const double bytes = static_cast<double>(copied() - copied_before) / frames;
-        std::printf("  %-22s %12.3f %12.4f %12.3f %10.3f %12.3f\n", scenario.name, bytes / 1e6,
-                    submit / frames, cpu, wall, timer.mean_ms());
+        std::printf("  %-22s %12.3f %12.4f %12.3f %10.3f %12.3f %10.3f %8.3f\n", scenario.name,
+                    bytes / 1e6, submit / frames, cpu, wall, timer.mean_ms(),
+                    timer.quantile_ms(0.5), timer.quantile_ms(0.0));
         std::snprintf(line, sizeof(line),
                       "{\"impl\":\"%s\",\"scenario\":\"%s\",\"frames\":%d,\"bytes_copied_per_frame\":%.0f,"
                       "\"render_thread_ms_per_frame\":%.5f,\"process_cpu_ms_per_frame\":%.4f,"
-                      "\"frame_ms\":%.4f,\"gpu_ms_per_frame\":%.4f}",
+                      "\"frame_ms\":%.4f,\"gpu_ms_per_frame\":%.4f,\"gpu_ms_median\":%.4f,"
+                      "\"gpu_ms_min\":%.4f}",
                       Impl::kName, scenario.name, frames, bytes, submit / frames, cpu, wall,
-                      timer.mean_ms());
+                      timer.mean_ms(), timer.quantile_ms(0.5), timer.quantile_ms(0.0));
         emit(line);
     }
 
@@ -372,20 +392,28 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool legacy = false;
     int frames = 240;
+    int sharp = -1;
+    std::string only;
     std::FILE* json = nullptr;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--legacy") == 0) {
             legacy = true;
         } else if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
             frames = (std::max)(1, std::atoi(argv[++i]));
+        } else if (std::strcmp(argv[i], "--sharp") == 0 && i + 1 < argc) {
+            sharp = std::atoi(argv[++i]);  // strength of the sharper filter
+        } else if (std::strcmp(argv[i], "--only") == 0 && i + 1 < argc) {
+            only = argv[++i];
         } else if (std::strcmp(argv[i], "--json") == 0 && i + 1 < argc && json == nullptr) {
             if (fopen_s(&json, argv[++i], "w") != 0) json = nullptr;
         } else {
-            std::printf("usage: perf_bench [--legacy] [--frames N] [--json FILE]\n");
+            std::printf("usage: perf_bench [--legacy] [--sharp 0..100] [--frames N] [--only SCENARIO] "
+                        "[--json FILE]\n");
             return 2;
         }
     }
-    const int result = legacy ? run<Legacy>(frames, json) : run<Current>(frames, json);
+    const int result = legacy ? run<Legacy>(frames, json, sharp, only)
+                              : run<Current>(frames, json, sharp, only);
     if (json != nullptr) std::fclose(json);
     return result;
 }

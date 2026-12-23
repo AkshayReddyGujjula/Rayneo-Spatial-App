@@ -73,6 +73,7 @@ bool bootstrap(gt::AppState& state, std::string& fatal_error) {
     }
     gt::refresh_layout_presets(state);
     gt::run_expensive_diagnostics(state);
+    gt::file_unfinished_session_logs(state);
     // Archive what a previous run could not finish (crash, power cut).
     const std::filesystem::path archive_dir = gt::session_archive_dir(state.paths.log_dir);
     if (gt::has_pending_session_logs(archive_dir)) {

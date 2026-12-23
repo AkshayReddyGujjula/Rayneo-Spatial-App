@@ -314,7 +314,15 @@ struct ArrangementRepairOps {
     std::function<bool(std::string&)> reposition;   // planned slots, centre as primary
     std::function<bool(std::string&)> redetach;     // the laptop panel, when it is back
     std::function<void()> stop_rate_requests;       // before the last attempt
+    // Optional: sleeps. While Windows is still rearranging, a virtual display
+    // can be off and list no modes for seconds, which looks as if it were gone.
+    // With both set the attempts together ask for up to kReattachPatienceMs, on
+    // the clock, because asking takes time too. A normal start takes about 13 s
+    // and the controller gives up after 30.
+    std::function<void(int ms)> pause;
+    std::function<double()> now_ms;
 };
+inline constexpr int kReattachPatienceMs = 6000;
 enum class ArrangementResult { Held, Repaired, Failed };
 ArrangementResult hold_workspace_arrangement(const ArrangementRepairOps& ops, int attempts,
                                              std::string& error);
@@ -350,6 +358,18 @@ bool wait_for_added_virtual_displays(const AddedDisplayWaitOps& ops, int timeout
 // Used to verify a detach or a re-attach actually landed; an unknown name
 // reports false.
 bool is_display_attached(const std::wstring& device_name);
+
+// Windows can refuse to detach the laptop panel while it is still applying an
+// earlier display change (code 87, about one start in ten on the laptop).
+// `once` reads the arrangement afresh and tries; four tries within 1.75 s.
+enum class DetachTry {
+    Detached,
+    Gone,     // the panel is not part of the desktop
+    Refused,  // may work a moment later
+    Failed,
+};
+bool detach_with_retries(const std::function<DetachTry(std::string&)>& once,
+                         const std::function<void(int)>& sleep_ms, std::string& error);
 // Finds a physically-connected but detached (Windows "Disconnect this
 // display") glasses display by its monitor identity: detached adapters keep
 // their EDID, so the glasses are identifiable even though no active monitor
@@ -456,6 +476,10 @@ bool restore_pinned_layout(const std::vector<DisplayModeSnapshot>& snapshots, Vd
 // Live (GDI name, monitor id) pairs for every display device Windows
 // enumerates, attached or not (a detached display keeps both).
 std::vector<std::pair<std::wstring, std::wstring>> live_device_identities();
+// The active displays as text: name, place, refresh rate. It differs when a
+// display comes, goes, moves, is renamed or changes its rate. Much cheaper than
+// live_device_identities(); see app/display_check.h.
+std::wstring active_display_signature();
 // Resolves a snapshot to its live GDI name by stable monitor id (pure,
 // unit-tested): the first id match wins (attached entries sort first);
 // empty or unmatched ids fall back to the snapshot name.

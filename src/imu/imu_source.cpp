@@ -10,6 +10,7 @@
 
 #include <hidapi.h>
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <cstdio>
@@ -99,6 +100,13 @@ void ImuSource::set_status(const std::string& text) {
     status_ = text;
 }
 
+void ImuSource::publish_table(bool on_table) {
+    const bool before = on_table_.exchange(on_table, std::memory_order_relaxed);
+    if (before && !on_table && picked_up_) {
+        picked_up_();
+    }
+}
+
 void ImuSource::run() {
     if (hid_init() != 0) {
         set_status("hidapi initialization failed");
@@ -115,6 +123,7 @@ void ImuSource::run() {
         // waiting on the glasses, not on the estimator.
         start_phase_.store(static_cast<int>(ImuStartPhase::connecting), std::memory_order_relaxed);
         start_progress_.store(0.0f, std::memory_order_relaxed);
+        publish_table(false);
         GtHidDevice device;
         if (!device.open_first()) {
             set_status("waiting for RayNeo device");
@@ -125,7 +134,10 @@ void ImuSource::run() {
 
         device.send_command_verified(kCmdStreamOff, 300, nullptr);
         uint8_t drain[64];
-        while (device.read_report(drain, sizeof(drain), 10) > 0) {
+        // Bounded: a broken sensor may go on sending after "stop".
+        const auto drain_until = SteadyClock::now() + std::chrono::milliseconds(500);
+        while (running_.load() && SteadyClock::now() < drain_until &&
+               device.read_report(drain, sizeof(drain), 10) > 0) {
         }
         std::string ack_error;
         if (!device.send_command_verified(kCmdStreamOn, 500, &ack_error)) {
@@ -136,6 +148,7 @@ void ImuSource::run() {
         }
 
         set_status("streaming, calibrating");
+        TableDetector table;  // reads the samples only; never touches the pose
         PoseEstimator estimator;
         PoseEstimator::Config estimator_config;
         estimator_config.sensor_to_head = sensor_to_head_;
@@ -147,29 +160,50 @@ void ImuSource::run() {
         sample_rate_hz_.store(0.0, std::memory_order_relaxed);
 
         std::FILE* raw_log = nullptr;
-        if (!raw_log_path_.empty()) {
+        // Opened with the first sample that is used: a start that fails before
+        // must not empty the recording of an earlier session.
+        const auto open_raw_log = [&] {
+            if (!raw_log_path_.empty()) {
 #ifdef _WIN32
-            if (_wfopen_s(&raw_log, path_from_utf8(raw_log_path_).c_str(),
-                          raw_log_opened ? L"ab" : L"wb") != 0) {
-                raw_log = nullptr;
-            }
+                if (_wfopen_s(&raw_log, path_from_utf8(raw_log_path_).c_str(),
+                              raw_log_opened ? L"ab" : L"wb") != 0) {
+                    raw_log = nullptr;
+                }
 #else
-            raw_log = std::fopen(raw_log_path_.c_str(), raw_log_opened ? "ab" : "wb");
+                raw_log = std::fopen(raw_log_path_.c_str(), raw_log_opened ? "ab" : "wb");
 #endif
-            if (raw_log) {
-                std::setvbuf(raw_log, nullptr, _IOFBF, kRawLogBufferBytes);
+                if (raw_log) {
+                    std::setvbuf(raw_log, nullptr, _IOFBF, kRawLogBufferBytes);
+                }
+                if (raw_log && !raw_log_opened) {
+                    raw_log_opened = true;
+                    std::fputs(kRawLogHeader, raw_log);
+                }
             }
-            if (raw_log && !raw_log_opened) {
-                raw_log_opened = true;
-                std::fputs(kRawLogHeader, raw_log);
-            }
-        }
+        };
         const auto raw_log_epoch = SteadyClock::now();
 
         auto rate_window_start = SteadyClock::now();
         int rate_window_samples = 0;
         const char* last_phase = nullptr;
         auto last_imu_time = SteadyClock::now();
+        // When the sensor last measured something new: a valid report with a
+        // later time stamp. Measured on the PC's clock, because everything that
+        // counts sensor time stands still with a sensor that has stopped.
+        auto last_new_sample = last_imu_time;
+        bool have_sample_tick = false;
+        uint32_t sample_tick = 0;
+
+        // hold_startup(): warm-up served before the estimator got its first sample.
+        const float full_warmup_s = estimator_config.warmup_s;
+        float served_s = 0.0f;
+        uint32_t held_tick = 0;
+        bool was_held = false;
+        bool started = false;
+        const auto warmup_progress = [&](float estimator_progress) {
+            return (std::min(served_s, full_warmup_s - estimator_config.warmup_s) +
+                    estimator_progress * estimator_config.warmup_s) / full_warmup_s;
+        };
 
         while (running_.load()) {
             if (recenter_request_.exchange(false)) {
@@ -187,19 +221,32 @@ void ImuSource::run() {
                 has_pose_.store(false, std::memory_order_release);
                 break;
             }
-            if (n == 0) {
-                if (SteadyClock::now() - last_imu_time > std::chrono::seconds(2)) {
-                    set_status("IMU stream timed out, reconnecting");
-                    has_pose_.store(false, std::memory_order_release);
-                    break;
-                }
+            const Report r = n > 0 ? decode_report(buffer, static_cast<size_t>(n)) : Report{};
+            // The same time stamp again is no new measurement: fusing it would
+            // go on turning the view. (No repeat in 14 million recorded samples.)
+            const bool measured = n > 0 && r.kind == ReportKind::Imu &&
+                                  (!have_sample_tick || r.imu.tick_100us != sample_tick);
+            const auto now = SteadyClock::now();
+            if (measured) {
+                last_new_sample = now;
+                have_sample_tick = true;
+                sample_tick = r.imu.tick_100us;
+            }
+            if (now - last_new_sample > std::chrono::seconds(2)) {
+                set_status("IMU stream timed out, reconnecting");
+                has_pose_.store(false, std::memory_order_release);
+                break;
+            }
+            if (on_table() && now - last_new_sample > std::chrono::milliseconds(500)) {
+                // Nobody knows whether the glasses still lie there, and a
+                // stopped sensor would never notice them being picked up.
+                table.reset();
+                publish_table(false);
+            }
+            if (!measured) {
                 continue;
             }
-            const Report r = decode_report(buffer, static_cast<size_t>(n));
-            if (r.kind != ReportKind::Imu) {
-                continue;
-            }
-            last_imu_time = SteadyClock::now();
+            last_imu_time = now;
 
             // Stream-rate telemetry describes the device stream, including the
             // startup calibration phase. Counting only fused samples made a
@@ -215,6 +262,24 @@ void ImuSource::run() {
                 rate_window_samples = 0;
             }
 
+            if (!started) {
+                if (startup_held_.load(std::memory_order_relaxed)) {
+                    // Only the time between consecutive samples counts.
+                    const float dt = static_cast<float>(r.imu.tick_100us - held_tick) * 1e-4f;
+                    if (was_held && dt < 0.05f) served_s += dt;
+                    was_held = true;
+                    held_tick = r.imu.tick_100us;
+                    estimator_config.warmup_s =
+                        std::max(std::min(kWarmupAfterHoldS, full_warmup_s), full_warmup_s - served_s);
+                    start_phase_.store(static_cast<int>(ImuStartPhase::warmup), std::memory_order_relaxed);
+                    start_progress_.store(warmup_progress(0.0f), std::memory_order_relaxed);
+                    continue;
+                }
+                started = true;
+                open_raw_log();
+                if (was_held) estimator.configure(estimator_config);
+            }
+
             if (raw_log) {
                 const auto host_us =
                     std::chrono::duration_cast<std::chrono::microseconds>(last_imu_time - raw_log_epoch).count();
@@ -222,6 +287,10 @@ void ImuSource::run() {
                 std::fwrite(row, 1, format_raw_log_row(row, static_cast<long long>(host_us), r.imu), raw_log);
             }
             const bool ready = estimator.add_sample(r.imu);
+            table.add_sample(r.imu.accel_mps2, r.imu.gyro_degs, r.imu.tick_100us);
+            if (table.on_table() != on_table()) {
+                publish_table(table.on_table());
+            }
             temp_c_.store(r.imu.temp_c, std::memory_order_relaxed);
             {
                 const MagHeadingLock& lock = estimator.mag_lock();
@@ -262,7 +331,10 @@ void ImuSource::run() {
             calibrated_.store(estimator.calibrated(), std::memory_order_relaxed);
             start_phase_.store(static_cast<int>(ImuStartPhase::warmup) + static_cast<int>(estimator.startup_phase()),
                                std::memory_order_relaxed);
-            start_progress_.store(estimator.startup_progress(), std::memory_order_relaxed);
+            start_progress_.store(was_held && estimator.startup_phase() == StartupPhase::warmup
+                                      ? warmup_progress(estimator.startup_progress())
+                                      : estimator.startup_progress(),
+                                  std::memory_order_relaxed);
             drift_degs_.store(estimator.drift_correction_degs(), std::memory_order_relaxed);
 
             const char* phase = nullptr;

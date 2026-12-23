@@ -40,7 +40,10 @@ inline constexpr unsigned kEngineMessageReloadLayout = kEngineMessageBase + 0x10
 //   SetDimMode          wParam = DimMode, lParam = focus-dim brightness %
 //   SetScreenBrightness wParam = screen index, lParam = brightness %
 //   SetNightTint        wParam = strength %, 0 = off
-//   SetSharpText        wParam = 0 or 1
+//   SetRestOnTable      wParam = 0 or 1
+//   SetSharpText        wParam = 0 or 1, lParam = strength % + 1 (0: not given,
+//                       from a controller older than the slider)
+//   SetZoom             wParam = size of the zoomed screen in %
 //   CursorToCenter      no payload: cursor to the middle of the centre screen
 inline constexpr unsigned kEngineMessageSetStabilise = kEngineMessageBase + 0x107u;
 inline constexpr unsigned kEngineMessageSetDimMode = kEngineMessageBase + 0x108u;
@@ -48,6 +51,8 @@ inline constexpr unsigned kEngineMessageSetScreenBrightness = kEngineMessageBase
 inline constexpr unsigned kEngineMessageSetNightTint = kEngineMessageBase + 0x10Au;
 inline constexpr unsigned kEngineMessageCursorToCenter = kEngineMessageBase + 0x10Bu;
 inline constexpr unsigned kEngineMessageSetSharpText = kEngineMessageBase + 0x10Cu;
+inline constexpr unsigned kEngineMessageSetRestOnTable = kEngineMessageBase + 0x110u;
+inline constexpr unsigned kEngineMessageSetZoom = kEngineMessageBase + 0x10Du;
 
 // Reply bits returned by kEngineMessageQuery. The low bits are engine state
 // flags, the next byte is the layout screen count.
@@ -122,6 +127,9 @@ inline constexpr const char* kStatusKeyError = "error";
 inline constexpr const char* kStatusKeyMag = "mag";
 inline constexpr const char* kStatusKeyMagError = "mag_error_deg";
 inline constexpr const char* kStatusKeyMagOffset = "mag_offset_ut";
+// 1 while the glasses lie on a table and the picture is off (optional key; see
+// app/rest_mode.h). fps then counts the few loop turns per second.
+inline constexpr const char* kStatusKeyResting = "resting";
 
 // Startup phase (optional keys, added 2026-11-13; older controllers ignore
 // them, and a controller reading an older engine sees no phase and keeps its
@@ -158,6 +166,12 @@ inline constexpr const char* kModePreview = "preview";
 
 // Human-readable name for a kEngineMessage* value; "unknown" for anything else.
 const char* engine_message_name(unsigned message);
+
+// True for every message somebody caused by doing something in the controller.
+// Only the state query is sent all the time. Wakes a resting engine.
+inline bool engine_message_is_user_action(unsigned message) {
+    return message != kEngineMessageQuery && std::string(engine_message_name(message)) != "unknown";
+}
 
 // Stable AppUserModelID string (same as kAppUserModelId, exposed without the
 // wide-character literal for tests and logging).

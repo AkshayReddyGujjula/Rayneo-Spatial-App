@@ -3,6 +3,7 @@
 // ui_page_layout.cpp and the setup guide in ui_onboarding.cpp.
 
 #include "app/engine_protocol.h"
+#include "app/shortcuts.h"
 #include "app_shell/ui_cal_guide.h"
 #include "app_shell/ui_paint_internal.h"
 #include "imu/orientation_calibration.h"
@@ -228,7 +229,8 @@ int paint_hero(Ui& ui, int left, int top, int width) {
                                                     : static_cast<int>(s.layout.screens.size());
         metric_tile(ui, tiles_left, block_top, tile_w, L"Screens", std::to_wstring(screens));
         metric_tile(ui, tiles_left + tile_w + ui.px(space::sm), block_top, tile_w, L"Frame rate",
-                    s.engine_status.parsed && s.engine_status.fps > 0.0
+                    s.engine_status.parsed && s.engine_status.resting ? std::wstring(L"Resting")
+                    : s.engine_status.parsed && s.engine_status.fps > 0.0
                         ? format_wide(L"%.0f fps", s.engine_status.fps)
                         : std::wstring(L"--"));
         metric_tile(ui, tiles_left + (tile_w + ui.px(space::sm)) * 2, block_top, tile_w, L"Uptime",
@@ -451,17 +453,68 @@ int comfort_card_stabilise(Ui& ui, int left, int top, int width) {
 }
 
 int comfort_card_sharp(Ui& ui, int left, int top, int width) {
+    const ViewComfort& comfort = ui.s.config.comfort;
     const int pad = ui.px(space::xl);
+    const int help_w = help_mark_width(ui.dpi);
     const std::wstring description = L"Keeps small text crisper; can look harsher or shimmer.";
+    const int inner_w = width - pad * 2;
+    // Measure the row with the same text width switch_row uses.
+    const int text_w = inner_w - ui.px(size::switch_w) - help_w - ui.px(space::lg) * 2;
+    const int row_h = std::max(ui.px(44), ui.px(24) + wrapped_text_height(ui.c.dc(), ui.f.small, text_w, description));
+    const int height = pad + row_h + ui.px(space::lg) + ui.px(size::slider) + pad;
+    RECT frame = rect_of(left, top, width, height);
+    card(ui, frame);
+    int y = top + pad;
+    y += switch_row(ui, kUiSharpText, left + pad, y, inner_w, L"Sharper text", description, comfort.sharp_text, true,
+                    kHelpEngine, kRowSharpText, HelpTopic::ComfortSharpText);
+    y += ui.px(space::lg);
+    RECT r = rect_of(left + pad, y, inner_w - help_w - ui.px(space::md), ui.px(size::slider));
+    slider(ui, kUiSharpStrength, 0, r, L"Strength",
+           format_wide(comfort.sharp_text_pct == kSharpnessDefaultPct ? L"%d%% (standard)" : L"%d%%",
+                       comfort.sharp_text_pct),
+           static_cast<float>(comfort.sharp_text_pct) / 100.0f, comfort.sharp_text,
+           ui.s.drag_comfort == kUiSharpStrength);
+    ui.help(kHelpEngine, kRowSharpStrength, HelpTopic::ComfortSharpStrength,
+            rect_of(r.right + ui.px(space::md), y + ui.px(28), help_w, help_w));
+    return frame.bottom;
+}
+
+int comfort_card_zoom(Ui& ui, int left, int top, int width) {
+    const int pad = ui.px(space::xl);
+    const wchar_t* description =
+        L"Press Ctrl+Alt+X to bring the screen you are looking at closer, and again to put it back.";
+    const int header_h = ui.px(30) + wrapped_text_height(ui.c.dc(), ui.f.small, width - pad * 2, description) +
+                         ui.px(space::lg);
+    RECT frame = rect_of(left, top, width, pad + header_h + ui.px(size::control) + pad);
+    card(ui, frame);
+    const int y = card_header(ui, frame, L"Zoom a screen", description);
+    static const wchar_t* const kNames[] = {L"1.25x", L"1.5x", L"2x"};
+    static_assert(std::size(kNames) == kZoomPctChoices.size());
+    const auto chosen = std::find(kZoomPctChoices.begin(), kZoomPctChoices.end(), ui.s.config.comfort.zoom_pct);
+    const int selected = chosen == kZoomPctChoices.end() ? -1 : static_cast<int>(chosen - kZoomPctChoices.begin());
+    const int help_w = help_mark_width(ui.dpi);
+    RECT seg = rect_of(left + pad, y, std::min(width - pad * 2 - help_w - ui.px(space::md), ui.px(420)),
+                       ui.px(size::control));
+    segmented(ui, kUiZoomBase, seg, kNames, static_cast<int>(std::size(kNames)), selected);
+    ui.help(kHelpEngine, kRowZoom, HelpTopic::ComfortZoom,
+            rect_of(seg.right + ui.px(space::md), y + (rh(seg) - help_w) / 2, help_w, help_w));
+    return frame.bottom;
+}
+
+int comfort_card_rest(Ui& ui, int left, int top, int width) {
+    const int pad = ui.px(space::xl);
+    const std::wstring description =
+        L"Turns the picture off to save power while the glasses lie still on a table. Pick them up and it "
+        L"comes back at once.";
     const int inner_w = width - pad * 2;
     // Measure the row with the same text width switch_row uses.
     const int text_w = inner_w - ui.px(size::switch_w) - help_mark_width(ui.dpi) - ui.px(space::lg) * 2;
     const int row_h = std::max(ui.px(44), ui.px(24) + wrapped_text_height(ui.c.dc(), ui.f.small, text_w, description));
     RECT frame = rect_of(left, top, width, pad * 2 + row_h);
     card(ui, frame);
-    switch_row(ui, kUiSharpText, left + pad, top + pad, inner_w, L"Sharper text", description,
-               ui.s.config.comfort.sharp_text, true, kHelpEngine, kRowSharpText,
-               HelpTopic::ComfortSharpText);
+    switch_row(ui, kUiRestOnTable, left + pad, top + pad, inner_w, L"Rest when put down", description,
+               ui.s.config.comfort.rest_on_table, true, kHelpEngine, kRowRestOnTable,
+               HelpTopic::ComfortRestOnTable);
     return frame.bottom;
 }
 
@@ -560,8 +613,7 @@ int comfort_card_cursor(Ui& ui, int left, int top, int width) {
     const bool running = ui.s.engine.busy();
     const int button_w = ui.px(170);
     const int text_w = width - pad * 2 - button_w - help_w - ui.px(space::lg) * 2;
-    const std::wstring description = running ? L"Ctrl+Alt+F does the same from anywhere."
-                                             : L"Available while the workspace runs (Ctrl+Alt+F).";
+    const std::wstring description = L"Ctrl+Alt+F: centre screen. Ctrl+Alt+H: screen you are looking at.";
     const int desc_h = wrapped_text_height(ui.c.dc(), ui.f.small, text_w, description);
     const int height = pad * 2 + std::max(ui.px(size::control), ui.px(24) + desc_h);
     RECT frame = rect_of(left, top, width, height);
@@ -964,18 +1016,13 @@ int settings_card_guide(Ui& ui, int left, int top, int width) {
 }
 
 int settings_card_shortcuts(Ui& ui, int left, int top, int width) {
-    struct Shortcut {
+    struct Row {
         const wchar_t* keys;
         const wchar_t* action;
     };
-    static const Shortcut kShortcuts[] = {
-        // Engine hotkeys (spatial_desk.cpp register_global_hotkeys), then
-        // this window's keys (AppWindow::on_key_down / on_mouse_wheel).
-        {L"Ctrl+Shift+R", L"Recenter head tracking"},
-        {L"Ctrl+Alt+Y / P", L"Toggle yaw / pitch tracking"},
-        {L"Ctrl+Alt+S", L"Cycle reading stabilisation"},
-        {L"Ctrl+Alt+F", L"Cursor to the centre screen"},
-        {L"Ctrl+Alt+Q", L"Exit the workspace (or Ctrl+Shift+\\)"},
+    // The engine's global shortcuts come first (app/shortcuts.h), then this
+    // window's keys (AppWindow::on_key_down / on_mouse_wheel).
+    static const Row kWindowKeys[] = {
         {L"Ctrl+1 ... 6", L"Switch pages in this window"},
         {L"Tab / arrows", L"Move focus / adjust the focused control"},
         {L"Space / Enter", L"Press the focused control"},
@@ -984,10 +1031,13 @@ int settings_card_shortcuts(Ui& ui, int left, int top, int width) {
         {L"Esc", L"Leave the fullscreen editor, or close the window"},
         {L"Ctrl+S", L"Save and apply the layout"},
     };
+    std::vector<Row> shortcuts;
+    for (const Shortcut& shortcut : kShortcuts) shortcuts.push_back({shortcut.keys, shortcut.description});
+    shortcuts.insert(shortcuts.end(), std::begin(kWindowKeys), std::end(kWindowKeys));
     const int pad = ui.px(space::xl);
     const int row_h = ui.px(30);
     const int columns = width >= ui.px(760) ? 2 : 1;
-    const int count = static_cast<int>(std::size(kShortcuts));
+    const int count = static_cast<int>(shortcuts.size());
     const int rows = (count + columns - 1) / columns;
     const int height = pad + ui.px(30) + ui.px(space::md) + rows * row_h + pad;
     RECT frame = rect_of(left, top, width, height);
@@ -1000,14 +1050,14 @@ int settings_card_shortcuts(Ui& ui, int left, int top, int width) {
         const int row = i % rows;
         const int x = left + pad + column * col_w;
         const int y = y0 + row * row_h;
-        const int key_w = text_width(ui.c.dc(), ui.f.small_strong, kShortcuts[i].keys) + ui.px(16);
+        const int key_w = text_width(ui.c.dc(), ui.f.small_strong, shortcuts[i].keys) + ui.px(16);
         RECT key = rect_of(x, y + ui.px(3), key_w, ui.px(24));
         ui.c.fill_round(key, ui.px(radius::sm), ui.t.surface_alt);
         ui.c.outline_round(key, ui.px(radius::sm), 1.0f, ui.t.border);
-        ui.c.text(ui.f.small_strong, ui.t.text, key, kShortcuts[i].keys, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        ui.c.text(ui.f.small_strong, ui.t.text, key, shortcuts[i].keys, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         ui.c.text(ui.f.small, ui.t.text_dim, rect_of(x + std::max(key_w, ui.px(118)) + ui.px(space::md), y,
                                                       col_w - std::max(key_w, ui.px(118)) - ui.px(space::lg), row_h),
-                  kShortcuts[i].action, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                  shortcuts[i].action, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
     return frame.bottom;
 }
@@ -1271,6 +1321,8 @@ void paint_comfort(Ui& ui, const RECT& body) {
         y = comfort_card_sharp(ui, left, y, column_w) + gap;
         y = comfort_card_dimming(ui, left, y, column_w) + gap;
         y = comfort_card_tint(ui, left, y, column_w) + gap;
+        y = comfort_card_rest(ui, left, y, column_w) + gap;
+        y = comfort_card_zoom(ui, left, y, column_w) + gap;
         return comfort_card_cursor(ui, left, y, column_w);
     });
 }
@@ -1289,6 +1341,7 @@ void paint_diagnostics(Ui& ui, const RECT& body) {
     scroll_page(ui, body, [&](int left, int top, int width) {
         const int gap = ui.px(space::xl);
         int y = diagnostics_card_health(ui, left, top, width) + gap;
+        y = diagnostics_card_smoothness(ui, left, y, width) + gap;
         y = diagnostics_card_tools(ui, left, y, width) + gap;
         std::vector<std::wstring> events;
         for (auto it = ui.s.events.rbegin(); it != ui.s.events.rend() && events.size() < 14; ++it) {

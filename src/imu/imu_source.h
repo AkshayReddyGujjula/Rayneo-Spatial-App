@@ -2,10 +2,12 @@
 
 #include "imu/fusion.h"
 #include "imu/pose_estimator.h"
+#include "imu/table_detector.h"
 
 #include <atomic>
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -40,6 +42,15 @@ public:
     void start();
     void stop();
 
+    // Lets the sensor warm up while the wearer cannot follow the startup yet
+    // (the displays are being switched). While held, samples are counted but
+    // not used or logged. After the release the estimator starts as always, on
+    // consecutive samples, with the warm-up shortened by the time already
+    // served; kWarmupAfterHoldS of it always remains, so that "hold still" never
+    // comes without notice. No effect once a connection's estimator has started.
+    void hold_startup(bool held) { startup_held_.store(held, std::memory_order_relaxed); }
+    static constexpr float kWarmupAfterHoldS = 2.0f;
+
     bool has_pose() const { return has_pose_.load(std::memory_order_relaxed); }
     Quat orientation() const;
     // The same pose plus its session epoch, read together: the epoch changes
@@ -73,6 +84,12 @@ public:
     // True once the startup bias came from a contiguous rest window. Diagnostic
     // timeouts never open the pose with an unqualified estimate.
     bool calibrated() const { return calibrated_.load(std::memory_order_relaxed); }
+    // The glasses lie still on a table (TableDetector). False whenever the
+    // sensor is not streaming.
+    bool on_table() const { return on_table_.load(std::memory_order_relaxed); }
+    // Called on the sensor thread the moment on_table() turns false. Call
+    // before start(); it must return at once.
+    void set_picked_up_callback(std::function<void()> callback) { picked_up_ = std::move(callback); }
     // Startup phase and its progress (0..1, see PoseEstimator::startup_progress).
     ImuStartPhase start_phase() const {
         return static_cast<ImuStartPhase>(start_phase_.load(std::memory_order_relaxed));
@@ -110,11 +127,13 @@ public:
 
 private:
     void run();
+    void publish_table(bool on_table);
     void set_status(const std::string& text);
 
     std::thread thread_;
     std::atomic<bool> running_{false};
     std::atomic<bool> recenter_request_{false};
+    std::atomic<bool> startup_held_{false};
     std::atomic<bool> has_pose_{false};
     std::atomic<float> qw_{1.0f};
     std::atomic<float> qx_{0.0f};
@@ -141,6 +160,8 @@ private:
     std::atomic<uint32_t> startup_reverts_{0};
     std::atomic<uint32_t> startup_episode_reseeds_{0};
     std::atomic<bool> calibrated_{false};
+    std::atomic<bool> on_table_{false};
+    std::function<void()> picked_up_;
     std::atomic<int> start_phase_{static_cast<int>(ImuStartPhase::connecting)};
     std::atomic<float> start_progress_{0.0f};
     std::atomic<float> drift_degs_{0.0f};

@@ -15,6 +15,8 @@
 #include <windows.h>
 
 #include "app/engine_protocol.h"
+#include "app/hold_to_show.h"
+#include "app/shortcuts.h"
 #include "app/view_comfort.h"
 #include "app_shell/app_config.h"
 #include "app_shell/app_layout.h"
@@ -24,7 +26,9 @@
 #include "app_shell/onboarding.h"
 #include "app_shell/ui_anim.h"
 #include "app_shell/ui_model.h"
+#include "app_shell/recent_sessions.h"
 #include "app_shell/session_logs.h"
+#include "app_shell/smoothness_view.h"
 #include "util/utf8_path.h"
 #include "app_shell/telemetry.h"
 #include "app_shell/ui_help.h"
@@ -98,6 +102,8 @@ void test_engine_protocol() {
         gt::kEngineMessageSetStabilise, gt::kEngineMessageSetDimMode,
         gt::kEngineMessageSetScreenBrightness, gt::kEngineMessageSetNightTint,
         gt::kEngineMessageCursorToCenter, gt::kEngineMessageSetSharpText,
+        gt::kEngineMessageSetRestOnTable,
+        gt::kEngineMessageSetZoom,
     };
     std::set<unsigned> seen;
     bool all_private = true;
@@ -110,6 +116,11 @@ void test_engine_protocol() {
     check(all_private, "private messages stay inside the WM_APP range");
     check(seen.size() == std::size(messages), "private messages are distinct");
     check(all_named, "every private message has a stable name");
+    // A resting engine wakes for all of them but the query.
+    check(std::count_if(std::begin(messages), std::end(messages), gt::engine_message_is_user_action) ==
+                  static_cast<std::ptrdiff_t>(std::size(messages)) - 1 &&
+              !gt::engine_message_is_user_action(gt::kEngineMessageQuery) && !gt::engine_message_is_user_action(0x8000u),
+          "everything done in the controller wakes a resting engine, asking for its state does not");
     check(std::string(gt::engine_message_name(0x1234u)) == "unknown",
           "unknown message names are reported as unknown");
     check(gt::kEngineScreenCountShift == 8 &&
@@ -467,6 +478,14 @@ void test_engine_commands() {
               mag_status.mag == "locked" && std::fabs(mag_status.mag_error_deg - 0.62) < 1e-9 &&
               std::fabs(mag_status.mag_offset_ut - 1.25) < 1e-9,
           "mag, mag_error_deg and mag_offset_ut are read back");
+    gt::EngineStatusFile resting;
+    check(gt::parse_engine_status("state=ready\nmode=workspace\nscreens=3\nfps=4\nresting=1\n", resting, error) &&
+              resting.resting &&
+              gt::engine_status_display_summary(resting).find("resting") != std::string::npos &&
+              gt::engine_status_display_summary(resting).find("fps") == std::string::npos,
+          "a resting engine is shown as resting, not as 4 fps");
+    check(gt::parse_engine_status("state=ready\nfps=60\n", resting, error) && !resting.resting,
+          "an engine that does not report resting is not resting");
     check(lock_of("state=ready\nimu=1\nmag=off\n") == gt::HeadingLockState::Off &&
               lock_of("state=ready\nimu=1\nmag=acquiring\n") == gt::HeadingLockState::Acquiring &&
               lock_of("state=ready\nimu=1\nmag=locked\n") == gt::HeadingLockState::Locked &&
@@ -1271,6 +1290,234 @@ void check_tail_readers() {
           "the telemetry tail finds the same newest row as splitting the whole text (4000 random texts)");
 }
 
+bool engine_gone(unsigned long) {
+    return false;
+}
+
+bool engine_still_runs(unsigned long pid) {
+    return pid == 4242;
+}
+
+std::uint64_t folder_bytes(const std::filesystem::path& folder) {
+    std::uint64_t bytes = 0;
+    std::error_code error;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(folder, error)) {
+        std::error_code size_error;
+        if (entry.is_regular_file(size_error)) {
+            bytes += entry.file_size(size_error);
+        }
+    }
+    return bytes;
+}
+
+void test_recent_sessions(const std::filesystem::path& directory) {
+    std::printf("app_selftest: text logs of the last sessions\n");
+    const std::filesystem::path log_dir = directory / "recent-logs";
+    const std::filesystem::path recent = gt::recent_sessions_dir(log_dir);
+    std::error_code fs_error;
+    std::filesystem::create_directories(log_dir, fs_error);
+    std::string name;
+    std::string error;
+    gt::SessionEnding ending = gt::SessionEnding::Normal;
+    check(!gt::file_unfinished_session(log_dir, engine_gone, ending, name, error) && error.empty() &&
+              !std::filesystem::exists(recent, fs_error),
+          "nothing on disk, nothing to file");
+
+    {
+        using E = gt::SessionEnding;
+        const std::time_t now = 1798025000, before = now - 600;
+        check(gt::taskbar_state_left_behind(E::Vanished, 1, 0, before, now) == 1 &&
+                  gt::taskbar_state_left_behind(E::WindowsEnded, 3, 2, before, now) == 3,
+              "auto-hide that a killed session left off is switched on again");
+        check(gt::taskbar_state_left_behind(E::Vanished, 0, 0, before, now) == -1 &&
+                  gt::taskbar_state_left_behind(E::Vanished, -1, 0, before, now) == -1 &&
+                  gt::taskbar_state_left_behind(E::Vanished, 1, 1, before, now) == -1,
+              "nothing to do when it was off before, unknown, or is on");
+        check(gt::taskbar_state_left_behind(E::Normal, 1, 0, before, now) == -1 &&
+                  gt::taskbar_state_left_behind(E::Failed, 1, 0, before, now) == -1 &&
+                  gt::taskbar_state_left_behind(E::Vanished, 1, 0, now - 2 * 86400, now) == -1,
+              "a session that ended properly, or days ago, does not change the taskbar");
+        check(gt::taskbar_state_left_behind(E::Vanished, 1, 0, now + 30, now) == 1 &&
+                  gt::taskbar_state_left_behind(E::Vanished, 1, 0, now + 86400, now) == -1,
+              "a last sign from the future proves nothing");
+    }
+    // Killed from outside, engine and controller at once: the marker and the
+    // last status are all that is left.
+    const std::time_t started = 1798025000;
+    gt::OpenSession open;
+    open.started = started;
+    open.engine_pid = 4242;
+    open.mode = "workspace";
+    open.taskbar = 1;
+    write_session_files(log_dir, "killed");
+    check(gt::write_open_session(log_dir, open) &&
+              write_text(log_dir / "engine-status.txt", "state=ready\nphase=tracking\nupdated_unix=" +
+                                                            std::to_string(started + 254) + "\n"),
+          "a running session written");
+    // Killed with everything else, the controller cannot hand the taskbar's
+    // auto-hide back; the next one can, from the marker.
+    gt::OpenSession marker;
+    check(gt::read_open_session(log_dir, marker) && marker.taskbar == 1 && marker.engine_pid == 4242,
+          "the marker remembers the taskbar setting from before the session");
+    const std::time_t later = started + 600;
+    check(gt::take_taskbar_state_left_behind(log_dir, engine_still_runs, 0, later) == -1 &&
+              gt::take_taskbar_state_left_behind(log_dir, engine_gone, 0, later) == 1 &&
+              gt::take_taskbar_state_left_behind(log_dir, engine_gone, 0, later) == -1,
+          "it is handed back once the engine is gone, once, before any log is saved");
+    for (const char* value : {"1junk", "", "7", "-1", "99999999999"}) {
+        gt::OpenSession damaged;
+        check(write_text(log_dir / gt::kSessionOpenMarker,
+                         "started_unix=" + std::to_string(started) + "\ntaskbar=" + value + "\n") &&
+                  gt::read_open_session(log_dir, damaged) && damaged.taskbar == -1 && damaged.started == started,
+              ("a damaged setting is no setting: \"" + std::string(value) + "\"").c_str());
+    }
+    check(gt::write_open_session(log_dir, open), "a running session written");
+    check(!gt::file_unfinished_session(log_dir, engine_still_runs, ending, name, error) &&
+              std::filesystem::exists(log_dir / gt::kSessionOpenMarker, fs_error),
+          "a session whose engine still runs is left alone");
+    check(gt::file_unfinished_session(log_dir, engine_gone, ending, name, error) &&
+              ending == gt::SessionEnding::Vanished && gt::is_recent_session_name(name) &&
+              name.find("_vanished") != std::string::npos,
+          "the next start recognises it and calls it vanished");
+    const std::string story = read_text(recent / name / gt::kHowItEndedFile);
+    std::printf("%s", story.c_str());
+    check(story.find("stopped unexpectedly") != std::string::npos &&
+              story.find("\"tracking\"") != std::string::npos && story.find("4 min 14 s") != std::string::npos &&
+              story.find("workspace") != std::string::npos,
+          "its note says how it ended, the last report and how long it ran");
+    check(file_contains(recent / name / "engine.log", "killed engine.log") &&
+              file_contains(recent / name / "engine-status.txt", "state=ready") &&
+              !std::filesystem::exists(recent / name / "imu_raw.csv", fs_error) &&
+              !std::filesystem::exists(recent / name / "telemetry.csv", fs_error),
+          "the text files are kept, the sensor recordings are not");
+    check(!std::filesystem::exists(log_dir / gt::kSessionOpenMarker, fs_error) &&
+              std::filesystem::exists(log_dir / "imu_raw.csv", fs_error) &&
+              !gt::file_unfinished_session(log_dir, engine_gone, ending, name, error),
+          "it is filed once and the live files stay for the archive");
+    gt::clear_session_logs(log_dir);
+    check(archive_listing(recent).size() == 1, "the next start's clearing does not touch it");
+
+    // The other endings nobody saw.
+    std::string detail;
+    check(write_text(log_dir / "engine-status.txt", "state=stopped\n") &&
+              gt::ending_from_disk(log_dir, open, detail) == gt::SessionEnding::Normal && !detail.empty(),
+          "an engine that finished without the controller ended normally");
+    check(write_text(log_dir / "engine-status.txt", "state=failed\nerror=present failed\n") &&
+              gt::ending_from_disk(log_dir, open, detail) == gt::SessionEnding::Failed && detail == "present failed",
+          "a failure written by the engine keeps its reason");
+    check(write_text(log_dir / "engine-status.txt", "state=ready\n") && gt::write_open_session(log_dir, open),
+          "a running session written");
+    gt::note_windows_ending(log_dir);
+    gt::OpenSession back;
+    check(gt::read_open_session(log_dir, back) && back.windows_ending && back.started == started &&
+              back.engine_pid == 4242 && back.mode == "workspace" &&
+              gt::ending_from_disk(log_dir, back, detail) == gt::SessionEnding::WindowsEnded,
+          "a sign-out or shutdown is not called vanished");
+    std::filesystem::remove(log_dir / "engine-status.txt", fs_error);
+    check(gt::ending_from_disk(log_dir, open, detail) == gt::SessionEnding::Vanished && !detail.empty(),
+          "no status at all is a vanished session");
+    std::filesystem::remove(log_dir / gt::kSessionOpenMarker, fs_error);
+    gt::note_windows_ending(log_dir);
+    check(!std::filesystem::exists(log_dir / gt::kSessionOpenMarker, fs_error), "no marker without a session");
+
+    // A damaged start time must not lead to a folder that is not ours.
+    std::filesystem::create_directories(recent / "unknown_vanished", fs_error);
+    open.started = static_cast<std::time_t>(9000000000000000000LL);
+    check(gt::save_recent_session(log_dir, open, gt::SessionEnding::Vanished, "", name, error) &&
+              gt::is_recent_session_name(name) && std::filesystem::exists(recent / "unknown_vanished", fs_error),
+          "an impossible start time is replaced by now");
+    std::filesystem::remove_all(recent / "unknown_vanished", fs_error);
+    std::filesystem::remove_all(recent / name, fs_error);
+
+    // Five are kept, whatever the ending, and long logs keep both ends.
+    std::string long_log = "first line\n";
+    while (long_log.size() < 5u << 20) {
+        long_log += "[100s] fps=119.7  imu=475.5Hz (streaming)  bias=(+0.16,+0.22,+0.19) drift=0.00\n";
+    }
+    long_log += "last line\n";
+    check(write_text(log_dir / "engine.log", long_log) && write_text(log_dir / "engine-status.txt", "state=stopped\n") &&
+              std::filesystem::create_directories(recent / "my notes", fs_error) &&
+              std::filesystem::create_directories(recent / ".partial-notes", fs_error) &&
+              std::filesystem::create_directories(recent / ".partial-2026-01-01_00-00-00_normal", fs_error),
+          "a long session, two folders of the user's and an interrupted copy written");
+    for (int i = 1; i <= 6; ++i) {
+        open.started = started + i * 3600;
+        check(gt::save_recent_session(log_dir, open, i % 2 == 0 ? gt::SessionEnding::Failed : gt::SessionEnding::Normal,
+                                      "", name, error),
+              "session saved");
+    }
+    const std::vector<std::string> kept = archive_listing(recent);
+    check(kept.size() == 7 && kept.front() == ".partial-notes" && kept.back() == "my notes" &&
+              gt::is_recent_session_name(kept[1]) && kept[5] == name,
+          "the newest five stay, and folders that are not ours");
+    const std::string shortened = read_text(recent / name / "engine.log");
+    check(shortened.rfind("first line\n", 0) == 0 && shortened.find("KB in the middle") != std::string::npos &&
+              shortened.size() > 700u << 10 && shortened.compare(shortened.size() - 10, 10, "last line\n") == 0 &&
+              shortened.find("\n\n[100s] fps") != std::string::npos,
+          "a long log keeps its beginning and end, cut at line ends");
+    const std::uint64_t bytes = folder_bytes(recent);
+    std::printf("  five long sessions take %.1f MB\n", static_cast<double>(bytes) / (1 << 20));
+    check(bytes < 4u << 20, "five long sessions stay under 4 MB");
+    check(!gt::is_recent_session_name("2026-12-23_11-43-10") && !gt::is_recent_session_name("2026-12-23_11-43-10_odd") &&
+              !gt::is_recent_session_name(".partial-2026-12-23_11-43-10_normal") &&
+              gt::is_recent_session_name("2026-12-23_11-43-10_windows-ended"),
+          "only our own folder names are ever removed");
+    check(!gt::engine_process_runs(0) && !gt::engine_process_runs(GetCurrentProcessId()),
+          "another program with the engine's old process number is not the engine");
+}
+
+void test_smoothness() {
+    std::printf("app_selftest: smoothness card\n");
+    gt::EngineStatusFile status;
+    std::string error;
+    const std::string old_file = "state=ready\nfps=119.70\nphase=tracking\nphase_progress=1.00\n";
+    check(gt::parse_engine_status(old_file, status, error) && !status.smoothness.reported,
+          "an older engine's status file still loads, without numbers");
+    gt::SmoothnessStatus sent;
+    sent.reported = true;
+    sent.smooth = false;
+    sent.late_frames = 3812;
+    sent.freezes = 812;
+    sent.longest_freeze_ms = 108.2;
+    check(gt::parse_engine_status(old_file + gt::smoothness_status_lines(sent), status, error) &&
+              status.smoothness.reported && !status.smoothness.gpu_looked && status.phase == "tracking",
+          "the new keys are optional one by one");
+    sent.gpu_looked = true;
+    sent.gpu_user = "Murmur \xC3\xA9";
+    sent.gpu_user_pct = 37;
+    check(gt::parse_engine_status(old_file + gt::smoothness_status_lines(sent), status, error) &&
+              !status.smoothness.smooth && status.smoothness.late_frames == 3812 && status.smoothness.freezes == 812 &&
+              std::fabs(status.smoothness.longest_freeze_ms - 108.2) < 0.06 && status.smoothness.gpu_looked &&
+              status.smoothness.gpu_user == sent.gpu_user && status.smoothness.gpu_user_pct == 37,
+          "the engine's numbers and the program's name arrive unchanged");
+
+    using Tone = gt::SmoothnessView::Tone;
+    gt::SmoothnessView view = gt::smoothness_view(status.smoothness, true);
+    check(view.badge == L"Not smooth right now" && view.tone == Tone::Warning && view.late_frames == L"3,812" &&
+              view.longest_freeze == L"108 ms" &&
+              view.detail.find(L"Possible cause: Murmur \u00E9 was using the graphics chip (37%)") != std::wstring::npos,
+          "freezes name the likely program");
+    view = gt::smoothness_view(status.smoothness, false);
+    check(view.badge == L"Last session" && view.tone == Tone::Neutral && view.late_frames == L"3,812" &&
+              view.late_label == L"Late frames",
+          "after a stop the numbers stay, as the last session's");
+    sent.gpu_user.clear();
+    check(gt::smoothness_view(sent, true).detail.find(L"No other program used much") != std::wstring::npos,
+          "and it says so when nobody stood out");
+    gt::SmoothnessStatus calm;
+    calm.reported = true;
+    view = gt::smoothness_view(calm, true);
+    check(view.badge == L"Smooth" && view.tone == Tone::Ok && view.late_frames == L"0" &&
+              view.longest_freeze == L"None" && view.detail == L"Every frame was on time.",
+          "a clean session");
+    calm.late_frames = 12;
+    calm.longest_freeze_ms = 16.7;
+    check(gt::smoothness_view(calm, true).longest_freeze == L"None", "a single late frame is not called a freeze");
+    check(gt::smoothness_view({}, true).badge == L"Not measured yet" &&
+              gt::smoothness_view({}, false).badge == L"Not running",
+          "without numbers the card says why");
+}
+
 void test_telemetry() {
     std::printf("app_selftest: telemetry tail reader\n");
     gt::TelemetrySample sample;
@@ -1526,6 +1773,16 @@ void test_view_comfort(const std::filesystem::path& directory) {
     bad = defaults;
     bad.night_tint_pct = 101;
     check(!gt::validate_view_comfort(bad, error), "night tint above 100 % is rejected");
+    bad = defaults;
+    bad.sharp_text_pct = 101;
+    check(!gt::validate_view_comfort(bad, error), "sharper text strength above 100 % is rejected");
+    bad = defaults;
+    bad.zoom_pct = 100;
+    check(!gt::validate_view_comfort(bad, error), "a zoom that does not zoom is rejected");
+    check(gt::sharpness_amount(gt::kSharpnessDefaultPct) == 1.0f && gt::sharpness_amount(0) == 0.0f &&
+              gt::sharpness_amount(25) == 0.5f && gt::sharpness_amount(100) == 2.0f &&
+              defaults.sharp_text_pct == gt::kSharpnessDefaultPct,
+          "sharper text: the default slider position is the standard filter");
 
     // Every non-default setting survives the engine command line.
     auto round_trip = [&](const gt::ViewComfort& in, gt::ViewComfort& out) {
@@ -1554,6 +1811,9 @@ void test_view_comfort(const std::filesystem::path& directory) {
     manual.night_tint = true;
     manual.night_tint_pct = 70;
     manual.sharp_text = true;
+    manual.rest_on_table = false;
+    manual.sharp_text_pct = 80;
+    manual.zoom_pct = 200;
     gt::ViewComfort parsed;
     check(round_trip(manual, parsed) && parsed == manual,
           "ultra + manual dimming + night tint round-trip through the engine switches");
@@ -1580,6 +1840,24 @@ void test_view_comfort(const std::filesystem::path& directory) {
         check(!gt::parse_view_comfort_arg(2, bad_argv, index, target, handled, error) && handled &&
                   !target.sharp_text,
               "sharper text accepts only on and off");
+        char rest_name[] = "--rest";
+        char* rest_argv[] = {rest_name, maybe};
+        index = 0;
+        check(!gt::parse_view_comfort_arg(2, rest_argv, index, target, handled, error) && handled &&
+                  target.rest_on_table,
+              "rest on the table accepts only on and off");
+        char strength[] = "--sharp-strength";
+        char zoom[] = "--zoom";
+        char half[] = "50%";
+        char huge[] = "900";
+        char* strength_argv[] = {strength, half};
+        char* zoom_argv[] = {zoom, huge};
+        int first = 0;
+        int second = 0;
+        check(!gt::parse_view_comfort_arg(2, strength_argv, first, target, handled, error) &&
+                  !gt::parse_view_comfort_arg(2, zoom_argv, second, target, handled, error) &&
+                  target == gt::ViewComfort{},
+              "malformed sharpness and zoom values are rejected");
     }
 
     // Maths the renderer uses.
@@ -1589,12 +1867,6 @@ void test_view_comfort(const std::filesystem::path& directory) {
     check(warm.r == 1.0f && warm.g < 1.0f && warm.b < warm.g && warm.b > 0.2f,
           "full tint keeps red, cuts green a little and blue most");
     check(gt::comfort_tint(defaults).b == 1.0f, "tint off is neutral whatever its strength");
-    const std::vector<std::pair<float, float>> triple = {{-45.0f, 0.0f}, {0.0f, 0.0f}, {45.0f, 0.0f}};
-    check(gt::comfort_focused_screen(triple, 40.0f, 5.0f) == 2 &&
-              gt::comfort_focused_screen(triple, -3.0f, -10.0f) == 1 &&
-              gt::comfort_focused_screen(triple, -30.0f, 0.0f) == 0 &&
-              gt::comfort_focused_screen({}, 0.0f, 0.0f) == -1,
-          "focused screen is the nearest centre");
     check(gt::comfort_target_brightness(focus, 0, 1) == 0.25f &&
               gt::comfort_target_brightness(focus, 1, 1) == 1.0f &&
               gt::comfort_target_brightness(focus, 0, -1) == 1.0f,
@@ -1630,6 +1902,16 @@ void test_view_comfort(const std::filesystem::path& directory) {
     check(gt::load_app_config(directory / "comfort-legacy.json", loaded, error) &&
               loaded.comfort == gt::ViewComfort{},
           "an app.json written before view comfort loads the defaults");
+    {
+        std::ofstream older(directory / "comfort-older.json");
+        older << "{\"version\": 1, \"view_comfort\": {\"sharp_text\": true}}\n";
+    }
+    check(gt::load_app_config(directory / "comfort-older.json", loaded, error) &&
+              loaded.comfort.sharp_text && loaded.comfort.rest_on_table,
+          "an app.json written before the rest switch loads with it on");
+    check(loaded.comfort.sharp_text && loaded.comfort.sharp_text_pct == gt::kSharpnessDefaultPct &&
+              loaded.comfort.zoom_pct == gt::ViewComfort{}.zoom_pct,
+          "an app.json from before the strength slider keeps the look it had");
     {
         std::ofstream broken(directory / "comfort-broken.json");
         broken << "{\"version\": 1, \"view_comfort\": {\"stabilise\": \"max\"}}\n";
@@ -2787,6 +3069,128 @@ void test_calibration_guide() {
           "hint text per step");
 }
 
+// The one table behind the registration, the panel in the glasses and the card.
+void test_shortcut_table() {
+    std::set<std::pair<UINT, UINT>> combinations;
+    std::set<int> ids;
+    std::set<gt::ShortcutGroup> finished_groups;
+    bool texts = true;
+    bool names_match = true;
+    bool groups_together = true;
+    const gt::Shortcut* previous = nullptr;
+    for (const gt::Shortcut& s : gt::kShortcuts) {
+        combinations.insert({s.modifiers, s.key});
+        ids.insert(s.id);
+        texts = texts && *s.keys != 0 && *s.label != 0 && *s.description != 0 &&
+                *gt::shortcut_group_name(s.group) != 0;
+        std::wstring written;
+        if ((s.modifiers & MOD_CONTROL) != 0) written += L"Ctrl+";
+        if ((s.modifiers & MOD_ALT) != 0) written += L"Alt+";
+        if ((s.modifiers & MOD_SHIFT) != 0) written += L"Shift+";
+        written += s.key == VK_OEM_5 ? L'\\' : static_cast<wchar_t>(s.key);
+        names_match = names_match && written == s.keys;
+        if (previous != nullptr && previous->group != s.group) finished_groups.insert(previous->group);
+        groups_together = groups_together && finished_groups.count(s.group) == 0;
+        previous = &s;
+    }
+    const size_t count = std::size(gt::kShortcuts);
+    check(count == 10 && combinations.size() == count && ids.size() == count && *ids.begin() > 0 &&
+              *ids.rbegin() < 32,
+          "shortcuts: ten entries, no combination or id twice, every id has a bit");
+    check(texts, "shortcuts: every entry has its keys, a label, a description and a group");
+    check(names_match, "shortcuts: the written keys are the registered ones");
+    check(groups_together, "shortcuts: each group stands together");
+
+    bool held = true;
+    bool ends = true;
+    for (const gt::Shortcut& s : gt::kShortcuts) {
+        std::vector<UINT> keys{s.key};
+        if ((s.modifiers & MOD_CONTROL) != 0) keys.push_back(VK_CONTROL);
+        if ((s.modifiers & MOD_SHIFT) != 0) keys.push_back(VK_SHIFT);
+        if ((s.modifiers & MOD_ALT) != 0) keys.push_back(VK_MENU);
+        for (size_t up = 0; up <= keys.size(); ++up) {  // the last round: none is up
+            const bool now = gt::shortcut_held(s, [&](UINT key) {
+                const auto at = std::find(keys.begin(), keys.end(), key);
+                return at != keys.end() && static_cast<size_t>(at - keys.begin()) != up;
+            });
+            (up == keys.size() ? held : ends) &= now == (up == keys.size());
+        }
+    }
+    check(held, "shortcuts: held while all its keys are down");
+    check(ends, "shortcuts: any single key up ends the hold");
+}
+
+void test_hold_to_show() {
+    constexpr double kFrame = 1.0 / 120.0;
+    double now = 100.0;
+    gt::HoldToShow hold;
+    const auto run = [&](int frames, bool keys, bool ready = true) {
+        for (int i = 0; i < frames; ++i) hold.update(now += kFrame, keys, ready);
+    };
+    check(!hold.active() && hold.level() == 0.0f, "hold to show: nothing before the first press");
+    hold.press();
+    run(1, true);
+    run(6, true);
+    const float half = hold.level();
+    run(20, true);
+    check(half > 0.3f && half < 0.7f && hold.level() == 1.0f, "hold to show: fades in over 0.1 s");
+    run(2000, true);
+    check(hold.active() && hold.level() == 1.0f, "hold to show: stays while the keys are down");
+    run(1, false);
+    const bool falling = hold.active() && !hold.held() && hold.level() < 1.0f;
+    run(3, true);
+    const float lower = hold.level();
+    run(20, true);
+    check(falling && lower < 1.0f && !hold.active() && hold.level() == 0.0f,
+          "hold to show: one release ends it, and keys going down again without a press do not bring it back");
+
+    // Each key of the shortcut let go on its own.
+    for (int key = 0; key < 3; ++key) {
+        bool down[3] = {true, true, true};
+        const auto all = [&] { return down[0] && down[1] && down[2]; };
+        hold.press();
+        run(20, all());
+        const bool shown = hold.level() == 1.0f;
+        down[key] = false;
+        run(20, all());
+        check(shown && !hold.active(), "hold to show: letting go of key " + std::to_string(key + 1) + " alone hides it");
+    }
+
+    hold.press();
+    run(1, false);  // already up again when the first frame looks
+    check(!hold.active() && hold.level() == 0.0f, "hold to show: a tap shorter than a frame shows nothing");
+    hold.press();
+    run(4, true);
+    run(30, false);
+    check(!hold.active(), "hold to show: a short tap does not leave it on");
+
+    hold.press();
+    run(20, true);
+    run(6, false);
+    const float before = hold.level();
+    hold.press();
+    run(1, true);
+    const float turned = hold.level();
+    run(20, true);
+    check(before > 0.0f && before < 1.0f && turned > before && turned < 1.0f && hold.level() == 1.0f,
+          "hold to show: a press during the fade-out turns it around without a jump");
+    hold.cancel();
+    check(!hold.active() && hold.level() == 0.0f, "hold to show: cancel hides it at once");
+
+    hold.press();
+    run(50, true, false);
+    const bool waits = hold.active() && hold.level() == 0.0f;
+    run(1, true, true);
+    check(waits && hold.level() > 0.0f && hold.level() < 0.2f, "hold to show: the fade starts when the picture is ready");
+    run(20, false);
+    hold.press();
+    now += 5.0;
+    run(1, true);
+    now += 5.0;
+    run(1, true);
+    check(hold.level() < 0.5f, "hold to show: a stalled frame does not swallow the fade");
+}
+
 int main() {
     std::printf("app_selftest: controller app model\n");
     std::filesystem::path directory;
@@ -2818,6 +3222,8 @@ int main() {
     test_orbit();
     test_field_normalisation();
     test_session_logs(directory);
+    test_recent_sessions(directory);
+    test_smoothness();
     test_telemetry();
     test_view_comfort(directory);
     test_ui_model(directory);
@@ -2827,6 +3233,8 @@ int main() {
     test_animation();
     check_health_plan();
     test_ui_input();
+    test_shortcut_table();
+    test_hold_to_show();
 
     std::filesystem::remove_all(directory, directory_error);
     std::printf("app_selftest: %s (%d failures)\n", failures == 0 ? "PASS" : "FAIL", failures);

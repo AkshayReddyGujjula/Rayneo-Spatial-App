@@ -73,6 +73,9 @@ enum UiId : int {
     kUiNightTintStrength = 1332,
     kUiCursorToCenter = 1333,
     kUiSharpText = 1334,
+    kUiRestOnTable = 1340,
+    kUiSharpStrength = 1335,
+    kUiZoomBase = 1336,  // + index into kZoomPctChoices
     // Redesigned shell (sidebar pages, setup guide, in-app calibration).
     kUiNavBase = 1400,    // + AppPage: sidebar navigation
     kUiGoBase = 1410,     // + AppPage: in-page "go to" links
@@ -113,7 +116,7 @@ inline bool ui_is_wizard(int id) {
 
 inline bool ui_is_comfort_slider(int id) {
     return (id >= kUiBrightnessBase && id < kUiBrightnessBase + kComfortMaxScreens) ||
-           id == kUiFocusDim || id == kUiNightTintStrength;
+           id == kUiFocusDim || id == kUiNightTintStrength || id == kUiSharpStrength;
 }
 
 inline int ui_user_preset_id(size_t index) {
@@ -319,6 +322,8 @@ struct AppState {
     // Magnetic heading lock as reported by the engine status file ("mag"),
     // refreshed by poll_engine(); Unknown while no fresh status exists.
     HeadingLockState heading_lock = HeadingLockState::Unknown;
+    // The engine's late-frame numbers; kept after it stops, until the next start.
+    SmoothnessStatus smoothness;
     // Exact 120 Hz mode of the virtual-display driver (Settings page); the
     // registry half is refreshed with the expensive checks.
     ExactRefreshState exact_refresh;
@@ -332,6 +337,10 @@ struct AppState {
 // Shared actions used by the window, the tray menu and the keyboard. They return
 // false with a human-readable reason instead of failing silently.
 bool start_engine(AppState& state, LaunchMode mode, std::wstring& error);
+// Keeps the text logs of a session that ended while no controller was there to
+// see it (app_shell/recent_sessions.h). At controller start and before the logs
+// are cleared.
+void file_unfinished_session_logs(AppState& state);
 void stop_engine(AppState& state);
 bool save_layout_to_disk(AppState& state, std::wstring& error);
 bool revert_layout_from_disk(AppState& state, std::wstring& error);

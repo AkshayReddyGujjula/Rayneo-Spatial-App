@@ -1,6 +1,7 @@
 #include "app_shell/app_window.h"
 
 #include "app_shell/process_power.h"
+#include "app_shell/recent_sessions.h"
 
 #include "app/engine_protocol.h"
 #include "app_shell/clock.h"
@@ -110,6 +111,10 @@ int* comfort_slider_target(ViewComfort& comfort, int id, int& minimum) {
     if (id == kUiNightTintStrength) {
         minimum = 0;
         return &comfort.night_tint_pct;
+    }
+    if (id == kUiSharpStrength) {
+        minimum = 0;
+        return &comfort.sharp_text_pct;
     }
     return nullptr;
 }
@@ -504,6 +509,7 @@ void AppWindow::on_end_session(bool ending) {
     cal_guide_window_.close();
     stop_calibration_gracefully(calibration_, kEndSessionCalibrationWaitMs);
     if (state_.engine.busy()) {
+        note_windows_ending(state_.paths.log_dir);
         state_.engine.abort_for_session_end();
     }
 }
@@ -1361,6 +1367,7 @@ void AppWindow::adjust_focused(WPARAM key) {
     };
     const Group groups[] = {{kUiStabiliseBase, kComfortStabiliseLevels},
                             {kUiDimModeBase, kDimModeCount},
+                            {kUiZoomBase, static_cast<int>(kZoomPctChoices.size())},
                             {kUiThemeBase, kThemeModeCount},
                             {kUiPredictBase, kPredictMsChoiceCount},
                             {kUiDisplayScaleBase, kDisplayScaleChoiceCount},
@@ -1714,6 +1721,13 @@ void AppWindow::execute(int id, int arg) {
         invalidate();
         return;
     }
+    if (id >= kUiZoomBase && id < kUiZoomBase + static_cast<int>(kZoomPctChoices.size())) {
+        state_.config.comfort.zoom_pct = kZoomPctChoices[static_cast<size_t>(id - kUiZoomBase)];
+        save_comfort(state_);
+        push_comfort_setting(state_, kUiZoomBase);
+        invalidate();
+        return;
+    }
     if (id >= kUiDimModeBase && id < kUiDimModeBase + kDimModeCount) {
         state_.config.comfort.dim_mode = static_cast<DimMode>(id - kUiDimModeBase);
         save_comfort(state_);
@@ -1935,6 +1949,11 @@ void AppWindow::execute(int id, int arg) {
             state_.config.comfort.sharp_text = !state_.config.comfort.sharp_text;
             save_comfort(state_);
             push_comfort_setting(state_, kUiSharpText);
+            break;
+        case kUiRestOnTable:
+            state_.config.comfort.rest_on_table = !state_.config.comfort.rest_on_table;
+            save_comfort(state_);
+            push_comfort_setting(state_, kUiRestOnTable);
             break;
         case kUiCursorToCenter:
             if (!state_.engine.send_command(kEngineMessageCursorToCenter, engine_error)) {

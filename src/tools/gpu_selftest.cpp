@@ -7,17 +7,24 @@
 // render the same scenes and the frames are compared pixel by pixel.
 // Runs on any D3D11 device (hardware or WARP), needs no display.
 
+#include "app/housekeeping.h"
+#include "app/shortcut_overlay.h"
+#include "app/shortcut_panel_image.h"
+#include "app/view_comfort.h"
 #include "capture/desktop_duplication.h"
 #include "capture/dirty_rects.h"
 #include "imu/pose_smoother.h"
 #include "layout/layout.h"
+#include "render/gpu_priority.h"
 #include "render/renderer.h"
 #include "render/screen_overlap.h"
+#include "render/screen_zoom.h"
 #include "tools/fake_duplication.h"
 #include "tools/legacy/legacy_desktop_duplication.h"
 #include "tools/legacy/legacy_renderer.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -26,6 +33,7 @@
 #include <memory>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
@@ -1004,10 +1012,74 @@ void test_unchanged_frames() {
     redraws("a cursor move", [&] { rig.set_cursor(0, u); });
     redraws("a brightness change", [&] { r.set_screen_color(1, 0.5f, 0.5f, 0.5f); });
     redraws("the sharper filter", [&] { r.set_sharp_text(true); });
+    redraws("a changed output level", [&] { r.set_output_level(0.5f); });
+    redraws("the way back to full brightness", [&] { r.set_output_level(1.0f); });
+    redraws("another strength of it", [&] { r.set_sharp_text(true, 70); });
+    redraws("a zoom step", [&] { r.set_zoom(1, 1.2f); });
+    redraws("the next zoom step", [&] { r.set_zoom(1, 1.3f); });
     drawn(shown);
     r.set_screen_color(1, 0.5f, 0.5f, 0.5f);
-    r.set_sharp_text(true);
+    r.set_sharp_text(true, 70);
+    r.set_zoom(1, 1.3f);
     check(!r.picture_changes(shown, 46.0f), "unchanged frames: setting the same values again is not");
+}
+
+// Resting glasses (app/rest_mode.h): level 0 is black everywhere, even under a
+// cursor that inverts what is below it, and level 1 is the picture as before.
+void test_output_level() {
+    Rng rng(31);
+    for (const auto mode : {gt::CursorShapeMode::Color, gt::CursorShapeMode::MaskedColor,
+                            gt::CursorShapeMode::Monochrome}) {
+        gt::Renderer r;
+        std::string error;
+        if (!r.init_offscreen(1280, 720, error)) {
+            check(false, "output level: offscreen start: " + error);
+            return;
+        }
+        const gt::Layout layout = gt::default_layout();
+        r.set_layout(layout, error);
+        DesktopImage white;
+        white.width = 480;
+        white.height = 270;
+        white.pixels.assign(480 * 270, 0xFFFFFFFFu);
+        const auto view = upload(r.device(), white);
+        CursorShape shape = make_cursor(rng, mode);
+        gt::CursorUpdate u = shape.update;
+        u.shape_pixels = shape.pixels.data();
+        u.shape_bytes = shape.pixels.size();
+        u.position_updated = true;
+        u.visible = true;
+        u.x = 230;
+        u.y = 130;
+        u.desktop_width = 480;
+        u.desktop_height = 270;
+        for (size_t s = 0; s < layout.screens.size(); ++s) {
+            r.set_screen_texture(s, view.Get(), error);
+            r.update_screen_cursor(s, u, error);
+        }
+        const auto shot = [&](float level) {
+            std::vector<uint32_t> pixels;
+            UINT w = 0;
+            UINT h = 0;
+            r.set_output_level(level);
+            r.render(head_pose(4.0f, 2.0f, 0.0f), 46.0f, 0.0f);
+            read_texture(r.device(), r.context(), r.target(), pixels, w, h);
+            return pixels;
+        };
+        const auto brightest = [](const std::vector<uint32_t>& p) {
+            uint32_t top = 0;
+            for (const uint32_t c : p) top = std::max({top, c & 255u, (c >> 8) & 255u, (c >> 16) & 255u});
+            return top;
+        };
+        const auto before = shot(1.0f);
+        const auto half = shot(0.5f);
+        const auto dark = shot(0.0f);
+        const auto after = shot(1.0f);
+        const std::string name = " (cursor kind " + std::to_string(static_cast<int>(mode)) + ")";
+        check(brightest(before) == 255u && brightest(dark) == 0u, "output level: 0 is black everywhere" + name);
+        check(brightest(half) > 120u && brightest(half) < 136u, "output level: half is half as bright" + name);
+        check(before == after, "output level: 1 gives the same picture back" + name);
+    }
 }
 
 // The sharper filter: flat areas stay exact, edges get more contrast, and
@@ -1076,6 +1148,693 @@ void test_sharp_text() {
             }
         }
         check(worst <= 1, "sharper text: flat areas keep their colour, " + name);
+    }
+}
+
+std::string g_picture_dir;  // argv[1]: pictures to look at
+
+void save_picture(const std::string& name, const std::vector<uint32_t>& pixels, UINT width, UINT height) {
+    if (g_picture_dir.empty()) return;
+    std::FILE* file = nullptr;
+    if (fopen_s(&file, (g_picture_dir + "/gpu_" + name + ".ppm").c_str(), "wb") != 0) return;
+    std::fprintf(file, "P6\n%u %u\n255\n", width, height);
+    std::vector<uint8_t> rgb;
+    rgb.reserve(pixels.size() * 3);
+    for (const uint32_t p : pixels) {
+        rgb.push_back(static_cast<uint8_t>(p >> 16));
+        rgb.push_back(static_cast<uint8_t>(p >> 8));
+        rgb.push_back(static_cast<uint8_t>(p));
+    }
+    std::fwrite(rgb.data(), 1, rgb.size(), file);
+    std::fclose(file);
+}
+
+// A desktop full of small ClearType text, as an editor or a browser shows it.
+DesktopImage text_desktop(UINT width, UINT height, COLORREF ink, COLORREF paper) {
+    DesktopImage image;
+    image.width = width;
+    image.height = height;
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = static_cast<LONG>(width);
+    info.bmiHeader.biHeight = -static_cast<LONG>(height);
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    void* bits = nullptr;
+    HDC dc = CreateCompatibleDC(nullptr);
+    HBITMAP bitmap = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    const HGDIOBJ old_bitmap = SelectObject(dc, bitmap);
+    RECT all{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
+    SetBkColor(dc, paper);
+    SetTextColor(dc, ink);
+    ExtTextOutW(dc, 0, 0, ETO_OPAQUE, &all, nullptr, 0, nullptr);
+    HFONT font = CreateFontW(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                             CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FF_DONTCARE, L"Segoe UI");
+    const HGDIOBJ old_font = SelectObject(dc, font);
+    const std::wstring line =
+        L"The quick brown fox jumps over the lazy dog 0123456789 (illicit will) [x+y] = {a_b}; "
+        L"Sphinx of black quartz, judge my vow. ";
+    for (int y = 2; y < static_cast<int>(height); y += 17) {
+        for (int x = 4; x < static_cast<int>(width); x += 700) {
+            TextOutW(dc, x, y, line.c_str(), static_cast<int>(line.size()));
+        }
+    }
+    GdiFlush();
+    const auto* source = static_cast<const uint32_t*>(bits);
+    image.pixels.assign(source, source + static_cast<size_t>(width) * height);
+    for (uint32_t& p : image.pixels) p |= 0xFF000000u;
+    SelectObject(dc, old_font);
+    SelectObject(dc, old_bitmap);
+    DeleteObject(font);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
+    return image;
+}
+
+int channel_of(uint32_t pixel, int shift) {
+    return static_cast<int>((pixel >> shift) & 255u);
+}
+
+int largest_difference(const std::vector<uint32_t>& a, const std::vector<uint32_t>& b) {
+    int worst = a.size() == b.size() ? 0 : 255;
+    for (size_t i = 0; i < a.size() && i < b.size(); ++i) {
+        for (int shift = 0; shift < 24; shift += 8) {
+            worst = std::max(worst, std::abs(channel_of(a[i], shift) - channel_of(b[i], shift)));
+        }
+    }
+    return worst;
+}
+
+// The strength slider of the sharper filter.
+void test_sharp_strength() {
+    gt::Renderer r;
+    std::string error;
+    constexpr UINT kW = 1920;
+    constexpr UINT kH = 1080;
+    if (!r.init_offscreen(kW, kH, error)) {
+        check(false, "sharpness: offscreen start: " + error);
+        return;
+    }
+    gt::Layout layout = gt::default_layout();
+    for (gt::ScreenLayout& s : layout.screens) {  // the shipped layout, with seams
+        s.width_m = 1.7f;
+        s.height_m = 0.95625f;
+    }
+    r.set_layout(layout, error);
+    check(r.uses_seams(), "sharpness: the test layout has seams");
+    DesktopImage black = text_desktop(1920, 1080, RGB(0, 0, 0), RGB(255, 255, 255));
+    DesktopImage grey = text_desktop(1920, 1080, RGB(64, 64, 64), RGB(176, 176, 176));
+    DesktopImage turned = black;
+    std::reverse(turned.pixels.begin(), turned.pixels.end());
+    const auto black_view = upload(r.device(), black);
+    const auto grey_view = upload(r.device(), grey);
+    const auto turned_view = upload(r.device(), turned);
+    const auto shot = [&](const auto& view, bool on, int pct, const gt::Quat& pose,
+                          gt::DesktopRotation rotation = gt::DesktopRotation::Identity) {
+        std::vector<uint32_t> pixels;
+        UINT w = 0;
+        UINT h = 0;
+        for (size_t s = 0; s < layout.screens.size(); ++s) {
+            r.set_screen_texture(s, view.Get(), error, rotation);
+        }
+        r.set_sharp_text(on, pct);
+        r.render(pose, 46.0f, 0.0f);
+        read_texture(r.device(), r.context(), r.target(), pixels, w, h);
+        return pixels;
+    };
+    const auto contrast = [](const std::vector<uint32_t>& p) {
+        double sum = 0.0;
+        for (size_t y = 200; y < 880; ++y) {
+            for (size_t x = 200; x < 1720; ++x) {
+                sum += std::abs(channel_of(p[y * kW + x], 8) - channel_of(p[y * kW + x + 1], 8));
+            }
+        }
+        return sum / (680.0 * 1520.0);
+    };
+    const auto colour = [](const std::vector<uint32_t>& p) {  // how coloured the text looks
+        double sum = 0.0;
+        for (size_t y = 200; y < 880; ++y) {
+            for (size_t x = 200; x < 1720; ++x) {
+                const uint32_t v = p[y * kW + x];
+                const int red = channel_of(v, 16), green = channel_of(v, 8), blue = channel_of(v, 0);
+                sum += std::max({red, green, blue}) - std::min({red, green, blue});
+            }
+        }
+        return sum / (680.0 * 1520.0);
+    };
+    const auto ringing = [](const std::vector<uint32_t>& p) {  // beyond ink or paper of `grey`
+        int worst = 0;
+        for (size_t y = 200; y < 880; ++y) {
+            for (size_t x = 200; x < 1720; ++x) {
+                const int v = channel_of(p[y * kW + x], 8);
+                worst = std::max({worst, 64 - v, v - 176});
+            }
+        }
+        return worst;
+    };
+
+    // How much bolder or thinner single words get than their neighbours: the
+    // ink of 24x17 pixel blocks against the plain picture.
+    const auto unevenness = [](const std::vector<uint32_t>& p, const std::vector<uint32_t>& reference) {
+        double sum = 0.0;
+        double squares = 0.0;
+        int count = 0;
+        for (size_t top = 200; top + 17 <= 880; top += 17) {
+            for (size_t left = 200; left + 24 <= 1720; left += 24) {
+                double ink = 0.0;
+                double plain_ink = 0.0;
+                for (size_t y = top; y < top + 17; ++y) {
+                    for (size_t x = left; x < left + 24; ++x) {
+                        ink += 255 - channel_of(p[y * kW + x], 8);
+                        plain_ink += 255 - channel_of(reference[y * kW + x], 8);
+                    }
+                }
+                if (plain_ink < 10.0 * 17 * 24) continue;  // hardly any text
+                const double ratio = ink / plain_ink;
+                sum += ratio;
+                squares += ratio * ratio;
+                ++count;
+            }
+        }
+        const double mean = sum / count;
+        return std::sqrt(std::max(0.0, squares / count - mean * mean));
+    };
+
+    // The default slider position: the filter as it was before the slider,
+    // worked out again here from the desktop image.
+    {
+        const auto drawn = shot(grey_view, true, gt::kSharpnessDefaultPct, gt::Quat{});
+        const auto texel = [&](int x, int y) {
+            x = std::clamp(x, 0, 1919);
+            y = std::clamp(y, 0, 1079);
+            return static_cast<double>(channel_of(grey.pixels[static_cast<size_t>(y) * 1920 + static_cast<size_t>(x)], 8));
+        };
+        const auto weights = [](double f) {
+            return std::array<double, 4>{f * (-0.5 + f * (1.0 - 0.5 * f)), 1.0 + f * f * (-2.5 + 1.5 * f),
+                                         f * (0.5 + f * (2.0 - 1.5 * f)), f * f * (-0.5 + 0.5 * f)};
+        };
+        const double half_view = 2.0 * std::tan(23.0 * 3.14159265358979 / 180.0);
+        double error_sum = 0.0;
+        double plain_sum = 0.0;
+        int count = 0;
+        for (int py = 200; py < 880; py += 3) {
+            for (int px = 200; px < 1720; px += 3) {
+                const double sx = ((px + 0.5) / kW * 2.0 - 1.0) * half_view;
+                const double sy = ((py + 0.5) / kH * 2.0 - 1.0) * half_view * kH / kW;
+                const double tx = (sx / 1.7f + 0.5) * 1920.0 - 0.5;
+                const double ty = (sy / 0.95625f + 0.5) * 1080.0 - 0.5;
+                const int ix = static_cast<int>(std::floor(tx));
+                const int iy = static_cast<int>(std::floor(ty));
+                const auto wx = weights(tx - ix);
+                const auto wy = weights(ty - iy);
+                double sum = 0.0;
+                double weight = 0.0;
+                for (int j = 0; j < 4; ++j) {
+                    for (int i = 0; i < 4; ++i) {
+                        if ((i == 0 || i == 3) && (j == 0 || j == 3)) continue;  // the left-out corners
+                        const double w = wx[static_cast<size_t>(i)] * wy[static_cast<size_t>(j)];
+                        sum += w * texel(ix + i - 1, iy + j - 1);
+                        weight += w;
+                    }
+                }
+                const double fx = tx - ix, fy = ty - iy;
+                const double plain = (texel(ix, iy) * (1 - fx) + texel(ix + 1, iy) * fx) * (1 - fy) +
+                                     (texel(ix, iy + 1) * (1 - fx) + texel(ix + 1, iy + 1) * fx) * fy;
+                const double got = channel_of(drawn[static_cast<size_t>(py) * kW + static_cast<size_t>(px)], 8);
+                error_sum += std::fabs(got - sum / weight);
+                plain_sum += std::fabs(got - plain);
+                ++count;
+            }
+        }
+        std::printf("  default strength: mean difference %.3f/255 from the original formula, %.3f from bilinear\n",
+                    error_sum / count, plain_sum / count);
+        check(error_sum / count < 0.5 && plain_sum / count > 1.0,
+              "sharpness: the default strength is the original filter");
+    }
+
+    const gt::Quat pose = head_pose(0.013f, 0.007f, 0.6f);
+    const auto plain = shot(black_view, false, 50, pose);
+    check(shot(black_view, true, 0, pose) == plain, "sharpness: strength 0 is the plain picture");
+    const auto standard = shot(black_view, true, 50, pose);
+    check(standard == shot(black_view, true, 50, pose) && standard != plain, "sharpness: 50 is repeatable");
+    const int below = largest_difference(standard, shot(black_view, true, 49, pose));
+    const int above = largest_difference(standard, shot(black_view, true, 51, pose));
+    std::printf("  one step from the default: at most %d/255 below, %d/255 above\n", below, above);
+    check(below > 0 && above > 0 && below <= 4 && above <= 4, "sharpness: no jump next to the default");
+    save_picture("sharp_off", plain, kW, kH);
+    double last_contrast = contrast(plain);
+    const double plain_colour = colour(plain);
+    int default_ringing = 0;
+    bool rising = true;
+    bool calm = true;
+    double most_uneven = 0.0;
+    std::printf("  strength   edge contrast   colour   ringing on grey   uneven\n");
+    std::printf("  %8s %15.2f %8.2f %17d %8.3f\n", "off", last_contrast, plain_colour,
+                ringing(shot(grey_view, false, 50, pose)), 0.0);
+    for (const int pct : {25, 50, 75, 100}) {
+        const auto picture = shot(black_view, true, pct, pose);
+        const int rings = ringing(shot(grey_view, true, pct, pose));
+        const double c = contrast(picture);
+        std::printf("  %8d %15.2f %8.2f %17d %8.3f\n", pct, c, colour(picture), rings, unevenness(picture, plain));
+        most_uneven = std::max(most_uneven, unevenness(picture, plain));
+        rising = rising && c > last_contrast * 1.01;
+        last_contrast = c;
+        if (pct == 50) default_ringing = rings;
+        if (pct > 50) calm = calm && rings <= default_ringing;
+        save_picture("sharp_" + std::to_string(pct), picture, kW, kH);
+    }
+    check(rising, "sharpness: every quarter of the slider adds edge contrast");
+    check(calm, "sharpness: beyond the default nothing rings more than the default");
+
+    check(most_uneven < 0.055, "sharpness: words keep an even weight up to the end of the slider");
+
+    // Rotated screens and seams use their own shaders.
+    const gt::Quat at_seam = head_pose(22.5f, 0.0f, 0.3f);
+    for (const int pct : {25, 100}) {
+        const std::string name = " at " + std::to_string(pct);
+        const int rotated = largest_difference(
+            shot(black_view, true, pct, pose),
+            shot(turned_view, true, pct, pose, gt::DesktopRotation::Rotate180));
+        std::printf("  strength %d: a turned desktop differs by at most %d/255\n", pct, rotated);
+        // The chip rounds texture positions to 1/256 texel, up to 2/255 here,
+        // and the strength multiplies that. Limits that jump where a point
+        // enters the next group of four texels gave 42.
+        check(rotated <= (pct > 50 ? 6 : 3), "sharpness: a rotated screen looks the same" + name);
+        const auto seam = shot(black_view, true, pct, at_seam);
+        const auto seam_standard = shot(black_view, true, 50, at_seam);
+        const double change = contrast(seam) - contrast(seam_standard);
+        // Both halves of the view: each side of the seam must follow the slider.
+        int64_t moved[2] = {0, 0};
+        for (size_t y = 200; y < 880; ++y) {
+            for (size_t x = 200; x < 1720; ++x) moved[x >= kW / 2] += seam[y * kW + x] != seam_standard[y * kW + x];
+        }
+        check((pct > 50 ? change > 0.0 : change < 0.0) && moved[0] > 20000 && moved[1] > 20000,
+              "sharpness: screens at a seam follow the slider" + name);
+    }
+    // The filter gets the size of the desktop image as a number. After images of
+    // another size, and after none at all (the label picture), it must be the
+    // size of what is drawn now: the same picture as from a new renderer.
+    {
+        const DesktopImage narrow = text_desktop(1366, 768, RGB(0, 0, 0), RGB(255, 255, 255));
+        const auto picture = [&](gt::Renderer& renderer, const auto& view, int pct) {
+            std::vector<uint32_t> pixels;
+            UINT w = 0;
+            UINT h = 0;
+            bool set = true;
+            for (size_t s = 0; s < layout.screens.size(); ++s) {
+                set = renderer.set_screen_texture(s, view.Get(), error) && set;
+            }
+            renderer.set_sharp_text(true, pct);
+            renderer.render(pose, 46.0f, 0.0f);
+            check(set && read_texture(renderer.device(), renderer.context(), renderer.target(), pixels, w, h) &&
+                      w == kW && h == kH,
+                  "sharpness: picture drawn and read");
+            return pixels;
+        };
+        gt::Renderer fresh;
+        check(fresh.init_offscreen(kW, kH, error) && fresh.set_layout(layout, error),
+              "sharpness: second renderer");
+        const auto narrow_view = upload(r.device(), narrow);
+        const auto fresh_view = upload(fresh.device(), narrow);
+        const ComPtr<ID3D11ShaderResourceView> none;
+        for (const int pct : {50, 100}) {
+            const auto label = picture(fresh, none, pct);
+            const auto expected = picture(fresh, fresh_view, pct);
+            check(narrow_view && fresh_view && expected != label, "sharpness: the desktop is drawn, not the label");
+            picture(r, black_view, pct);
+            check(picture(r, narrow_view, pct) == expected && picture(r, none, pct) == label &&
+                      picture(r, narrow_view, pct) == expected,
+                  "sharpness: follows a change of the desktop size at " + std::to_string(pct));
+        }
+    }
+    DesktopImage flat;
+    flat.width = 640;
+    flat.height = 360;
+    flat.pixels.assign(640 * 360, 0xFF6E5A3Cu);
+    const auto flat_view = upload(r.device(), flat);
+    const auto flat_plain = shot(flat_view, false, 50, pose);
+    int worst = 0;
+    for (const int pct : {10, 75, 100}) worst = std::max(worst, largest_difference(flat_plain, shot(flat_view, true, pct, pose)));
+    check(worst <= 1, "sharpness: flat areas keep their colour at every strength");
+}
+
+// The zoom shortcut: the zoomed screen is drawn whole and in front, everything
+// it does not cover stays as it was, and it leaves no trace afterwards.
+void test_zoom() {
+    constexpr int kW = 1280;
+    constexpr int kH = 720;
+    gt::Renderer r;
+    std::string error;
+    if (!r.init_offscreen(kW, kH, error)) {
+        check(false, "zoom: offscreen start: " + error);
+        return;
+    }
+    const auto snap = [&](const gt::Quat& pose) {
+        std::vector<uint32_t> pixels;
+        UINT w = 0;
+        UINT h = 0;
+        r.render(pose, 46.0f, 0.0f);
+        read_texture(r.device(), r.context(), r.target(), pixels, w, h);
+        return pixels;
+    };
+    gt::Layout seams = gt::default_layout();
+    for (gt::ScreenLayout& s : seams.screens) {
+        s.width_m = 1.7f;
+        s.height_m = 0.95625f;
+    }
+    gt::Layout stacked = seams;  // heavy overlap: needs the depth buffer
+    stacked.screens[2].yaw_deg = 20.0f;
+    stacked.screens[2].distance_m = 1.6f;
+    constexpr uint32_t kColours[3] = {0xFF204060u, 0xFF60A040u, 0xFFA04070u};
+    Rng rng(5);
+    CursorShape shape = make_cursor(rng, gt::CursorShapeMode::Color);
+    for (const gt::Layout* layout : {&seams, &stacked}) {
+        const std::string kind = layout == &seams ? "seams" : "depth buffer";
+        r.set_layout(*layout, error);
+        check(layout == &seams ? r.uses_seams() : r.uses_depth(), "zoom: the test layout uses " + kind);
+        for (size_t s = 0; s < 3; ++s) {
+            DesktopImage flat;
+            flat.width = 64;
+            flat.height = 36;
+            flat.pixels.assign(64 * 36, kColours[s]);
+            const auto view = upload(r.device(), flat);
+            r.set_screen_texture(s, view.Get(), error);
+        }
+        int64_t wrong = 0;
+        int64_t covered = 0;
+        bool restored = true;
+        bool changes = true;
+        for (const float yaw : {0.0f, -12.0f, -22.5f, -40.0f, 25.0f}) {
+            const gt::Quat pose = head_pose(yaw, 3.0f, 4.0f);
+            DirectX::XMFLOAT4X4 view;
+            DirectX::XMStoreFloat4x4(&view, gt::camera_view_matrix(pose, gt::CameraSigns{}));
+            const auto before = snap(pose);
+            for (int screen = 0; screen < 3; ++screen) {
+                for (const float factor : {1.02f, 1.5f}) {
+                    changes = r.set_zoom(screen, factor) && changes;
+                    const auto zoomed = snap(pose);
+                    const gt::ScreenLayout drawn = gt::zoomed_screen(layout->screens[static_cast<size_t>(screen)], factor);
+                    gt::ScreenLayout inner = drawn, outer = drawn;
+                    inner.width_m *= 0.997f;
+                    inner.height_m *= 0.997f;
+                    outer.width_m *= 1.003f;
+                    outer.height_m *= 1.003f;
+                    const auto inner_quad = gt::make_screen_quad(inner);
+                    const auto outer_quad = gt::make_screen_quad(outer);
+                    const double tan_x = std::tan(23.0 * 3.14159265358979 / 180.0);
+                    for (int py = 0; py < kH; py += 2) {
+                        for (int px = 0; px < kW; px += 2) {
+                            const double cx = ((px + 0.5) / kW * 2.0 - 1.0) * tan_x;
+                            const double cy = (1.0 - (py + 0.5) / kH * 2.0) * tan_x * kH / kW;
+                            const double x = cx * view._11 + cy * view._12 + view._13;
+                            const double y = cx * view._21 + cy * view._22 + view._23;
+                            const double z = cx * view._31 + cy * view._32 + view._33;
+                            const size_t i = static_cast<size_t>(py) * kW + static_cast<size_t>(px);
+                            if (quad_contains(inner_quad, x, y, z)) {
+                                ++covered;
+                                wrong += (zoomed[i] & 0xFFFFFFu) != (kColours[screen] & 0xFFFFFFu);
+                            } else if (!quad_contains(outer_quad, x, y, z)) {
+                                wrong += zoomed[i] != before[i];
+                            }
+                        }
+                    }
+                }
+            }
+            r.set_zoom(-1, 1.5f);
+            restored = restored && snap(pose) == before;
+        }
+        std::printf("  %s: %lld pixels of zoomed screens checked, %lld wrong\n", kind.c_str(),
+                    static_cast<long long>(covered), static_cast<long long>(wrong));
+        check(covered > 500000 && wrong == 0, "zoom: drawn whole, in front, and nothing else changes, " + kind);
+        check(changes, "zoom: every new size is reported as a change, " + kind);
+        check(restored, "zoom: putting the screen back gives the same picture as before, " + kind);
+
+        // Pointers: the neighbour's is drawn in front of the zoomed screen.
+        const auto put_cursor = [&](size_t s, bool visible, int x) {
+            gt::CursorUpdate u = shape.update;
+            u.shape_pixels = shape.pixels.data();
+            u.shape_bytes = shape.pixels.size();
+            u.position_updated = true;
+            u.visible = visible;
+            u.x = x;
+            u.y = 135;
+            u.desktop_width = 480;
+            u.desktop_height = 270;
+            r.update_screen_cursor(s, u, error);
+        };
+        const gt::Quat pose = head_pose(-17.0f, 0.0f, 0.0f);
+        put_cursor(1, false, 0);
+        const auto rest = snap(pose);
+        r.set_zoom(2, 1.5f);
+        const auto clean = snap(pose);
+        put_cursor(1, true, 400);
+        const bool neighbour_shown = snap(pose) != clean;
+        r.set_zoom(-1, 1.0f);
+        const bool neighbour_back = layout != &seams || snap(pose) != rest;
+        r.set_zoom(2, 1.5f);
+        put_cursor(1, false, 0);
+        put_cursor(2, true, 200);
+        const bool own_shown = snap(pose) != clean;
+        put_cursor(2, false, 0);
+        check(neighbour_shown && neighbour_back && own_shown,
+              "zoom: a neighbour's pointer stays visible in front of it, and so does its own, " + kind);
+        check(!r.set_zoom(2, 1.5f) && r.set_zoom(7, 1.5f) && !r.set_zoom(0, 1.0f) && snap(pose) == rest,
+              "zoom: a screen that does not exist, or a factor of 1, means none, " + kind);
+        r.set_zoom(2, 1.5f);
+        const std::vector<std::optional<size_t>> keep{0, 1, 2};
+        r.set_layout(*layout, error, keep);
+        check(snap(pose) == rest && !r.set_zoom(-1, 1.0f), "zoom: a new layout ends it, " + kind);
+    }
+
+    // Pictures: desktops full of text, before and after.
+    if (g_picture_dir.empty()) return;
+    gt::Renderer big;
+    if (!big.init_offscreen(1920, 1080, error)) return;
+    big.set_layout(seams, error);
+    const COLORREF papers[3] = {RGB(232, 240, 255), RGB(255, 255, 255), RGB(255, 240, 226)};
+    for (size_t s = 0; s < 3; ++s) {
+        big.set_screen_texture(s, upload(big.device(), text_desktop(1920, 1080, RGB(20, 20, 20), papers[s])).Get(), error);
+    }
+    const auto save = [&](const std::string& name, const gt::Quat& pose) {
+        std::vector<uint32_t> pixels;
+        UINT w = 0;
+        UINT h = 0;
+        big.render(pose, 46.0f, 0.0f);
+        read_texture(big.device(), big.context(), big.target(), pixels, w, h);
+        save_picture(name, pixels, w, h);
+    };
+    const gt::Quat pose = head_pose(-18.0f, 0.0f, 0.0f);
+    save("zoom_side_before", pose);
+    big.set_zoom(2, 1.25f);
+    save("zoom_side_halfway", pose);
+    big.set_zoom(2, 1.5f);
+    save("zoom_side_full", pose);
+    big.set_zoom(1, 1.5f);
+    save("zoom_centre_full", head_pose(0.0f, 0.0f, 0.0f));
+}
+
+// The list of shortcuts in the glasses (Ctrl+Shift+Z held).
+void test_shortcut_panel() {
+    std::string error;
+    constexpr int kW = 1920;
+    constexpr int kH = 1080;
+    gt::Renderer r;      // with the panel
+    gt::Renderer plain;  // never sees one
+    if (!r.init_offscreen(kW, kH, error) || !plain.init_offscreen(kW, kH, error)) {
+        check(false, "shortcuts panel: offscreen start: " + error);
+        return;
+    }
+    const gt::Quat pose = head_pose(-9.0f, 2.0f, 3.0f);
+    const auto snap = [&](gt::Renderer& which) {
+        std::vector<uint32_t> pixels;
+        UINT w = 0;
+        UINT h = 0;
+        which.render(pose, 46.0f, 0.0f);
+        read_texture(which.device(), which.context(), which.target(), pixels, w, h);
+        return pixels;
+    };
+    gt::Layout seams = gt::default_layout();
+    for (gt::ScreenLayout& s : seams.screens) {
+        s.width_m = 1.7f;
+        s.height_m = 0.95625f;
+    }
+    gt::Layout stacked = seams;
+    stacked.screens[2].yaw_deg = 20.0f;
+    stacked.screens[2].distance_m = 1.6f;
+    const DesktopImage desktop = text_desktop(1920, 1080, RGB(20, 20, 20), RGB(255, 250, 240));
+    Rng rng(8);
+    const CursorShape shape = make_cursor(rng, gt::CursorShapeMode::Color);
+    const auto prepare = [&](gt::Renderer& which, const gt::Layout& layout) {
+        which.set_layout(layout, error);
+        const auto view = upload(which.device(), desktop);
+        for (size_t s = 0; s < 3; ++s) which.set_screen_texture(s, view.Get(), error);
+        gt::CursorUpdate u = shape.update;
+        u.shape_pixels = shape.pixels.data();
+        u.shape_bytes = shape.pixels.size();
+        u.position_updated = true;
+        u.visible = true;
+        u.x = 900;
+        u.y = 500;
+        u.desktop_width = 1920;
+        u.desktop_height = 1080;
+        which.update_screen_cursor(1, u, error);
+    };
+    prepare(r, seams);
+    prepare(plain, seams);
+
+    // The whole path, with the keys and the clock played by the test. The
+    // worker starts late, so the wait for the picture is covered as well.
+    gt::ShortcutOverlay overlay;
+    gt::Housekeeper keeper;
+    const gt::Rgb white{};
+    double now = 10.0;
+    const auto turn = [&](bool keys, const gt::Rgb& tint) {
+        overlay.update(now += 1.0 / 120.0, keys, tint, r, keeper);
+        const bool draw = r.needs_render(pose, 46.0f) && r.picture_changes(pose, 46.0f);
+        if (draw) r.render(pose, 46.0f, 0.0f);
+        return draw;
+    };
+    overlay.set_refused(gt::shortcut_bit(gt::kHotkeyTogglePitch));
+    const auto before = snap(r);
+    check(before == snap(plain), "shortcuts panel: before the first use the picture is that of a renderer without it");
+    overlay.press();
+    bool drew_early = false;
+    for (int i = 0; i < 20; ++i) drew_early = turn(true, white) || drew_early;
+    check(!drew_early && overlay.active(), "shortcuts panel: nothing is drawn while its picture is being made");
+    keeper.start([] {}, 0.05);
+    int fade_in = 0;
+    for (int i = 0; i < 1000 && fade_in == 0; ++i) {
+        fade_in = turn(true, white) ? 1 : 0;
+        if (fade_in == 0) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    while (fade_in > 0 && fade_in < 100 && turn(true, white)) ++fade_in;
+    bool steady = true;
+    for (int i = 0; i < 50; ++i) steady = !turn(true, white) && steady;
+    std::printf("  shortcuts panel: %d frames of fading in at 120 Hz\n", fade_in);
+    check(fade_in >= 11 && fade_in <= 14, "shortcuts panel: every frame of the fade is drawn");
+    check(steady && overlay.active(), "shortcuts panel: once it is fully shown, unchanged frames are skipped again");
+
+    // Every pixel against the painted picture: 90% panel, 10% of what is behind.
+    gt::ShortcutPanelImage painted;
+    gt::paint_shortcut_panel(kW, kH, gt::shortcut_bit(gt::kHotkeyTogglePitch), painted, error);
+    const int left = (kW - painted.image.width) / 2;
+    const int top = (kH - painted.image.height) / 2;
+    const auto compare = [&](const std::vector<uint32_t>& behind, const std::vector<uint32_t>& shown,
+                             const gt::Rgb& tint, const std::string& name) {
+        int64_t outside = 0;
+        int worst = 0;
+        for (int y = 0; y < kH; ++y) {
+            for (int x = 0; x < kW; ++x) {
+                const size_t i = static_cast<size_t>(y) * kW + static_cast<size_t>(x);
+                const int px = x - left;
+                const int py = y - top;
+                if (px < 0 || py < 0 || px >= painted.image.width || py >= painted.image.height) {
+                    outside += behind[i] != shown[i];
+                    continue;
+                }
+                const uint32_t p = painted.image.pixels[static_cast<size_t>(py) * static_cast<size_t>(painted.image.width) +
+                                                        static_cast<size_t>(px)];
+                const float cover = 0.9f * static_cast<float>(p >> 24) / 255.0f;
+                const float tints[3] = {tint.b, tint.g, tint.r};
+                for (int c = 0; c < 3; ++c) {
+                    const float want = 0.9f * tints[c] * static_cast<float>(channel_of(p, 8 * c)) +
+                                       (1.0f - cover) * static_cast<float>(channel_of(behind[i], 8 * c));
+                    worst = std::max(worst, std::abs(channel_of(shown[i], 8 * c) - static_cast<int>(std::lround(want))));
+                }
+            }
+        }
+        std::printf("  shortcuts panel, %s: %lld pixels outside it differ, inside at most %d/255 off\n", name.c_str(),
+                    static_cast<long long>(outside), worst);
+        check(outside == 0 && worst <= 1, "shortcuts panel: 90% over the picture, nothing outside changes, " + name);
+    };
+    const auto shown = snap(r);
+    compare(before, shown, white, "plain");
+    // One pixel by hand: the panel's background (25,28,35) left of the text.
+    const size_t spot = static_cast<size_t>(kH / 2) * kW + static_cast<size_t>(left + 20);
+    const int blue = static_cast<int>(std::lround(0.9 * 35 + 0.1 * channel_of(before[spot], 0)));
+    const int red = static_cast<int>(std::lround(0.9 * 25 + 0.1 * channel_of(before[spot], 16)));
+    std::printf("  one background pixel: behind %06X, shown %06X\n", before[spot] & 0xFFFFFFu, shown[spot] & 0xFFFFFFu);
+    check(std::abs(channel_of(shown[spot], 0) - blue) <= 1 && std::abs(channel_of(shown[spot], 16) - red) <= 1,
+          "shortcuts panel: the background is 90% opaque");
+
+    // Night tint, a zoomed screen with a pointer, and overlapping screens.
+    const gt::Rgb warm = gt::night_tint_rgb(60);
+    check(turn(true, warm) && !turn(true, warm), "shortcuts panel: a new night tint is drawn once");
+    for (gt::Renderer* each : {&r, &plain}) each->set_zoom(1, 1.5f);
+    compare(snap(plain), snap(r), warm, "zoomed screen and night tint");
+    for (gt::Renderer* each : {&r, &plain}) prepare(*each, stacked);
+    check(r.uses_depth(), "shortcuts panel: the test layout uses the depth buffer");
+    compare(snap(plain), snap(r), warm, "overlapping screens");
+    r.set_output_level(0.0f);
+    const auto dark = snap(r);
+    check(std::all_of(dark.begin(), dark.end(), [](uint32_t p) { return (p & 0xFFFFFFu) == 0; }),
+          "shortcuts panel: a resting picture stays black");
+    r.set_output_level(1.0f);
+    prepare(r, seams);
+    prepare(plain, seams);
+    snap(r);
+
+    int fade_out = 0;
+    while (overlay.active() && fade_out < 100) fade_out += turn(false, warm) ? 1 : 0;
+    check(fade_out >= 11 && fade_out <= 14 && !overlay.active(), "shortcuts panel: every frame of the fade-out is drawn");
+    check(!r.picture_changes(pose, 46.0f) && snap(r) == snap(plain),
+          "shortcuts panel: it leaves no trace, and frames are skipped again");
+    overlay.press();
+    turn(true, white);
+    check(turn(true, white), "shortcuts panel: the second time it is there at once");
+    for (int i = 0; i < 20; ++i) turn(true, white);
+    const bool was_shown = snap(r) != snap(plain);
+    overlay.hide(r);
+    check(was_shown && !overlay.active() && r.picture_changes(pose, 46.0f) && snap(r) == snap(plain),
+          "shortcuts panel: gone at once when the workspace closes, with the keys still down");
+    keeper.stop();
+
+    constexpr gt::ShortcutSet kAllRefused = ~gt::ShortcutSet{0};
+    for (const auto& [w, h] : {std::pair{1280, 720}, {1920, 1080}, {1920, 1200}, {2560, 1440}, {3840, 2160}}) {
+        bool ok = true;
+        for (const gt::ShortcutSet refused : {gt::ShortcutSet{0}, kAllRefused}) {
+            gt::ShortcutPanelImage p;
+            ok = gt::paint_shortcut_panel(w, h, refused, p, error) && ok;
+            std::vector<gt::HotkeyId> wanted;
+            for (const gt::Shortcut& s : gt::kShortcuts) wanted.push_back(s.id);
+            ok = ok && p.fits && p.listed == wanted;
+            std::printf("  shortcuts panel for %dx%d%s: %dx%d (%.0f%% x %.0f%%)\n", w, h, refused ? ", all refused" : "",
+                        p.image.width, p.image.height, 100.0 * p.image.width / w, 100.0 * p.image.height / h);
+        }
+        check(ok, "shortcuts panel: lists every registered shortcut and fits on " + std::to_string(w) + "x" + std::to_string(h));
+    }
+
+    // No picture possible (a display without a size stands in for any failure).
+    gt::Renderer broken;
+    gt::ShortcutOverlay unlucky;
+    gt::Housekeeper worker;
+    unlucky.press();
+    unlucky.update(1.0, true, white, broken, worker);
+    worker.start([] {}, 0.05);
+    worker.stop();  // runs what was posted
+    unlucky.update(1.1, true, white, broken, worker);
+    check(!unlucky.active(), "shortcuts panel: a failure hides it and nothing else happens");
+
+    if (g_picture_dir.empty()) return;
+    for (const auto& [w, h] : {std::pair{1920, 1080}, {2560, 1440}}) {
+        gt::Renderer big;
+        if (!big.init_offscreen(static_cast<uint32_t>(w), static_cast<uint32_t>(h), error)) return;
+        big.set_layout(seams, error);
+        const COLORREF papers[3] = {RGB(232, 240, 255), RGB(255, 255, 255), RGB(30, 32, 38)};
+        for (size_t s = 0; s < 3; ++s) {
+            const COLORREF ink = s == 2 ? RGB(210, 215, 225) : RGB(20, 20, 20);
+            big.set_screen_texture(s, upload(big.device(), text_desktop(1920, 1080, ink, papers[s])).Get(), error);
+        }
+        gt::ShortcutPanelImage p;
+        gt::paint_shortcut_panel(w, h, gt::shortcut_bit(gt::kHotkeyTogglePitch), p, error);
+        big.set_panel(gt::OverlayPanel::create(big.device(), p.image, error));
+        big.set_panel_look(gt::ShortcutOverlay::kOpacity, 1.0f, 1.0f, 1.0f);
+        std::vector<uint32_t> pixels;
+        UINT tw = 0;
+        UINT th = 0;
+        big.render(head_pose(-12.0f, 1.0f, 0.0f), 46.0f, 0.0f);
+        read_texture(big.device(), big.context(), big.target(), pixels, tw, th);
+        save_picture("shortcuts_" + std::to_string(w) + "x" + std::to_string(h), pixels, tw, th);
     }
 }
 
@@ -1232,10 +1991,50 @@ void test_renderer() {
     rig.shipping.shutdown();
 }
 
+// Which class is asked for, and that starting the renderer on a window really
+// puts this process into it. Last: the class stays for the whole process.
+void test_gpu_priority() {
+    const auto choose = [](bool avoid_realtime, std::vector<gt::GpuClass> accepted) {
+        std::string asked;
+        const gt::GpuClass got = gt::choose_gpu_class(avoid_realtime, [&](gt::GpuClass wanted) {
+            asked += std::string(gt::gpu_class_name(wanted)) + " ";
+            return std::find(accepted.begin(), accepted.end(), wanted) != accepted.end();
+        });
+        return asked + "-> " + gt::gpu_class_name(got);
+    };
+    using enum gt::GpuClass;
+    check(choose(false, {Realtime, High}) == "realtime -> realtime", "graphics priority: realtime first");
+    check(choose(false, {High}) == "realtime high -> high", "graphics priority: high when realtime is refused");
+    check(choose(false, {}) == "realtime high -> normal", "graphics priority: carries on when all is refused");
+    check(choose(true, {Realtime, High}) == "high -> high",
+          "graphics priority: no realtime where it is risky");
+    check(gt::realtime_is_risky(0x10DE, true) && !gt::realtime_is_risky(0x10DE, false) &&
+              !gt::realtime_is_risky(0x8086, true) && !gt::realtime_is_risky(0x1002, true),
+          "graphics priority: risky only on NVIDIA with hardware scheduling");
+
+    const HWND window = CreateWindowExW(0, L"Static", L"gpu_selftest", WS_POPUP, 0, 0, 64, 64, nullptr,
+                                        nullptr, GetModuleHandleW(nullptr), nullptr);
+    gt::Renderer renderer;
+    std::string error;
+    const gt::GpuClass before = gt::current_gpu_class();
+    if (window == nullptr || !renderer.init(window, 64, 64, error)) {
+        std::printf("  graphics priority: no window or no graphics hardware here, live part skipped (%s)\n",
+                    error.c_str());
+    } else {
+        const gt::GpuClass after = gt::current_gpu_class();
+        std::printf("  graphics priority of this process: %s before, %s with the renderer\n",
+                    gt::gpu_class_name(before), gt::gpu_class_name(after));
+        check(before == Normal && after != Normal, "graphics priority: the renderer raises it");
+    }
+    renderer.shutdown();
+    if (window != nullptr) DestroyWindow(window);
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc > 1) g_picture_dir = argv[1];
     test_copy_plan();
     test_overlap();
 
@@ -1260,8 +2059,13 @@ int main() {
     test_capture_new_size(device.Get(), context.Get());
     test_capture_placeholder(device.Get(), context.Get());
     test_unchanged_frames();
+    test_output_level();
     test_sharp_text();
+    test_sharp_strength();
+    test_zoom();
+    test_shortcut_panel();
     test_renderer();
+    test_gpu_priority();
     std::printf("gpu_selftest: %s (%d failures)\n", g_failures == 0 ? "PASS" : "FAIL", g_failures);
     return g_failures == 0 ? 0 : 1;
 }

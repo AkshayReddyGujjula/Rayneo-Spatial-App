@@ -48,6 +48,44 @@ switch on the Comfort page uses a Catmull-Rom filter instead (five reads per pix
 `gpu_selftest` the mean contrast of one-pixel lines rises from 56.0 to 66.3; flat areas keep their colour and
 off is the same shader as before. The cursor is not sharpened.
 
+The strength slider (`render/sharpness.h`) moves along the line from the bilinear picture (0 %) to this filter
+(50 %, the default, the same shader as before) and as far again beyond it (100 %). Softer costs one more texture
+read. Sharper costs three gathers, which also give the limits that keep it calm: each colour channel stays between
+the four texels around the point, or the 50 % picture where that already lies outside them. Printed by
+`gpu_selftest` for small ClearType text (contrast and colour out of 255; "uneven" is how much the weight of single
+words varies):
+
+| Strength | Edge contrast | Colour | Ringing on grey text | Uneven |
+|---|---:|---:|---:|---:|
+| off, 0 | 29.33 | 19.37 | 0 | 0.000 |
+| 25 | 31.85 | 20.91 | 12 | 0.010 |
+| 50 (default) | 34.38 | 22.45 | 25 | 0.019 |
+| 75 | 36.28 | 23.62 | 25 | 0.033 |
+| 100 | 37.74 | 24.51 | 25 | 0.050 |
+
+Pushing half as far again (strength 3 instead of 2) was tried and dropped: single words turned bold and purple.
+GPU time per frame at 1920x1080 on an Intel Arc 140V, `perf_bench --sharp N`, idle scene, median of three noisy
+runs: off 0.27 ms, 50 0.34, 25 0.35, 100 0.42. A 120 Hz frame has 8.3 ms. Later 3 to 11% less, see
+[second-round.md](second-round.md).
+
+## Zoom shortcut
+
+`Renderer::set_zoom` replaces one screen's quad by a nearer one (`render/screen_zoom.h`) and draws it last,
+without a depth or seam test, then its own pointer. The camera never leaves the origin, so nearer means bigger
+around the screen's own centre: it always covers the part its neighbours leave out at a seam. With no zoom the
+draw calls are the same as before. Each step of the 200 ms movement marks the picture as changed; a zoomed screen
+that has arrived does not, so unchanged frames are skipped as usual. The capture rate follows the enlarged quad.
+A layout reload ends the zoom before anything else happens.
+
+## Shortcuts panel
+
+`Ctrl+Shift+Z` held: `app/shortcut_overlay.*` shows a picture (`render/overlay_panel.*`) in the middle of the
+display, drawn last, one texel per pixel, 90% opaque. It is drawn by the renderer because a window on top would take
+the glasses off the fast display path. The picture, its texture and its two small shaders are made on the
+housekeeping thread at the first use (24 to 46 ms, longer on a busy PC, too long for the render thread) and kept: about 2.7 MB
+at 1920x1080. GDI+ is loaded only then. While hidden it costs one check per loop turn and one per drawn frame. The
+fade (0.1 s) marks each step as a change; a steady panel does not, so unchanged frames are skipped as usual.
+
 ## Is the picture the same?
 
 `gpu_selftest` runs the frozen original code (`src/tools/legacy`) next to the new code.

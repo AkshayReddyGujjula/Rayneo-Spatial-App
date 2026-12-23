@@ -313,7 +313,10 @@ EngineView engine_view(const AppState& state, const Theme& theme) {
                             : engine.mode == LaunchMode::Workspace
                                 ? L"Your workspace is running"
                                 : L"The engine is running";
-            if (state.engine_status.parsed) {
+            if (state.engine_status.parsed && state.engine_status.resting) {
+                view.headline = L"Resting while the glasses lie still";
+                view.detail = L"The picture is off to save power. Pick up the glasses and it comes back at once.";
+            } else if (state.engine_status.parsed) {
                 view.detail = wide_from_utf8(engine_status_display_summary(state.engine_status));
             } else {
                 view.detail = L"Put the glasses on and look around. Recenter whenever the centre "
@@ -571,7 +574,11 @@ void paint_sidebar(Ui& ui, const RECT& side) {
                   L"RayNeo Spatial");
         ui.c.text(ui.f.caption, t.text_faint,
                   rect_of(text_left, side.top + ui.px(42), rw(side) - text_left, ui.px(18)),
-                  L"Workspace controller");
+                  std::wstring(L"Version ") + kAppVersion);
+    } else {
+        ui.c.text(ui.f.caption, t.text_faint,
+                  rect_of(side.left, side.top + ui.px(62), rw(side) - 1, ui.px(18)),
+                  std::wstring(L"v") + kAppVersion, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 
     // Navigation with a sliding selection highlight.

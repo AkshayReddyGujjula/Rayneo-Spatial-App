@@ -6,6 +6,9 @@
 // GDI/GDI+, and icons come from the Segoe MDL2 Assets font that ships with
 // Windows 10 and 11.
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 
 #ifdef small

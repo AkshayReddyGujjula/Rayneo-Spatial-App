@@ -4,6 +4,7 @@
 
 #include "app_shell/clock.h"
 #include "app_shell/diagnostics.h"
+#include "app_shell/recent_sessions.h"
 #include "app_shell/session_logs.h"
 #include "layout/layout.h"
 #include "vdd/display_config.h"
@@ -67,6 +68,34 @@ void AppState::set_banner(const std::wstring& text, Severity severity) {
 void AppState::show_toast(const std::wstring& text) {
     toast = text;
     toast_expiry_s = now_s + 3.0;
+}
+
+void file_unfinished_session_logs(AppState& state) {
+    SessionEnding ending = SessionEnding::Vanished;
+    std::string name;
+    std::string error;
+    // Asked once, so that both steps below agree about it.
+    OpenSession session;
+    if (!read_open_session(state.paths.log_dir, session) || engine_process_runs(session.engine_pid)) {
+        return;
+    }
+    const auto ended = [](unsigned long) { return false; };
+    // First the taskbar: it must not depend on the logs being writable.
+    const int taskbar = take_taskbar_state_left_behind(state.paths.log_dir, ended,
+                                                       gt::query_taskbar_state(), std::time(nullptr));
+    if (taskbar >= 0) {
+        state.taskbar_state_at_engine_start = taskbar;
+        restore_taskbar_after_churn(state);
+    }
+    if (file_unfinished_session(state.paths.log_dir, ended, ending, name, error)) {
+        state.add_event((ending == SessionEnding::Vanished
+                             ? std::wstring(L"the last session stopped unexpectedly; its log is in logs\\recent\\")
+                             : std::wstring(L"the last session ended while this app was closed; its log is in "
+                                            L"logs\\recent\\")) +
+                        wide_from_utf8(name));
+    } else if (!error.empty()) {
+        state.add_event(L"the last session's log was not saved: " + wide_from_utf8(error));
+    }
 }
 
 void AppState::clear_banner() {
@@ -168,6 +197,7 @@ bool start_engine(AppState& state, LaunchMode mode, std::wstring& error) {
         state.add_event(L"created " + state.paths.layout_path.wstring() + L" from the editor layout");
     }
 
+    file_unfinished_session_logs(state);
     // Each session starts on empty files (the engine appends): the previous
     // session was either archived when it ended or was too short to keep,
     // unless it failed. A failed session's files stayed in place for
@@ -231,6 +261,10 @@ bool start_engine(AppState& state, LaunchMode mode, std::wstring& error) {
     state.session_failed = false;
     state.session_started_s = state.now_s;
     state.session_started_at = std::time(nullptr);
+    state.smoothness = SmoothnessStatus{};
+    write_open_session(state.paths.log_dir, {state.session_started_at, state.engine.snapshot().process_id,
+                                             mode == LaunchMode::Workspace ? kModeWorkspace : kModePreview, false,
+                                             state.taskbar_state_at_engine_start});
     state.config.last_mode = mode;
     state.config.last_engine_error.clear();
     state.starting = true;
@@ -469,9 +503,16 @@ void push_comfort_setting(AppState& state, int ui_id) {
         sent = state.engine.send_command(
             kEngineMessageSetNightTint,
             static_cast<WPARAM>(comfort.night_tint ? comfort.night_tint_pct : 0), 0, error);
-    } else if (ui_id == kUiSharpText) {
+    } else if (ui_id == kUiSharpText || ui_id == kUiSharpStrength) {
         sent = state.engine.send_command(kEngineMessageSetSharpText,
-                                         static_cast<WPARAM>(comfort.sharp_text ? 1 : 0), 0, error);
+                                         static_cast<WPARAM>(comfort.sharp_text ? 1 : 0),
+                                         static_cast<LPARAM>(comfort.sharp_text_pct + 1), error);
+    } else if (ui_id == kUiZoomBase) {
+        sent = state.engine.send_command(kEngineMessageSetZoom,
+                                         static_cast<WPARAM>(comfort.zoom_pct), 0, error);
+    } else if (ui_id == kUiRestOnTable) {
+        sent = state.engine.send_command(kEngineMessageSetRestOnTable,
+                                         static_cast<WPARAM>(comfort.rest_on_table ? 1 : 0), 0, error);
     }
     if (!sent) {
         state.add_event(L"view comfort not applied live (" + wide_from_utf8(error) +
@@ -502,6 +543,25 @@ void finish_session_logs(AppState& state) {
     evidence.exit_code = snapshot.exit_code;
     evidence.status_failed = session_status_reports_failure(state.paths.log_dir);
     state.session_failed = false;
+    {
+        // The text log of every session, before the archive moves the files.
+        OpenSession session;
+        read_open_session(state.paths.log_dir, session);
+        session.started = state.session_started_at;
+        SessionEnding ending = SessionEnding::Normal;
+        std::string detail;
+        if (session_ended_in_failure(evidence)) {
+            ending = session.windows_ending ? SessionEnding::WindowsEnded : SessionEnding::Failed;
+            detail = snapshot.last_error.empty() && snapshot.has_exit_code
+                         ? "engine exited with code " + std::to_string(snapshot.exit_code)
+                         : snapshot.last_error;
+        }
+        std::string name;
+        std::string error;
+        if (!save_recent_session(state.paths.log_dir, session, ending, detail, name, error)) {
+            state.add_event(L"the session's log was not saved: " + wide_from_utf8(error));
+        }
+    }
     if (session_ended_in_failure(evidence)) {
         // Leave the files where the Diagnostics page and "Open engine log"
         // read them; the next start archives them before clearing.
@@ -527,7 +587,8 @@ void finish_session_logs(AppState& state) {
     }
     if (!session_qualifies_for_archive(duration_s)) {
         state.add_event(L"session lasted " + std::to_wstring(minutes) +
-                        L" min: logs not archived (only sessions over 10 min, or failed ones, are kept)");
+                        L" min: text log kept in logs\\recent (sensor recordings only for sessions over 10 min, or "
+                        L"failed ones)");
         return;
     }
     const std::string stem = session_archive_stem(local_start);
@@ -572,6 +633,9 @@ void refresh_engine_status(AppState& state) {
     }
     state.engine_status_read_s = state.now_s;
     state.heading_lock = heading_lock_from_status(state.engine_status);
+    if (state.engine_status.smoothness.reported) {
+        state.smoothness = state.engine_status.smoothness;
+    }
 }
 
 StartupView engine_startup_view(const AppState& state) {
@@ -726,6 +790,11 @@ void poll_engine(AppState& state) {
                 state.add_event(L"engine exited normally");
                 state.clear_banner();
                 break;
+        }
+        // An engine that a controller before this one started (that one was
+        // killed) has just ended: its log and the taskbar are left to us.
+        if (!snapshot.process_alive && !state.session_open) {
+            file_unfinished_session_logs(state);
         }
     }
     if (state.engine_status.parsed && state.engine_status.state == kStatusFailed &&

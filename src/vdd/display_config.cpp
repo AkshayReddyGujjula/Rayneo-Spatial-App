@@ -10,6 +10,7 @@
 #include <shellapi.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cwchar>
@@ -1168,6 +1169,28 @@ std::vector<std::pair<std::wstring, std::wstring>> live_device_identities() {
     return attached;
 }
 
+std::wstring active_display_signature() {
+    std::wstring text;
+    EnumDisplayMonitors(
+        nullptr, nullptr,
+        [](HMONITOR monitor, HDC, LPRECT, LPARAM data) -> BOOL {
+            MONITORINFOEXW info{};
+            info.cbSize = sizeof(info);
+            const bool known = GetMonitorInfoW(monitor, &info) != FALSE;
+            DEVMODEW mode{};
+            mode.dmSize = sizeof(mode);
+            if (known) EnumDisplaySettingsExW(info.szDevice, ENUM_CURRENT_SETTINGS, &mode, 0);
+            const RECT& r = info.rcMonitor;
+            wchar_t line[128];
+            swprintf_s(line, L"%p %.32ls %ld,%ld,%ld,%ld %lu Hz\n", static_cast<void*>(monitor),
+                       info.szDevice, r.left, r.top, r.right, r.bottom, mode.dmDisplayFrequency);
+            reinterpret_cast<std::wstring*>(data)->append(line);
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&text));
+    return text;
+}
+
 std::wstring resolve_live_device_name(
     const std::vector<std::pair<std::wstring, std::wstring>>& live_devices,
     const std::wstring& snapshot_name, const std::wstring& snapshot_id) {
@@ -1309,11 +1332,11 @@ bool wait_for_aside_clear(const std::wstring& device_name,
 // ChangeDisplaySettingsEx detach is silently ignored on this machine, staged
 // or immediate, so the detach goes through here. Deliberately NOT persisted
 // (no SDC_SAVE_TO_DATABASE): a reboot returns to the pristine topology.
-bool deactivate_internal_path(const std::wstring& detach_device, std::string& error) {
+DetachTry try_deactivate_internal_path(const std::wstring& detach_device, std::string& error) {
     std::vector<DISPLAYCONFIG_PATH_INFO> paths;
     std::vector<DISPLAYCONFIG_MODE_INFO> modes;
     if (!query_display_config(QDC_ONLY_ACTIVE_PATHS, paths, modes, error)) {
-        return false;
+        return DetachTry::Failed;
     }
     size_t target = paths.size();
     for (size_t i = 0; i < paths.size(); ++i) {
@@ -1336,7 +1359,7 @@ bool deactivate_internal_path(const std::wstring& detach_device, std::string& er
     }
     if (target == paths.size()) {
         error = "the laptop display left the active topology before it could be detached";
-        return false;
+        return DetachTry::Gone;
     }
     paths[target].flags &= ~DISPLAYCONFIG_PATH_ACTIVE;
     const LONG apply_result =
@@ -1346,9 +1369,15 @@ bool deactivate_internal_path(const std::wstring& detach_device, std::string& er
     if (apply_result != ERROR_SUCCESS) {
         error = "Windows refused to detach the laptop display (code " +
                 std::to_string(apply_result) + ")";
-        return false;
+        return DetachTry::Refused;
     }
-    return true;
+    return DetachTry::Detached;
+}
+
+bool deactivate_internal_path(const std::wstring& detach_device, std::string& error) {
+    return detach_with_retries(
+        [&](std::string& detail) { return try_deactivate_internal_path(detach_device, detail); },
+        [](int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }, error);
 }
 
 bool commit_topology_snapshots(const std::vector<DisplayModeSnapshot>& snapshots) {
@@ -1376,6 +1405,32 @@ bool commit_topology_snapshots(const std::vector<DisplayModeSnapshot>& snapshots
 }
 
 }  // namespace
+
+bool detach_with_retries(const std::function<DetachTry(std::string&)>& once,
+                         const std::function<void(int)>& sleep_ms, std::string& error) {
+    constexpr std::array delays_ms{0, 250, 500, 1000};
+    std::string detail;
+    for (size_t attempt = 0; attempt < delays_ms.size(); ++attempt) {
+        if (delays_ms[attempt] != 0) sleep_ms(delays_ms[attempt]);
+        switch (once(detail)) {
+            case DetachTry::Detached:
+                return true;
+            case DetachTry::Gone:
+                // A refused try can still have landed.
+                if (attempt > 0) return true;
+                error = std::move(detail);
+                return false;
+            case DetachTry::Failed:
+                error = std::move(detail);
+                return false;
+            case DetachTry::Refused:
+                std::printf("  %s, try %zu of %zu\n", detail.c_str(), attempt + 1, delays_ms.size());
+                break;
+        }
+    }
+    error = std::move(detail);
+    return false;
+}
 
 bool redetach_internal_display(const std::wstring& panel_name, const RECT& pristine_laptop,
                                const RECT& center_rect, std::vector<MigratedWindow>& migrated,
@@ -1407,7 +1462,11 @@ bool redetach_internal_display(const std::wstring& panel_name, const RECT& prist
     ops.restore_home = [](const std::vector<MigratedWindow>& windows) {
         restore_windows_home(windows);
     };
-    ops.detach = deactivate_internal_path;
+    // One try: the picture stands still meanwhile, and the caller comes back
+    // half a second later anyway.
+    ops.detach = [](const std::wstring& panel, std::string& detail) {
+        return try_deactivate_internal_path(panel, detail) == DetachTry::Detached;
+    };
     ops.wait_detached = [](const std::wstring& panel) {
         return wait_for_attach_state(panel, false);
     };
@@ -1469,6 +1528,7 @@ ArrangementResult hold_workspace_arrangement(const ArrangementRepairOps& ops, in
     if (ops.holds()) {
         return ArrangementResult::Held;
     }
+    double patience_ms = kReattachPatienceMs;
     for (int attempt = 1; attempt <= attempts; ++attempt) {
         std::printf("Windows replaced the workspace arrangement; setting it again "
                     "(attempt %d of %d)\n",
@@ -1479,7 +1539,20 @@ ArrangementResult hold_workspace_arrangement(const ArrangementRepairOps& ops, in
         // The laptop panel goes last: it may be the primary display, and only
         // the re-pin gives the desktop another one.
         std::string detail;
-        const bool ok = ops.reattach(detail) && ops.reposition(detail) && ops.redetach(detail);
+        bool attached = ops.reattach(detail);
+        if (!attached && ops.pause && ops.now_ms) {
+            const double from = ops.now_ms();
+            const double until = from + patience_ms;
+            while (!attached && ops.now_ms() < until) {
+                ops.pause(250);
+                detail.clear();
+                attached = ops.reattach(detail);
+            }
+            const double waited = ops.now_ms() - from;
+            patience_ms -= waited;
+            std::printf("  the virtual displays %s after %.0f ms\n", attached ? "were back" : "are still gone", waited);
+        }
+        const bool ok = attached && ops.reposition(detail) && ops.redetach(detail);
         if (ops.holds()) {
             error.clear();
             return ArrangementResult::Repaired;

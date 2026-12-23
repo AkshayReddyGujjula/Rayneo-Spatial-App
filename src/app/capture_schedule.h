@@ -35,6 +35,13 @@ inline double capture_interval_s(const CapturePolicy& policy, int tier) {
     return 1.0 / static_cast<double>(fps);
 }
 
+// The next time something is due that runs every interval_s. After a stall (the
+// PC slept) it goes on from now instead of catching up on every missed turn.
+inline double next_due_s(double due_s, double interval_s, double now_s) {
+    const double next = due_s + interval_s;
+    return next > now_s ? next : now_s + interval_s;
+}
+
 // Returns true when the screen should be polled in this frame, and schedules
 // the next poll. frame_s is the display's frame period. The due time advances
 // by whole intervals and is met with half a frame of tolerance: with the plain

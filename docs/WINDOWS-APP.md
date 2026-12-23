@@ -59,6 +59,9 @@ unchanged).
 
 A sidebar on the left switches between six pages (`Ctrl+1` … `Ctrl+6`); its bottom card always
 shows the engine state, and clicking it returns to Home. Every setting keeps its `?` hover help.
+The version number is under the app name at the top of the sidebar, on the About card in Settings and
+in the file properties of `RayNeo Spatial.exe`. All three come from `src/app_shell/app_version.h`:
+raise it for every build that replaces an installed copy.
 
 | Page | What it holds |
 |---|---|
@@ -166,7 +169,16 @@ and is reported in the status panel).
 The existing global hotkeys keep working: `Ctrl+Shift+R` recenter, `Ctrl+Alt+Y` yaw,
 `Ctrl+Alt+P` pitch, `Ctrl+Alt+S` reading stabilisation (cycles off / low / medium / high / ultra;
 the dashboard adopts and remembers the level), `Ctrl+Alt+F` cursor to the middle of the centre
-screen, `Ctrl+Alt+Q` quit.
+screen, `Ctrl+Alt+H` cursor to the middle of the screen you look at, `Ctrl+Alt+X` zoom that screen
+(again: put it back), `Ctrl+Alt+Q` quit.
+
+Hold `Ctrl+Shift+Z` to see all of them in the glasses: a panel in the middle of the view that stays
+there while you turn your head and goes away when you let go of any of the three keys. A shortcut that
+another program already owns is dimmed there and marked "used by another app". While the workspace
+runs, other apps do not receive `Ctrl+Shift+Z` (many use it for redo; `Ctrl+Y` usually does the same).
+While a program that runs as administrator has the focus, Windows hides the keyboard state from the engine and
+the panel does not appear.
+The list itself lives in `src/app/shortcuts.h`; the engine, the panel and the Settings page share it.
 
 ### View comfort
 
@@ -176,9 +188,12 @@ start and applied live while it runs:
 | Setting | Choices | Effect |
 |---|---|---|
 | Reading stabilisation | Off, Low, Medium (default), High, Ultra | Holds the screens steady while your head is nearly still (a soft deadband after the 1-euro filter). Higher holds harder and trails more on a turn; Ultra is the maximum (1.0 deg hold). |
+| Sharper text | off (default) / on, strength 0..100 % (default 50) | A sharper filter for the desktop images. 50 % is the standard look, 0 % the plain one, 100 % pushes as far again beyond the standard. |
 | Screen dimming | Off (default), Manual, Focus | Manual: one brightness slider per screen (10..100 %). Focus: the screen you look at stays bright, the others fade to the *Screens you are not looking at* level (0.25 s fade). |
 | Night tint | off (default) / on, warmth 0..100 % | Warms every screen by cutting blue and some green; 100 % is roughly a warm-white lamp. |
+| Zoom a screen | 1.25x, 1.5x (default), 2x; `Ctrl+Alt+X` | How big the screen you look at gets. The same shortcut puts it back, wherever you look by then. A view effect only: the layout, the Windows desktops and the mouse are untouched. A layout reload ends it. |
 | Cursor to centre screen | button, or `Ctrl+Alt+F` | Moves the pointer to the middle of the layout screen nearest straight ahead. |
+| Cursor to the looked-at screen | `Ctrl+Alt+H` | Moves the pointer to the middle of the screen nearest the middle of your view. |
 
 ### Keyboard
 
@@ -289,6 +304,7 @@ ignored within version 1, while an unsupported version is rejected explicitly.
 | `engine_options.predict_ms` | int 0..100 (default 35; UI offers 0/20/35/50) | `--predict-ms`: turn prediction horizon, 0 = off; applies at the next engine start. An old `motion_prediction` key is ignored |
 | `engine_options.mag_track_hard_iron` | bool (default false) | `--mag-track-hard-iron`: experimental earbud magnet compensation; applies at the next engine start |
 | `engine_options.refresh_hz` | `120` (default) or `60`; anything else loads as 120 | `--refresh-hz`: target rate of the glasses and the virtual screens; applies at the next engine start |
+| `view_comfort.rest_on_table` | `true` (default) or `false` | `--rest off`: no rest while the glasses lie on a table ([rest.md](performance/rest.md)); applies live |
 
 The controller writes this file at runtime (window placement, last mode, last engine error), so a
 dirty working tree after running the app is expected.
@@ -305,6 +321,8 @@ dirty working tree after running the app is expected.
 | Layout file | `gt::load_layout` | validity, screen count, arc, FOV, capture policy, file age |
 | Telemetry CSV | newest row of `logs/telemetry.csv` | yaw/pitch/roll, bias, rest/still, adaptation state, deviation |
 | Engine log | `logs/engine.log` | console output captured from the engine process |
+| Smoothness card | optional keys in `logs/engine-status.txt` | smooth or not right now, late frames and longest freeze this session, and the program that was likely busy on the graphics chip ([how it is measured](performance/stutter-report.md)); after a stop it shows the last session |
+| Recent sessions | `logs/recent/<start time>_<ending>/` | text logs of the last five sessions, any length and any ending (Open logs folder) |
 | Session archives | `logs/sessions/*.zip` | the last three sessions over 10 minutes, and separately the last three failed sessions (`failed-session-*.zip`, any length); replay `imu_raw.csv` with `imu_replay` |
 
 * **Session logs.** Every engine session starts on empty files: `engine.log`, `telemetry.csv`,
@@ -327,6 +345,15 @@ dirty working tree after running the app is expected.
   session's archive. Other files in
   `logs/sessions/` (for example a reference archive you keep) are never touched. The telemetry CSV
   is read back at no more than 2 Hz and only its tail is parsed.
+* **Recent sessions.** Whatever its length and ending, each session also leaves its text logs in
+  `logs/recent/YYYY-MM-DD_HH-MM-SS_<ending>/`: `engine.log` (the first 256 KB and the last 512 KB of
+  a longer one), the final `engine-status.txt` and `how-it-ended.txt`. The newest five are kept,
+  under 4 MB in all, without sensor recordings. The ending is `normal`, `failed`, `windows-ended`
+  (signed out or shut down) or `vanished`. While a session runs, `logs/session-open.txt` says when it
+  started and which process it is. If the engine and the controller are both killed, that file is
+  still there: the next controller start finds it, sees that the process is gone and that the last
+  status is neither `stopped` nor `failed`, and files the session as `vanished`. If the engine
+  outlived the controller, the session is filed at the first start after the engine ended.
 * **Polling**: the health timer is the only recurring timer, it can never be faster than 500 ms
   (twice per second), and HID/VDD/calibration checks run at most every 2 s. A second timer exists
   only while something animates (see *Animation and accessibility*) and is killed as soon as it

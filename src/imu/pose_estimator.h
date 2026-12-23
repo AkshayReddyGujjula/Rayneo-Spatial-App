@@ -206,6 +206,27 @@ public:
         MagCalibration mag_calibration;
         bool mag_heading_lock = true;
         MagHeadingLock::Config mag_lock;
+        // With the lock active, the compass is the owner of the bias component
+        // about the vertical, and rest adaptation owns the other two. A worn
+        // head at rest still turns slowly, and the gyro alone cannot tell that
+        // from bias: on five worn recordings the true vertical bias was steady
+        // to about 0.02 deg/s while the rest adaptation moved its estimate by
+        // 0.05-0.14 deg/s (2026-12-23: 0.42 -> 0.27), which the lock then had
+        // to chase. The lock's integral is therefore applied to the bias along
+        // the vertical, and rest adaptation (routine, escape and its rollback)
+        // leaves that component alone. Without a mag calibration nothing
+        // changes. false: the previous behaviour.
+        bool compass_owns_bias = true;
+        // The compass keeps the ownership this long after its last usable
+        // heading (a passing magnet, a reading that no longer changes); then rest adaptation gets the component back.
+        float compass_owner_hold_s = 30.0f;
+        // From this much locked time on, startup confirmation needs the
+        // compass to agree about the vertical part: a wrong bias leaves a lag
+        // of (bias error * tau), so a reseed may move it by at most this ratio
+        // of what the lag implies, and a revert not at all (it exists to undo
+        // slow turns, which the compass can tell from bias).
+        float compass_veto_after_s = 8.0f;
+        float compass_reseed_ratio = 2.0f;
 
         bool map_package_axes = true;
         std::array<float, 9> sensor_to_head{
@@ -279,6 +300,13 @@ private:
     void set_reference(const Quat& q);
 
     void apply_mag_heading(const ImuSample& sample, float dt);
+    // The compass owns the bias about the vertical now (Config::compass_owns_bias).
+    bool compass_owns_vertical() const;
+    // `proposed` with its change about the vertical limited to what the lock's
+    // lag supports (ratio * implied rate error); unchanged without the compass.
+    Vec3 compass_checked_bias(const Vec3& proposed, float ratio) const;
+    // Unit vector of earth up in sensor axes, from the current orientation.
+    Vec3 vertical_in_sensor() const;
 
     Config cfg_;
     MadgwickFilter filter_;

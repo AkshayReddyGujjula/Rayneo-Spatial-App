@@ -156,9 +156,9 @@ Every setting has a `?` hover help.
 |---|---|
 | **Home** | Start workspace / Start preview, or Recenter / Reload layout / Stop while running; a **Readiness** checklist with a fix for each problem; startup steps; live head angles |
 | **Layout** | Presets, the arrangement editor, the screen list and the selected screen's settings |
-| **Comfort** | Reading stabilisation, sharper text, screen dimming, night tint, cursor to centre |
+| **Comfort** | Reading stabilisation, sharper text, screen dimming, night tint, rest when put down, zoom, cursor to centre |
 | **Tracking** | Yaw/pitch tracking, preview without head tracking, **Turn prediction**, **Screen scaling**, the compass lock status, and both calibrations (**Calibrate now**, **Calibrate compass**, or **Open in console**) |
-| **Diagnostics** | Health checks, **Recover displays**, the engine log and logs folder |
+| **Diagnostics** | Health checks, **Smoothness**, **Recover displays**, the engine log and logs folder |
 | **Settings** | Theme (Dark, Light, Match Windows), keep running in the notification area, **Run setup guide**, shortcuts, version and paths, Quit |
 
 **Layouts.** Starter arcs are Single, Triple (default), Quad, Five and Wide. **Save as preset**
@@ -186,9 +186,21 @@ Manual (a brightness slider per screen) or Focus (the screen you look at stays b
 others fade). Night tint warms every screen, with a warmth slider. All apply live.
 
 Sharper text (off by default) draws the screens more sharply so small text keeps crisper edges
-instead of softening slightly between pixel positions. It takes a little more work from the graphics
-chip and can make edges look harsher or fine detail shimmer as you move, so try it while reading with
-the glasses on and keep whichever looks better.
+instead of softening between pixel positions. The Strength slider runs from 0% to 100% (50% is the
+standard): lower is softer, higher is harsher. It takes a little more work from the graphics chip and
+can make fine detail shimmer as you move. Try it while reading with the glasses on and keep whichever
+looks better.
+
+**Zoom.** Press <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>X</kbd> to bring the screen you are looking at
+closer, and press it again to put it back. Choose 1.25x, 1.5x (default) or 2x on the Comfort page.
+Only the view changes: your layout, windows and mouse stay as they are. Changing the layout ends the
+zoom.
+
+**Rest when put down.** On by default (Comfort page). When the glasses lie completely still for about
+50 seconds and keyboard and mouse are unused for 2 minutes, the picture fades out and the app does
+very little work. Windows and virtual screens stay. Picking the glasses up or any app shortcut brings
+it back at once; mouse and keyboard alone do not. If it fades while you wear them, move your head, and
+switch this setting off if it bothers you.
 
 **Turn prediction** shows the world slightly ahead during fast head turns so it keeps up with
 you: Off, 20, 35 (default) or 50 ms. Raise it if screens trail a quick turn, lower it if they
@@ -208,6 +220,11 @@ its own, so they run at 144 Hz until you press **Enable exact 120 Hz** on the sa
 asks for administrator permission once). Exact 120 Hz is better on 120 Hz glasses: every frame is
 shown once, and Windows draws about 17% fewer frames than at 144 Hz. It applies at the next start.
 
+**Smoothness.** A card on the Diagnostics page. It counts late frames and freezes of 25 ms or longer
+in the current session. While the picture is not smooth, it names the program using the graphics chip
+most. Treat that name as a clue, not proof. `logs/engine.log` also says which step of drawing was held
+up.
+
 Calibration needs the sensor to itself, so stop the engine before calibrating.
 
 ## Hotkeys
@@ -219,7 +236,10 @@ These work from anywhere while the engine runs:
 | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>R</kbd> | Recenter the workspace in front of you |
 | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>S</kbd> | Cycle reading stabilisation: Off → Low → Medium → High → Ultra |
 | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>F</kbd> | Move the cursor to the middle of the centre screen |
+| <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>H</kbd> | Move the cursor to the middle of the screen you are looking at |
+| <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>X</kbd> | Bring the screen you are looking at closer, or put it back |
 | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Y</kbd> / <kbd>P</kbd> | Toggle yaw / pitch tracking (off holds the view on that axis) |
+| <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> (hold) | Show all these shortcuts in the glasses until you let go |
 | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Q</kbd> or <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>\\</kbd> | Exit the workspace (stops the engine and restores your displays) |
 
 In the controller window: <kbd>Ctrl</kbd>+<kbd>1</kbd> … <kbd>6</kbd> switch pages,
@@ -253,6 +273,7 @@ accuracy is the same at every level.
 | The laptop display stays off, or the glasses vanished after a crash or sleep | Diagnostics → **Recover displays** re-applies Windows' Extend mode and your taskbar setting. If that is not enough, press <kbd>Win</kbd>+<kbd>P</kbd>. |
 | Start workspace is disabled: Parsec VDD not installed | Install it (Quick start step 1) or use **Start preview**, which renders labelled test screens and needs no driver (the engine's `--no-virtual-displays` mode). |
 | The calibration buttons are disabled | Stop the engine first; it and the calibration both need the sensor. The compass also needs a head calibration first. |
+| The picture freezes for a moment while you turn your head | Open **Diagnostics** and check **Smoothness**. If it names a program, pause that program and see whether it helps. The logs of the last five sessions are in `logs/recent/`. |
 | The centre screen is off to one side | Recenter (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>R</kbd>). If it keeps happening, do the compass calibration, and hold still when the app asks at startup. |
 | Nodding tilts the screens instead of moving them | Redo the head calibration, wearing the glasses the way you normally do. |
 | A hotkey does nothing | Another app may already own it; `logs/engine.log` lists any hotkey it could not register. |
@@ -270,6 +291,7 @@ calibration, the driver, the layout and the engine. Each engine session starts o
 | `engine-status.txt` | The engine's current state, which the controller reads |
 | `telemetry.csv` | Pose, bias, rest and adaptation state (the dashboard reads the newest row) |
 | `imu_raw.csv` | Every IMU sample, for offline replay |
+| `recent/<start time>_<how it ended>/` | Text logs of the last five sessions, however short, and how each ended (`normal`, `failed`, `vanished`, `windows-ended`). No sensor recordings |
 | `sessions/session-YYYY-MM-DD_HH-MM-SS.zip` | Sessions longer than 10 minutes, compressed; the newest three are kept |
 | `sessions/failed-session-YYYY-MM-DD_HH-MM-SS.zip` | Sessions whose engine failed, any length; the newest three are kept, separately |
 

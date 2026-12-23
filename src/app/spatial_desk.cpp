@@ -1,6 +1,12 @@
+#include "app/arrangement_watch.h"
 #include "app/capture_schedule.h"
+#include "app/display_check.h"
 #include "app/engine_protocol.h"
 #include "app/housekeeping.h"
+#include "app/rest_mode.h"
+#include "app/shortcut_overlay.h"
+#include "app/shortcuts.h"
+#include "app/stutter_watch.h"
 #include "app/view_comfort.h"
 #include "capture/desktop_duplication.h"
 #include "imu/imu_source.h"
@@ -10,6 +16,7 @@
 #include "render/renderer.h"
 #include "render/screen_geometry.h"
 #include "render/screen_visibility.h"
+#include "render/screen_zoom.h"
 #include "vdd/display_config.h"
 #include "vdd/display_scale.h"
 #include "vdd/refresh_rate.h"
@@ -81,6 +88,8 @@ struct StatusReport {
     // Startup phase (gt::kPhase*) and its progress, see engine_protocol.h.
     std::string phase = gt::kPhasePreparing;
     float phase_progress = 0.0f;
+    gt::SmoothnessStatus smoothness;
+    bool resting = false;
 };
 
 StatusReport g_status;
@@ -110,15 +119,7 @@ struct Options {
     int refresh_hz = gt::kDefaultRefreshHz;  // --refresh-hz: target for the glasses and the desktops
 };
 
-enum HotkeyId : int {
-    kHotkeyRecenter = 1,
-    kHotkeyToggleYaw = 2,
-    kHotkeyTogglePitch = 3,
-    kHotkeyQuit = 4,
-    kHotkeyExitWorkspace = 5,
-    kHotkeyCycleStabilise = 6,
-    kHotkeyCursorToCenter = 7,
-};
+using enum gt::HotkeyId;
 
 struct AppState {
     bool quit = false;
@@ -134,6 +135,11 @@ struct AppState {
     std::array<float, gt::kComfortMaxScreens> shown_brightness{1.0f, 1.0f, 1.0f, 1.0f,
                                                                 1.0f, 1.0f, 1.0f, 1.0f};
     bool cursor_to_center = false;
+    // Set by hotkeys and controller messages: ends a rest (app/rest_mode.h).
+    const char* wake_reason = nullptr;
+    bool cursor_to_looked_at = false;
+    bool toggle_zoom = false;
+    gt::ShortcutOverlay shortcut_overlay;
     bool yaw_tracking = true;
     bool pitch_tracking = true;
     bool capture_yaw_hold = false;
@@ -201,6 +207,8 @@ void write_status_file(const StatusReport& report) {
     std::snprintf(progress, sizeof(progress), "%.2f",
                   static_cast<double>(std::clamp(report.phase_progress, 0.0f, 1.0f)));
     text += std::string(gt::kStatusKeyPhaseProgress) + "=" + progress + "\n";
+    text += gt::smoothness_status_lines(report.smoothness);
+    text += std::string(gt::kStatusKeyResting) + "=" + (report.resting ? "1" : "0") + "\n";
 
     // UTF-8 in, wide API out: the status path may live under a non-ASCII
     // profile directory, where the ANSI file APIs silently fail.
@@ -357,6 +365,14 @@ BOOL CALLBACK monitor_enum_proc(HMONITOR handle, HDC, LPRECT, LPARAM data) {
 }
 
 LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
+    // The controller asks for the state (Query) all the time; everything else
+    // is something a person just did.
+    if (g_app != nullptr && message == WM_HOTKEY) {
+        g_app->wake_reason = "a hotkey";
+    } else if (g_app != nullptr && message >= gt::kEngineMessageBase &&
+               gt::engine_message_is_user_action(message)) {
+        g_app->wake_reason = "the controller";
+    }
     switch (message) {
         case WM_CLOSE:
         case WM_DESTROY:
@@ -405,6 +421,15 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
                         break;
                     case kHotkeyCursorToCenter:
                         g_app->cursor_to_center = true;
+                        break;
+                    case kHotkeyZoom:
+                        g_app->toggle_zoom = true;
+                        break;
+                    case kHotkeyCursorToLookedAt:
+                        g_app->cursor_to_looked_at = true;
+                        break;
+                    case kHotkeyShowShortcuts:
+                        g_app->shortcut_overlay.press();
                         break;
                     case kHotkeyQuit:
                         g_app->quit = true;
@@ -483,7 +508,23 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
         case gt::kEngineMessageSetSharpText:
             if (g_app != nullptr && wparam <= 1) {
                 g_app->comfort.sharp_text = wparam == 1;
-                std::printf("  sharper text %s\n", g_app->comfort.sharp_text ? "on" : "off");
+                g_app->comfort.sharp_text_pct =
+                    lparam >= 1 && lparam <= 101 ? static_cast<int>(lparam) - 1
+                                                 : gt::kSharpnessDefaultPct;
+                std::printf("  sharper text %s (%d%%)\n", g_app->comfort.sharp_text ? "on" : "off",
+                            g_app->comfort.sharp_text_pct);
+            }
+            return 0;
+        case gt::kEngineMessageSetZoom:
+            if (g_app != nullptr && wparam >= static_cast<WPARAM>(gt::kZoomPctMin) &&
+                wparam <= static_cast<WPARAM>(gt::kZoomPctMax)) {
+                g_app->comfort.zoom_pct = static_cast<int>(wparam);
+            }
+            return 0;
+        case gt::kEngineMessageSetRestOnTable:
+            if (g_app != nullptr && wparam <= 1) {
+                g_app->comfort.rest_on_table = wparam == 1;
+                std::printf("  rest on the table %s\n", g_app->comfort.rest_on_table ? "on" : "off");
             }
             return 0;
         case gt::kEngineMessageCursorToCenter:
@@ -536,6 +577,16 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
     return DefWindowProcW(hwnd, message, wparam, lparam);
 }
 
+void print_global_hotkeys() {
+    std::printf("global hotkeys:");
+    const char* separator = " ";
+    for (const gt::Shortcut& shortcut : gt::kShortcuts) {
+        std::printf("%s%ls %ls", separator, shortcut.keys, shortcut.label);
+        separator = ", ";
+    }
+    std::printf("\n");
+}
+
 void print_usage() {
     std::printf(
         "spatial_desk - head-tracked spatial view on the RayNeo GT\n"
@@ -553,6 +604,9 @@ void print_usage() {
         "  --focus-dim P   focus mode: brightness %% of screens you are not looking at\n"
         "  --night-tint P  warm night tint strength %% (0 = off)\n"
         "  --sharp-text S  sharper filter for the screens on|off (default off)\n"
+        "  --rest S        picture off while the glasses lie still on a table on|off (default on)\n"
+        "  --sharp-strength P  its strength %% (0 = plain, 50 = default, 100 = sharpest)\n"
+        "  --zoom P        size of the zoomed screen %% (110..300, default 150)\n"
         "  --no-mag        disable the magnetometer heading lock even if calibrated\n"
         "  --mag-track-hard-iron  (experimental) follow head-worn magnets such as earbuds\n"
         "                  going in or out, instead of letting them rotate the workspace\n"
@@ -571,10 +625,8 @@ void print_usage() {
         "  --status FILE  write a key=value engine status file for the controller\n"
         "  workspace mode detaches the laptop panel until exit (its windows move to\n"
         "                the center desktop); Ctrl+Shift+\\ exits the engine\n"
-        "  global hotkeys: Ctrl+Shift+R recenter, Ctrl+Alt+Y yaw tracking, "
-        "Ctrl+Alt+P pitch tracking, Ctrl+Alt+S reading stabilisation, Ctrl+Alt+F cursor to centre, "
-        "Ctrl+Alt+Q quit, "
-        "Ctrl+Shift:\\ exit workspace\n");
+        "  ");
+    print_global_hotkeys();
 }
 
 bool parse_args(int argc, char** argv, Options& opt, bool& show_help) {
@@ -652,29 +704,17 @@ bool parse_args(int argc, char** argv, Options& opt, bool& show_help) {
     return true;
 }
 
-void register_global_hotkeys(HWND hwnd) {
-    struct Binding {
-        int id;
-        UINT modifiers;
-        UINT virtual_key;
-        const wchar_t* label;
-    };
-    const Binding bindings[] = {
-        {kHotkeyRecenter, MOD_CONTROL | MOD_SHIFT, 'R', L"Ctrl+Shift+R (recenter)"},
-        {kHotkeyToggleYaw, MOD_CONTROL | MOD_ALT, 'Y', L"Ctrl+Alt+Y (yaw tracking)"},
-        {kHotkeyTogglePitch, MOD_CONTROL | MOD_ALT, 'P', L"Ctrl+Alt+P (pitch tracking)"},
-        {kHotkeyCycleStabilise, MOD_CONTROL | MOD_ALT, 'S', L"Ctrl+Alt+S (reading stabilisation)"},
-        {kHotkeyCursorToCenter, MOD_CONTROL | MOD_ALT, 'F', L"Ctrl+Alt+F (cursor to centre)"},
-        {kHotkeyQuit, MOD_CONTROL | MOD_ALT, 'Q', L"Ctrl+Alt+Q (quit)"},
-        {kHotkeyExitWorkspace, MOD_CONTROL | MOD_SHIFT, VK_OEM_5,
-         L"Ctrl+Shift+\\ (exit workspace)"},
-    };
-    for (const Binding& binding : bindings) {
-        if (!RegisterHotKey(hwnd, binding.id, binding.modifiers | MOD_NOREPEAT,
-                            binding.virtual_key)) {
-            std::printf("  hotkey %ls unavailable (already in use by another app)\n", binding.label);
+// The shortcuts another program already owns.
+gt::ShortcutSet register_global_hotkeys(HWND hwnd) {
+    gt::ShortcutSet refused = 0;
+    for (const gt::Shortcut& shortcut : gt::kShortcuts) {
+        if (!RegisterHotKey(hwnd, shortcut.id, shortcut.modifiers | MOD_NOREPEAT, shortcut.key)) {
+            std::printf("  hotkey %ls (%ls) unavailable (already in use by another app)\n", shortcut.keys,
+                        shortcut.label);
+            refused |= gt::shortcut_bit(shortcut.id);
         }
     }
+    return refused;
 }
 
 void enable_dpi_awareness() {
@@ -687,6 +727,16 @@ void enable_dpi_awareness() {
         }
     }
     SetProcessDPIAware();
+}
+
+// Seconds since the last keyboard or mouse input of any program.
+double input_idle_s() {
+    LASTINPUTINFO info{};
+    info.cbSize = sizeof(info);
+    if (!GetLastInputInfo(&info)) {
+        return 0.0;  // unknown: never go to rest on it
+    }
+    return static_cast<double>(static_cast<DWORD>(GetTickCount64()) - info.dwTime) * 1e-3;
 }
 
 float wrap_deg(float degrees) {
@@ -903,9 +953,9 @@ bool find_display_by_id(const std::wstring& monitor_id, std::wstring& device_nam
 
 // Reads only (safe on any thread): true, with the display's rectangle, when
 // the window is not exactly on its display. `attached` (optional) tells whether
-// that display is there at all.
+// that display is there at all, `name` (optional) its device name if so.
 bool window_off_display(HWND hwnd, const std::wstring& monitor_id, RECT& target,
-                        bool* attached = nullptr) {
+                        bool* attached = nullptr, std::wstring* name = nullptr) {
     if (attached != nullptr) {
         *attached = true;
     }
@@ -920,6 +970,9 @@ bool window_off_display(HWND hwnd, const std::wstring& monitor_id, RECT& target,
             *attached = false;
         }
         return false;
+    }
+    if (name != nullptr) {
+        *name = device_name;
     }
     RECT current{};
     if (!GetWindowRect(hwnd, &current) || EqualRect(&current, &rect)) {
@@ -943,33 +996,24 @@ void fit_window_to_display(HWND hwnd, const std::wstring& monitor_id) {
     std::printf("  render window follows its display to (%ld,%ld)\n", target.left, target.top);
 }
 
-// Ctrl+Alt+F / the controller's "Cursor to centre": the middle screen is the
-// layout screen nearest straight ahead. Its monitor is re-resolved by device
-// name at use time, because display churn can move desktops after binding.
-void move_cursor_to_center_screen(const gt::Layout& layout,
-                                  const std::vector<ScreenCapture>& captures) {
-    if (captures.empty() || captures.size() != layout.screens.size()) {
-        std::printf("  cursor to centre: no captured desktops in this mode\n");
+// Moves the pointer to the middle of one screen's desktop. Its monitor is
+// re-resolved by device name at use time, because display churn can move
+// desktops after binding.
+void move_cursor_to_screen(const gt::Layout& layout, const std::vector<ScreenCapture>& captures,
+                           size_t index, const char* what) {
+    if (captures.empty() || captures.size() != layout.screens.size() || index >= captures.size()) {
+        std::printf("  %s: no captured desktops in this mode\n", what);
         return;
     }
-    size_t best = 0;
-    float best_offset = 1e9f;
-    for (size_t i = 0; i < layout.screens.size(); ++i) {
-        const float offset = std::fabs(layout.screens[i].yaw_deg) + std::fabs(layout.screens[i].pitch_deg);
-        if (offset < best_offset) {
-            best_offset = offset;
-            best = i;
-        }
-    }
-    if (!captures[best].duplicator) {
-        std::printf("  cursor to centre: centre screen has no capture\n");
+    if (!captures[index].duplicator) {
+        std::printf("  %s: that screen has no capture\n", what);
         return;
     }
     struct Search {
         const std::wstring* name;
         RECT rect;
         bool found;
-    } search{&captures[best].display.device_name, RECT{}, false};
+    } search{&captures[index].display.device_name, RECT{}, false};
     EnumDisplayMonitors(
         nullptr, nullptr,
         [](HMONITOR monitor, HDC, LPRECT, LPARAM data) -> BOOL {
@@ -985,13 +1029,29 @@ void move_cursor_to_center_screen(const gt::Layout& layout,
         },
         reinterpret_cast<LPARAM>(&search));
     if (!search.found) {
-        std::printf("  cursor to centre: display %ls is not active\n", search.name->c_str());
+        std::printf("  %s: display %ls is not active\n", what, search.name->c_str());
         return;
     }
     const int x = (search.rect.left + search.rect.right) / 2;
     const int y = (search.rect.top + search.rect.bottom) / 2;
     SetCursorPos(x, y);
-    std::printf("  cursor to centre: screen '%s' at (%d, %d)\n", layout.screens[best].id.c_str(), x, y);
+    std::printf("  %s: screen '%s' at (%d, %d)\n", what, layout.screens[index].id.c_str(), x, y);
+}
+
+// Ctrl+Alt+F / the controller's "Cursor to centre": the middle screen is the
+// layout screen nearest straight ahead.
+void move_cursor_to_center_screen(const gt::Layout& layout,
+                                  const std::vector<ScreenCapture>& captures) {
+    size_t best = 0;
+    float best_offset = 1e9f;
+    for (size_t i = 0; i < layout.screens.size(); ++i) {
+        const float offset = std::fabs(layout.screens[i].yaw_deg) + std::fabs(layout.screens[i].pitch_deg);
+        if (offset < best_offset) {
+            best_offset = offset;
+            best = i;
+        }
+    }
+    move_cursor_to_screen(layout, captures, best, "cursor to centre");
 }
 
 }  // namespace
@@ -1111,6 +1171,32 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (!opt.fov_explicit) {
         opt.fov = layout.fov_deg;
+    }
+
+    // Set on the sensor thread when resting glasses are picked up. Declared
+    // before the sensor, which uses it until it is stopped.
+    const UniqueHandle glasses_moved(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+    gt::ImuSource imu;
+    imu.set_picked_up_callback([event = glasses_moved.get()] { SetEvent(event); });
+    if (!opt.no_imu) {
+        imu.set_sensor_to_head(sensor_to_head);
+        std::printf("loaded orientation calibration: %s\n", opt.calibration_path.c_str());
+        if (opt.mag && mag_calibration.valid) {
+            imu.set_mag_calibration(mag_calibration);
+            imu.set_mag_hard_iron_tracking(opt.mag_track_hard_iron);
+            std::printf("magnetometer heading lock: on (hard iron %.2f, %.2f, %.2f uT)\n",
+                        mag_calibration.hard_iron_ut.x, mag_calibration.hard_iron_ut.y,
+                        mag_calibration.hard_iron_ut.z);
+        } else {
+            std::printf("magnetometer heading lock: off (%s) - yaw is gyro-only and can drift\n",
+                        opt.mag ? "no magnetometer calibration; run orientation_calibrate --mag" : "--no-mag");
+        }
+        if (!opt.log_path.empty()) {
+            const std::string raw_path =
+                gt::utf8_from_path(gt::path_from_utf8(opt.log_path).parent_path() / "imu_raw.csv");
+            imu.set_raw_log_path(raw_path);
+            std::printf("raw IMU log: %s\n", raw_path.c_str());
+        }
     }
 
     gt::VddClient vdd;
@@ -1246,6 +1332,12 @@ int wmain(int argc, wchar_t** argv) {
             // Read-only: the glasses are switched after the takeover, but the
             // desktops are created at the rate the pair will end up with.
             session_hz = gt::session_refresh_target(opt.refresh_hz, glasses_rate.plan(opt.refresh_hz));
+        }
+        if (started && !opt.no_imu) {
+            // The takeover takes about 12 s and the sensor needs 4 s to settle:
+            // both at once. Head tracking still starts after the takeover.
+            imu.hold_startup(true);
+            imu.start();
         }
         if (started && !gt::wait_for_no_virtual_displays(10000)) {
             std::printf("warning: stale virtual displays are still attached; continuing\n");
@@ -1556,6 +1648,10 @@ int wmain(int argc, wchar_t** argv) {
             return detail.empty();
         };
         repair.stop_rate_requests = [&] { glasses_rate.accept_current(); };
+        repair.pause = [](int ms) { Sleep(static_cast<DWORD>(ms)); };
+        repair.now_ms = [] {
+            return std::chrono::duration<double, std::milli>(SteadyClock::now().time_since_epoch()).count();
+        };
         std::string repair_error;
         const auto held = gt::hold_workspace_arrangement(repair, 3, repair_error);
         if (held == gt::ArrangementResult::Failed) {
@@ -1646,11 +1742,8 @@ int wmain(int argc, wchar_t** argv) {
     }
     ShowWindow(hwnd, SW_SHOW);
     SetForegroundWindow(hwnd);
-    std::printf("global hotkeys: Ctrl+Shift+R recenter, Ctrl+Alt+Y yaw tracking, "
-                "Ctrl+Alt+P pitch tracking, Ctrl+Alt+S reading stabilisation, Ctrl+Alt+F cursor to centre, "
-                "Ctrl+Alt+Q quit, "
-                "Ctrl+Shift:\\ exit workspace\n");
-    register_global_hotkeys(hwnd);
+    print_global_hotkeys();
+    const gt::ShortcutSet refused_shortcuts = register_global_hotkeys(hwnd);
 
     gt::Renderer renderer;
     std::string error;
@@ -1701,13 +1794,13 @@ int wmain(int argc, wchar_t** argv) {
     }
     std::vector<gt::CaptureTier> capture_states(captures.size());
 
-    gt::ImuSource imu;
     AppState state;
     state.imu = opt.no_imu ? nullptr : &imu;
     g_app = &state;
     state.screen_count = static_cast<int>(layout.screens.size());
     state.virtual_displays = opt.virtual_displays;
     state.comfort = opt.comfort;
+    state.shortcut_overlay.set_refused(refused_shortcuts);
     if (opt.predict_ms >= 0.0f) {
         state.view_smoother_config.predict_s = opt.predict_ms * 1e-3f;
     }
@@ -1718,28 +1811,12 @@ int wmain(int argc, wchar_t** argv) {
                     gt::reading_hold_name(state.comfort.stabilise_level));
     }
     std::printf("view comfort: dimming %s (focus dim %d%%), night tint %s (%d%%); "
-                "Ctrl+Alt+F moves the cursor to the centre screen\n",
+                "Ctrl+Alt+F moves the cursor to the centre screen, Ctrl+Alt+H to the one you look at, "
+                "Ctrl+Alt+X zooms that one\n",
                 gt::dim_mode_name(state.comfort.dim_mode), state.comfort.focus_dim_pct,
                 state.comfort.night_tint ? "on" : "off", state.comfort.night_tint_pct);
     if (!opt.no_imu) {
-        imu.set_sensor_to_head(sensor_to_head);
-        std::printf("loaded orientation calibration: %s\n", opt.calibration_path.c_str());
-        if (opt.mag && mag_calibration.valid) {
-            imu.set_mag_calibration(mag_calibration);
-            imu.set_mag_hard_iron_tracking(opt.mag_track_hard_iron);
-            std::printf("magnetometer heading lock: on (hard iron %.2f, %.2f, %.2f uT)\n",
-                        mag_calibration.hard_iron_ut.x, mag_calibration.hard_iron_ut.y,
-                        mag_calibration.hard_iron_ut.z);
-        } else {
-            std::printf("magnetometer heading lock: off (%s) - yaw is gyro-only and can drift\n",
-                        opt.mag ? "no magnetometer calibration; run orientation_calibrate --mag" : "--no-mag");
-        }
-        if (!opt.log_path.empty()) {
-            const std::string raw_path =
-                gt::utf8_from_path(gt::path_from_utf8(opt.log_path).parent_path() / "imu_raw.csv");
-            imu.set_raw_log_path(raw_path);
-            std::printf("raw IMU log: %s\n", raw_path.c_str());
-        }
+        imu.hold_startup(false);
         imu.start();
     }
 
@@ -1747,12 +1824,12 @@ int wmain(int argc, wchar_t** argv) {
     uint64_t frames = 0;
     uint64_t frames_at_stat = 0;
     double next_stat = 1.0;
+    double last_stat = 0.0;
     const gt::CameraSigns signs;
 
     std::error_code layout_time_error;
     auto layout_write_time =
         std::filesystem::last_write_time(gt::path_from_utf8(opt.layout_path), layout_time_error);
-    double next_layout_check = 0.5;
     // What the housekeeping thread watches while the render loop draws. It only
     // reads and raises `attention`; every change (moving the window, reloading
     // the layout) still happens on this thread, which re-checks for itself.
@@ -1767,6 +1844,8 @@ int wmain(int argc, wchar_t** argv) {
     watch.layout_time = layout_time_error
                             ? kNoLayoutTime
                             : static_cast<long long>(layout_write_time.time_since_epoch().count());
+    gt::StutterWatch stutter(renderer.device(), render_hz);
+    gt::ArrangementWatch arrangement_watch;
     // Declared after everything its thread reads: destroyed (and joined) first.
     gt::Housekeeper housekeeper;
     if (!opt.log_path.empty()) {
@@ -1783,7 +1862,12 @@ int wmain(int argc, wchar_t** argv) {
     // layout tick detaches it again, exactly as the takeover did.
     // The glasses' rate change at startup is no change of the monitor set, but
     // a link that dropped out meanwhile is: watch once after it as well.
-    double redetach_watch_until = glasses_rate.changed() ? 15.0 : -1.0;
+    double redetach_watch_until = -1.0;
+    const auto watch_arrangement_until = [&](double until_s) {
+        redetach_watch_until = until_s;
+        if (topology_guard.armed) arrangement_watch.expect(vdd.display_indices(), until_s);
+    };
+    if (glasses_rate.changed()) watch_arrangement_until(15.0);
     // Explorer's auto-hide notice follows a display change by up to a few
     // seconds; the takeover and every reload open a 20 s sweep window.
     watch.notices_until = 20.0;
@@ -1882,7 +1966,7 @@ int wmain(int argc, wchar_t** argv) {
                             "(attempt %d of 3): %s\n",
                             redetach_failures, redetach_error.c_str());
                 if (redetach_failures >= 3) {
-                    redetach_watch_until = -1.0;  // leave it attached; the restore still works
+                    watch_arrangement_until(-1.0);  // leave it attached; the restore still works
                 }
             }
         }
@@ -1908,9 +1992,6 @@ int wmain(int argc, wchar_t** argv) {
     double prev_elapsed = -1.0;
     // Late-pose telemetry (1 Hz line): how old the frame-start pose would
     // have been at render time, and how far the view moved in that interval.
-    // Reused every frame for the focus-dimming screen search (no per-frame
-    // allocation once it has grown to the layout size).
-    std::vector<std::pair<float, float>> screen_centres;
     double late_gap_ms_sum = 0.0;
     double late_diff_deg_sum = 0.0;
     int late_samples = 0;
@@ -1921,7 +2002,8 @@ int wmain(int argc, wchar_t** argv) {
     double next_phase_publish = 0.0;
     housekeeper.start(
         [&, layout_path = gt::path_from_utf8(opt.layout_path), display_check_countdown = 0,
-         glasses_missing = false]() mutable {
+         glasses_missing = false, window_check = gt::DisplayCheck{},
+         arrangement_check = gt::DisplayCheck{}]() mutable {
             const double now_s = std::chrono::duration<double>(SteadyClock::now() - start).count();
             if (opt.virtual_displays) {
                 // Explorer's "toolbar already hidden on this side" notice
@@ -1938,15 +2020,32 @@ int wmain(int argc, wchar_t** argv) {
                 // Windows can still move the glasses after a commit (it can
                 // re-attach the laptop panel and shove them right), so keep
                 // checking that the render window sits on its display: twice a
-                // second around display changes, every 3 s as a backstop.
+                // second around display changes, every 3 s otherwise. Most
+                // turns only compare a cheap signature (DisplayCheck).
                 if (state.display_changed.exchange(false)) {
                     watch.fast_until = now_s + 30.0;
+                    window_check.reset();
+                    arrangement_check.reset();
                 }
-                if (now_s < watch.fast_until.load() || --display_check_countdown <= 0) {
-                    display_check_countdown = 6;
+                const bool fast = now_s < watch.fast_until.load();
+                const bool window_turn = fast || --display_check_countdown <= 0;
+                const bool arrangement_turn = arrangement_watch.active(now_s);
+                std::wstring signature;
+                if (window_turn || arrangement_turn) {
+                    RECT window{};
+                    GetWindowRect(hwnd, &window);
+                    signature = gt::active_display_signature() + std::to_wstring(window.left) + L"," +
+                                std::to_wstring(window.top) + L"," + std::to_wstring(window.right) +
+                                L"," + std::to_wstring(window.bottom);
+                }
+                if (window_turn) display_check_countdown = 6;
+                if (window_turn) window_check.run(now_s, signature, fast ? 10.0 : 30.0, [&] {
                     RECT target{};
                     bool attached = true;
-                    if (window_off_display(hwnd, render_monitor_id, target, &attached)) {
+                    std::wstring name;
+                    const bool off =
+                        window_off_display(hwnd, render_monitor_id, target, &attached, &name);
+                    if (off) {
                         watch.attention = true;
                     }
                     if (attached && glasses_missing) {
@@ -1955,7 +2054,30 @@ int wmain(int argc, wchar_t** argv) {
                         watch.attention = true;
                     }
                     glasses_missing = !attached;
-                }
+                    // Late frames are not counted while the glasses are unplugged.
+                    if (!render_monitor_id.empty()) {
+                        stutter.set_refresh_hz(attached ? gt::current_refresh_rate(name) : 0);
+                    }
+                    return attached && !off;
+                });
+                if (arrangement_turn) arrangement_check.run(now_s, signature, 5.0, [&] {
+                    const bool wrong = arrangement_watch.look(
+                        now_s,
+                        [&] {
+                            std::wstring panel;
+                            RECT home{};
+                            return find_detached_panel(panel, home) && !panel.empty() &&
+                                   gt::is_display_attached(panel);
+                        },
+                        [](const std::vector<int>& indices) { return gt::virtual_display_missing(indices); });
+                    if (wrong) {
+                        watch.attention = true;
+                    }
+                    return !wrong;
+                });
+            }
+            if (const std::string line = stutter.look(now_s); !line.empty()) {
+                std::printf("%s", line.c_str());
             }
             std::error_code time_error;
             const auto write_time = std::filesystem::last_write_time(layout_path, time_error);
@@ -1965,15 +2087,24 @@ int wmain(int argc, wchar_t** argv) {
             }
         },
         0.5);
-    // World-space quads of the current layout, for the in-view test.
+    // World-space quads as they are drawn (zoom included), for the in-view test.
     std::vector<std::array<gt::ScreenGeometryVertex, 6>> screen_quads;
+    gt::ScreenZoom zoom;
     const auto rebuild_screen_quads = [&] {
         screen_quads.clear();
         for (const gt::ScreenLayout& screen : layout.screens) {
-            screen_quads.push_back(gt::make_screen_quad(screen));
+            const bool zoomed = static_cast<int>(screen_quads.size()) == zoom.screen();
+            screen_quads.push_back(gt::make_screen_quad(
+                zoomed ? gt::zoomed_screen(screen, zoom.factor(static_cast<float>(state.comfort.zoom_pct) / 100.0f))
+                       : screen));
         }
     };
     rebuild_screen_quads();
+    const auto show_zoom = [&] {
+        if (renderer.set_zoom(zoom.screen(), zoom.factor(static_cast<float>(state.comfort.zoom_pct) / 100.0f))) {
+            rebuild_screen_quads();
+        }
+    };
     // The pose the previous frame was drawn with, and the last frame period.
     gt::Quat drawn_head{};
     bool have_drawn_head = false;
@@ -1989,29 +2120,80 @@ int wmain(int argc, wchar_t** argv) {
     // deadline every frame; under load they must run before batch work.
     gt::set_deadline_thread(true);
     gt::CapturedDesktop captured;  // reused: keeps its cursor buffer
+    gt::RestMode rest;
+    gt::OldPictures old_pictures;
+    constexpr DWORD kRestTickMs = 250;  // keeps the once-a-second status fresh
+    const auto step_done = [&](gt::LoopStep step) {
+        stutter.done(step, std::chrono::duration<double>(SteadyClock::now() - start).count());
+    };
     while (!state.quit) {
+        if (rest.dark()) {
+            const HANDLE moved = glasses_moved.get();
+            MsgWaitForMultipleObjects(1, &moved, FALSE, kRestTickMs, QS_ALLINPUT);
+        }
         // Wait for the swapchain first: everything after this line (messages,
         // desktop capture, head pose) is then as fresh as it can be when the
         // frame is drawn. The capture used to run before the wait, so the
         // desktop image was up to one whole frame older than necessary.
         renderer.wait_for_frame();
+        step_done(gt::LoopStep::Wait);
         MSG message;
         while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+        step_done(gt::LoopStep::Other);
         // Deliberately no GetAsyncKeyState(VK_ESCAPE) poll: it is
         // process-global and quit the workspace while escaping other apps.
         const double elapsed = std::chrono::duration<double>(SteadyClock::now() - start).count();
         if (opt.seconds > 0.0 && elapsed >= opt.seconds) {
             state.quit = true;
         }
+        stutter.frame(elapsed, opt.no_imu || g_status.phase == gt::kPhaseTracking);
+
+        rest.set_enabled(state.comfort.rest_on_table);
+        if (state.wake_reason != nullptr) {
+            rest.wake(elapsed, state.wake_reason);
+            state.wake_reason = nullptr;
+        }
+        const bool was_dark = rest.level() <= 0.0f;
+        const bool on_table = imu.on_table();
+        const auto rest_event = rest.update(elapsed, on_table, on_table ? input_idle_s() : 0.0);
+        if (rest_event == gt::RestMode::Event::Awake) {
+            // Every screen is captured again in this very frame, and the view
+            // starts at the pose of now instead of gliding there.
+            std::fill(capture_states.begin(), capture_states.end(), gt::CaptureTier{});
+            if (was_dark) {
+                state.view_smoother.reset();
+                old_pictures.awake(elapsed);
+            }
+            std::printf("[%.1fs] rest: awake after %.0f s (%s)\n", elapsed, rest.rested_s(),
+                        rest.wake_reason());
+        } else if (rest_event == gt::RestMode::Event::Resting) {
+            std::printf("[%.1fs] rest: the glasses lie still, picture off\n", elapsed);
+        }
+        // Every dark turn: something further down can still end the rest in this
+        // very turn, and the screens are then captured before the next one.
+        if (rest.dark()) old_pictures.darken(elapsed);
+        if (rest_event != gt::RestMode::Event::None) {
+            g_status.resting = rest.resting();
+            g_status.elapsed_s = elapsed;
+            publish_status_async(housekeeper, g_status);
+        }
+
+        if (rest.resting() || rest_event != gt::RestMode::Event::None) {
+            stutter.skip();  // resting slows the loop on purpose
+        }
 
         const bool force_layout_reload = state.reload_layout;
         state.reload_layout = false;
-        const bool redetach_tick = elapsed < redetach_watch_until && elapsed >= next_layout_check;
-        if (watch.attention.exchange(false) || redetach_tick || force_layout_reload) {
-            next_layout_check = elapsed + 0.5;
+        // Asking Windows about its displays blocks for up to 70 ms, so this
+        // thread does it only when the housekeeping thread saw something
+        // (ArrangementWatch), or to finish a repair it had to put off.
+        const bool repin_tick =
+            repin_pending && elapsed < redetach_watch_until && elapsed >= next_repin_try;
+        if (watch.attention.exchange(false) || repin_tick || force_layout_reload) {
+            stutter.skip();  // display checks and reloads hold up the next frame
             if (opt.virtual_displays) {
                 if (elapsed < redetach_watch_until) {
                     // It can block for seconds when there is something to do;
@@ -2033,7 +2215,7 @@ int wmain(int argc, wchar_t** argv) {
                     status_heartbeat.stop();
                     // Glasses that went away and came back can have brought
                     // the laptop panel with them.
-                    redetach_watch_until = std::max(redetach_watch_until, elapsed + 15.0);
+                    watch_arrangement_until(std::max(redetach_watch_until, elapsed + 15.0));
                     redetach_failures = 0;
                 }
                 fit_window_to_display(hwnd, render_monitor_id);
@@ -2044,6 +2226,9 @@ int wmain(int argc, wchar_t** argv) {
             const bool mtime_changed =
                 !time_error && (layout_time_error || write_time != layout_write_time);
             if (mtime_changed || force_layout_reload) {
+                rest.wake(elapsed, "the layout changed");
+                zoom.cancel();  // the screens can change under it
+                show_zoom();
                 gt::Layout candidate;
                 std::string reload_error;
                 std::string rollback_error;
@@ -2122,9 +2307,8 @@ int wmain(int argc, wchar_t** argv) {
                     // So can the glasses' rate, set again after any reload.
                     if (rollback_error.empty()) {
                         // From now, not from the tick: the reload blocks for seconds.
-                        redetach_watch_until =
-                            std::chrono::duration<double>(SteadyClock::now() - start).count() +
-                            15.0;
+                        watch_arrangement_until(
+                            std::chrono::duration<double>(SteadyClock::now() - start).count() + 15.0);
                         redetach_failures = 0;
                         repin_pending = false;
                         next_repin_try = 0.0;
@@ -2228,8 +2412,10 @@ int wmain(int argc, wchar_t** argv) {
             gt::make_view_cone(opt.fov, static_cast<float>(width) / static_cast<float>(height),
                                4.0f + 2.0f * drawn_offset_deg);
 
+        step_done(gt::LoopStep::Other);
         bool frame_capture_failed = false;
-        for (size_t screen_index = 0; screen_index < captures.size(); ++screen_index) {
+        for (size_t screen_index = 0; !rest.dark() && screen_index < captures.size();
+             ++screen_index) {
             const float yaw_delta = std::fabs(
                 wrap_deg(view_yaw_deg - layout.screens[screen_index].yaw_deg));
             const bool in_view =
@@ -2248,10 +2434,21 @@ int wmain(int argc, wchar_t** argv) {
                                 layout.screens[screen_index].id.c_str(), capture_error.c_str());
                     next_capture_error_log = elapsed + 1.0;
                 }
+                old_pictures.capture_restarted(screen_index);
+                continue;
+            }
+            if (result == gt::CapturePollResult::Reinitialized) {
+                old_pictures.capture_restarted(screen_index);
                 continue;
             }
             if (result != gt::CapturePollResult::Frame) {
+                old_pictures.unchanged(screen_index);
                 continue;
+            }
+            if (captured.desktop_updated || captured.protected_content_masked) {
+                old_pictures.updated(screen_index);
+            } else {
+                old_pictures.unchanged(screen_index);
             }
             if (captured.protected_content_masked) {
                 // The driver masks protected content to black; blank the screen
@@ -2335,6 +2532,7 @@ int wmain(int argc, wchar_t** argv) {
         if (!frame_capture_failed) {
             consecutive_capture_failures = 0;
         }
+        step_done(gt::LoopStep::Capture);
 
         renderer.set_signs(signs);
         // Late pose sample: the pose read above is older by the whole capture
@@ -2362,19 +2560,24 @@ int wmain(int argc, wchar_t** argv) {
         {
             const float comfort_dt =
                 (prev_elapsed < 0.0) ? (1.0f / 60.0f) : static_cast<float>(elapsed - prev_elapsed);
-            const gt::Euler view = gt::camera_applied_euler(head, signs);
-            screen_centres.clear();
-            for (const gt::ScreenLayout& screen : layout.screens) {
-                screen_centres.emplace_back(screen.yaw_deg, screen.pitch_deg);
+            const int focused = gt::looked_at_screen(zoom.screen(), screen_quads, head, signs);
+            if (state.toggle_zoom) {
+                state.toggle_zoom = false;
+                zoom.toggle(focused);
             }
-            const int focused =
-                gt::comfort_focused_screen(screen_centres, view.yaw_deg, view.pitch_deg);
+            zoom.update(comfort_dt);
+            show_zoom();
+            if (state.cursor_to_looked_at) {
+                state.cursor_to_looked_at = false;
+                move_cursor_to_screen(layout, captures, static_cast<size_t>(std::max(focused, 0)),
+                                      "cursor to the looked-at screen");
+            }
             const gt::Rgb tint = gt::comfort_tint(state.comfort);
             const size_t count = std::min(renderer.screen_count(), state.shown_brightness.size());
             for (size_t i = 0; i < count; ++i) {
                 const float goal = gt::comfort_target_brightness(state.comfort, i, focused);
                 state.shown_brightness[i] = gt::comfort_fade(state.shown_brightness[i], goal, comfort_dt);
-                const float b = state.shown_brightness[i];
+                const float b = old_pictures.hidden(i, elapsed) ? 0.0f : state.shown_brightness[i];
                 renderer.set_screen_color(i, b * tint.r, b * tint.g, b * tint.b);
             }
         }
@@ -2392,14 +2595,23 @@ int wmain(int argc, wchar_t** argv) {
         // display. The pose is still checked at every refresh, so the first
         // movement is drawn as soon as before.
         ++frames;
-        renderer.set_sharp_text(state.comfort.sharp_text);
+        renderer.set_output_level(rest.level());
+        renderer.set_sharp_text(state.comfort.sharp_text, state.comfort.sharp_text_pct);
+        if (state.shortcut_overlay.active() && state.quit) {
+            // The last frame stays on the glasses while the displays are restored.
+            state.shortcut_overlay.hide(renderer);
+        } else if (state.shortcut_overlay.active()) {
+            state.shortcut_overlay.update(elapsed, gt::shortcut_keys_down(kHotkeyShowShortcuts),
+                                          gt::comfort_tint(state.comfort), renderer, housekeeper);
+        }
         const bool draw = renderer.needs_render(head, opt.fov) ||
-                          elapsed - last_drawn_s >= kLongestUndrawnS;
+                          elapsed - last_drawn_s >= (rest.dark() ? 1.0 : kLongestUndrawnS);
         if (draw) {
             last_drawn_s = elapsed;
             ++drawn_frames;
             renderer.render(head, opt.fov, static_cast<float>(elapsed));
         }
+        step_done(gt::LoopStep::Draw);
         if (draw && !renderer.present()) {
             std::printf("present failed, exiting\n");
             engine_failed = true;
@@ -2409,6 +2621,8 @@ int wmain(int argc, wchar_t** argv) {
             publish_status(g_status);
             break;
         }
+
+        step_done(gt::LoopStep::Present);
 
         if (housekeeper.log_open()) {
             const gt::Euler le = gt::camera_applied_euler(head, signs);
@@ -2446,7 +2660,7 @@ int wmain(int argc, wchar_t** argv) {
 
         if (elapsed >= next_stat) {
             const gt::Euler e = gt::camera_applied_euler(head, signs);
-            const double fps = static_cast<double>(frames - frames_at_stat) / (elapsed - (next_stat - 1.0));
+            const double fps = static_cast<double>(frames - frames_at_stat) / std::max(elapsed - last_stat, 1e-3);
             if (opt.no_imu) {
                 std::printf("[%.0fs] fps=%.1f  no-imu\n", elapsed, fps);
             } else {
@@ -2492,6 +2706,10 @@ int wmain(int argc, wchar_t** argv) {
                     late_samples = 0;
                 }
             }
+            if (const std::string late = stutter.second(); !late.empty()) {
+                std::printf("%s", late.c_str());
+            }
+            g_status.smoothness = stutter.status();
             frames_at_stat = frames;
             drawn_at_stat = drawn_frames;
             renderer.refresh_output();
@@ -2511,7 +2729,8 @@ int wmain(int argc, wchar_t** argv) {
                 g_status.phase_progress = imu.start_progress();
             }
             publish_status_async(housekeeper, g_status);
-            next_stat += 1.0;
+            last_stat = elapsed;
+            next_stat = gt::next_due_s(next_stat, 1.0, elapsed);
         }
     }
     // The display restore below is long, ordered work: back to normal
@@ -2519,7 +2738,7 @@ int wmain(int argc, wchar_t** argv) {
     gt::set_deadline_thread(false);
     housekeeper.stop();
 
-    std::printf("shutting down\n");
+    std::printf("shutting down\n%s", stutter.session_line().c_str());
     captures.clear();
     // Before the restore removes the virtual displays.
     display_scale.restore_all();
@@ -2563,13 +2782,7 @@ int wmain(int argc, wchar_t** argv) {
     }
     g_status.elapsed_s = 0.0;
     publish_status(g_status);
-    UnregisterHotKey(hwnd, kHotkeyRecenter);
-    UnregisterHotKey(hwnd, kHotkeyToggleYaw);
-    UnregisterHotKey(hwnd, kHotkeyTogglePitch);
-    UnregisterHotKey(hwnd, kHotkeyCycleStabilise);
-    UnregisterHotKey(hwnd, kHotkeyCursorToCenter);
-    UnregisterHotKey(hwnd, kHotkeyQuit);
-    UnregisterHotKey(hwnd, kHotkeyExitWorkspace);
+    for (const gt::Shortcut& shortcut : gt::kShortcuts) UnregisterHotKey(hwnd, shortcut.id);
     if (!opt.no_imu) {
         imu.stop();
     }

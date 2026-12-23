@@ -60,6 +60,9 @@ enum class HelpTopic {
     ComfortBrightness,
     ComfortFocusDim,
     ComfortSharpText,
+    ComfortRestOnTable,
+    ComfortSharpStrength,
+    ComfortZoom,
     ComfortNightTint,
     ComfortNightStrength,
     ComfortCursorCenter,
@@ -74,6 +77,7 @@ enum class HelpTopic {
     EngineDisplayScale,
     EngineRefreshHz,
     EngineExactRefresh,
+    DiagSmoothness,
     Count,
 };
 
@@ -147,7 +151,8 @@ inline const wchar_t* help_text(HelpTopic topic) {
                    L"display topology changes and shutdown restore steps.";
         case HelpTopic::DiagLogsFolder:
             return L"Opens the folder with engine logs, telemetry CSVs and status files. "
-                   L"Zip it when asking for help with tracking or display bugs.";
+                   L"Its \"recent\" folder holds text logs for the last five sessions and how each "
+                   L"ended. Zip it when asking for help with tracking or display issues.";
         case HelpTopic::DiagCloseToTray:
             return L"ON: closing the window hides it in the notification area and the "
                    L"engine keeps running. OFF: closing quits everything.";
@@ -250,6 +255,18 @@ inline const wchar_t* help_text(HelpTopic topic) {
             return L"Draws screens more sharply so small text stays crisp between pixels. Adds a little "
                    L"work for the graphics chip; edges can look harsher and fine detail may shimmer as "
                    L"you move. Try it while reading and keep whichever looks better. Applies live.";
+        case HelpTopic::ComfortRestOnTable:
+            return L"After about 50 seconds with no movement of the glasses and 2 minutes without keyboard "
+                   L"or mouse use, the picture fades out and the app pauses most of its work. Your "
+                   L"windows stay where they are. Pick up the glasses or press any app shortcut to "
+                   L"bring the picture back at once. Applies live.";
+        case HelpTopic::ComfortSharpStrength:
+            return L"How much text sharpening to apply. 50% is standard; lower is softer, and higher makes "
+                   L"edges harsher and can add shimmer as you move. Applies live.";
+        case HelpTopic::ComfortZoom:
+            return L"How big a screen gets when you press Ctrl+Alt+X while looking at it. Press it "
+                   L"again to put the screen back. Only the view changes: your layout, windows and "
+                   L"mouse stay as they are.";
         case HelpTopic::ComfortNightTint:
             return L"Warms all screens by cutting blue (and some green) light, for evening "
                    L"use. Applies live.";
@@ -257,8 +274,9 @@ inline const wchar_t* help_text(HelpTopic topic) {
             return L"How warm the night tint is. Higher removes more blue; 100% is roughly a "
                    L"warm-white lamp.";
         case HelpTopic::ComfortCursorCenter:
-            return L"Moves the mouse pointer to the middle of the centre screen. The global "
-                   L"hotkey Ctrl+Alt+F does the same while the workspace runs.";
+            return L"Moves the mouse pointer to the middle of the centre screen, like Ctrl+Alt+F. "
+                   L"Ctrl+Alt+H moves it to the middle of the screen you are looking at. Both work "
+                   L"from anywhere while the workspace is running.";
         case HelpTopic::CalibrationHeadInApp:
             return L"Runs the guided head calibration inside this window: wear the glasses, "
                    L"sit upright and follow each prompt. It replaces the saved calibration "
@@ -309,6 +327,11 @@ inline const wchar_t* help_text(HelpTopic topic) {
         case HelpTopic::SettingsSetupGuide:
             return L"Walks through the glasses check, both calibrations and a starting layout "
                    L"again. It never starts the workspace or changes your displays by itself.";
+        case HelpTopic::DiagSmoothness:
+            return L"A late frame means the glasses showed the previous picture again. A freeze is a gap of "
+                   L"25 ms or longer, which you can see when you turn your head. Another program "
+                   L"keeping the graphics chip busy is a common cause; its name here is only a clue, "
+                   L"not proof.";
         case HelpTopic::Count:
             break;
     }

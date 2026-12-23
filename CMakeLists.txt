@@ -9,6 +9,9 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 if(MSVC)
   add_compile_options(/W4 /permissive- /utf-8 /Zc:preprocessor)
+  # RelWithDebInfo links like a debug build by default: with room for later
+  # incremental links and every unused function. Same machine code without them.
+  add_link_options($<$<CONFIG:RelWithDebInfo>:/INCREMENTAL:NO> $<$<CONFIG:RelWithDebInfo>:/OPT:REF>)
 endif()
 
 if(WIN32)
@@ -52,6 +55,7 @@ add_library(rayneo_core STATIC
   src/imu/pose_estimator.cpp
   src/imu/pose_smoother.cpp
   src/imu/mag_heading.cpp
+  src/imu/table_detector.cpp
 )
 target_include_directories(rayneo_core PUBLIC src)
 target_link_libraries(rayneo_core PUBLIC hidapi::hidapi)
@@ -64,6 +68,7 @@ target_link_libraries(imu_replay PRIVATE rayneo_core)
 add_executable(imu_bench
   src/tools/imu_bench.cpp
   src/imu/imu_source.cpp
+  src/imu/table_detector.cpp
   src/imu/gt_protocol.cpp
   src/imu/raw_log.cpp
   src/imu/gt_hid.cpp
@@ -73,20 +78,46 @@ add_executable(imu_bench
 )
 target_include_directories(imu_bench PRIVATE src $<TARGET_PROPERTY:hidapi::hidapi,INTERFACE_INCLUDE_DIRECTORIES>)
 
+# Startup of the IMU worker against the same fake sensor.
+add_executable(imu_start_selftest
+  src/tools/imu_start_selftest.cpp
+  src/imu/imu_source.cpp
+  src/imu/table_detector.cpp
+  src/imu/gt_protocol.cpp
+  src/imu/raw_log.cpp
+  src/imu/gt_hid.cpp
+  src/imu/fusion.cpp
+  src/imu/pose_estimator.cpp
+  src/imu/mag_heading.cpp
+)
+target_include_directories(imu_start_selftest PRIVATE src $<TARGET_PROPERTY:hidapi::hidapi,INTERFACE_INCLUDE_DIRECTORIES>)
+add_test(NAME imu_start_selftest COMMAND imu_start_selftest)
+
 add_executable(gt_imu_probe src/tools/gt_imu_probe.cpp)
 target_link_libraries(gt_imu_probe PRIVATE rayneo_core)
 
 add_executable(spatial_desk
   src/app/spatial_desk.cpp
   src/app/engine_protocol.cpp
+  src/app/gpu_usage.cpp
   src/app/housekeeping.cpp
+  src/app/shortcut_overlay.cpp
+  src/app/shortcut_panel_image.cpp
+  src/app/stutter_watch.cpp
   src/app/view_comfort.cpp
+  src/app_shell/ui_theme.cpp
   src/imu/imu_source.cpp
   src/render/camera.cpp
+  src/render/overlay_panel.cpp
+  src/render/gpu_priority.cpp
   src/render/renderer.cpp
   src/render/screen_visibility.cpp
 )
-target_link_libraries(spatial_desk PRIVATE rayneo_core rayneo_layout rayneo_vdd rayneo_capture d3d11 dxgi user32 gdi32)
+target_link_libraries(spatial_desk PRIVATE rayneo_core rayneo_layout rayneo_vdd rayneo_capture d3d11 dxgi user32 gdi32
+  pdh version gdiplus delayimp)
+# Loaded only when frames are late (gpu_usage.cpp), and when the shortcuts panel
+# is first shown (shortcut_panel_image.cpp).
+target_link_options(spatial_desk PRIVATE /DELAYLOAD:pdh.dll /DELAYLOAD:version.dll /DELAYLOAD:gdiplus.dll)
 
 # Controller application model: no windows, covered by app_selftest.
 # It owns the preference file, the layout editing rules, the engine command
@@ -100,7 +131,9 @@ add_library(rayneo_app_model STATIC
   src/app_shell/calibration_guide.cpp
   src/app_shell/engine_commands.cpp
   src/app_shell/onboarding.cpp
+  src/app_shell/recent_sessions.cpp
   src/app_shell/session_logs.cpp
+  src/app_shell/smoothness_view.cpp
   src/app_shell/telemetry.cpp
   src/app_shell/ui_anim.cpp
   src/app_shell/ui_model.cpp
@@ -125,6 +158,7 @@ add_library(rayneo_app_ui STATIC
   src/app_shell/ui_onboarding.cpp
   src/app_shell/ui_page_layout.cpp
   src/app_shell/ui_page_refresh.cpp
+  src/app_shell/ui_page_smoothness.cpp
   src/app_shell/ui_pages.cpp
   src/app_shell/ui_paint.cpp
   src/app_shell/ui_retained.cpp
@@ -164,7 +198,7 @@ add_executable(rayneo_spatial_app WIN32
 if(WIN32 AND CMAKE_RC_COMPILER)
   target_sources(rayneo_spatial_app PRIVATE resources/rayneo_spatial.rc)
   set_source_files_properties(resources/rayneo_spatial.rc PROPERTIES
-    OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/resources/app.manifest;${CMAKE_CURRENT_SOURCE_DIR}/resources/app.ico"
+    OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/resources/app.manifest;${CMAKE_CURRENT_SOURCE_DIR}/resources/app.ico;${CMAKE_CURRENT_SOURCE_DIR}/src/app_shell/app_version.h"
   )
 endif()
 set_target_properties(rayneo_spatial_app PROPERTIES
@@ -198,6 +232,10 @@ add_executable(pose_scenarios src/tools/pose_scenarios.cpp)
 target_link_libraries(pose_scenarios PRIVATE rayneo_core)
 add_test(NAME pose_scenarios COMMAND pose_scenarios)
 
+add_executable(rest_selftest src/tools/rest_selftest.cpp)
+target_link_libraries(rest_selftest PRIVATE rayneo_core)
+add_test(NAME rest_selftest COMMAND rest_selftest)
+
 add_executable(orientation_calibration_selftest src/tools/orientation_calibration_selftest.cpp)
 target_link_libraries(orientation_calibration_selftest PRIVATE rayneo_core)
 add_test(NAME orientation_calibration_selftest COMMAND orientation_calibration_selftest)
@@ -220,6 +258,18 @@ add_test(NAME vdd_selftest COMMAND vdd_selftest)
 add_executable(capture_smoketest src/tools/capture_smoketest.cpp)
 target_link_libraries(capture_smoketest PRIVATE rayneo_capture dwmapi)
 
+# Late-frame counter (with an extract of a worn session) and the choice of the
+# program that kept the graphics chip busy.
+add_executable(stutter_selftest
+  src/tools/stutter_selftest.cpp
+  src/app/engine_protocol.cpp
+  src/app/gpu_usage.cpp
+  src/app/stutter_watch.cpp
+)
+target_include_directories(stutter_selftest PRIVATE src)
+target_link_libraries(stutter_selftest PRIVATE d3d11 dxgi pdh version)
+add_test(NAME stutter_selftest COMMAND stutter_selftest)
+
 # Informational timing of the engine's background jobs (no pass/fail).
 add_executable(loop_bench src/tools/loop_bench.cpp src/app/housekeeping.cpp)
 target_link_libraries(loop_bench PRIVATE rayneo_vdd)
@@ -241,6 +291,8 @@ add_test(NAME app_selftest COMMAND app_selftest)
 # comparisons (gpu_selftest) and before/after timing (perf_bench --legacy).
 add_library(rayneo_gpu_test STATIC
   src/render/camera.cpp
+  src/render/overlay_panel.cpp
+  src/render/gpu_priority.cpp
   src/render/renderer.cpp
   src/tools/legacy/legacy_desktop_duplication.cpp
   src/tools/legacy/legacy_renderer.cpp
@@ -248,9 +300,20 @@ add_library(rayneo_gpu_test STATIC
 target_link_libraries(rayneo_gpu_test PUBLIC
   rayneo_core rayneo_layout rayneo_capture d3d11 dxgi user32 gdi32)
 
-add_executable(gpu_selftest src/tools/gpu_selftest.cpp)
-target_link_libraries(gpu_selftest PRIVATE rayneo_gpu_test)
+add_executable(gpu_selftest
+  src/tools/gpu_selftest.cpp
+  src/app/housekeeping.cpp
+  src/app/shortcut_overlay.cpp
+  src/app/shortcut_panel_image.cpp
+  src/app/view_comfort.cpp
+  src/app_shell/ui_theme.cpp
+)
+target_link_libraries(gpu_selftest PRIVATE rayneo_gpu_test gdiplus)
 add_test(NAME gpu_selftest COMMAND gpu_selftest)
+
+# Another app sharing the graphics chip, for docs/performance/shared-gpu.md.
+add_executable(gpu_load src/tools/gpu_load.cpp)
+target_link_libraries(gpu_load PRIVATE d3d12 d3dcompiler)
 
 # Informational before/after timing of the capture and draw path (no pass/fail).
 add_executable(perf_bench src/tools/perf_bench.cpp)

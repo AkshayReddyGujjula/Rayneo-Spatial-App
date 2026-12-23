@@ -830,6 +830,12 @@ void MagHeadingLock::reset() {
     error_mean_deg_ = 0.0f;
     have_error_ = false;
     integral_degs_ = 0.0f;
+    bias_step_degs_ = 0.0f;
+    bias_taught_degs_ = 0.0f;
+    locked_age_s_ = 0.0f;
+    settle_age_s_ = 0.0f;
+    silent_s_ = 0.0f;
+    was_locked_ = false;
     field_ut_ = 0.0f;
     dip_deg_ = 0.0f;
     since_fresh_s_ = 0.0f;
@@ -849,13 +855,20 @@ void MagHeadingLock::begin_acquire() {
     have_error_ = false;
 }
 
+float MagHeadingLock::scheduled_tau_s(float age_s) const {
+    if (cfg_.tau_start_s <= 0.0f) {
+        return cfg_.tau_s;
+    }
+    return std::min(cfg_.tau_s, std::max(cfg_.tau_start_s, age_s * cfg_.tau_growth));
+}
+
 void MagHeadingLock::note_recenter() {
     have_home_ = false;
     home_match_s_ = 0.0f;
     if (cfg_.observe_only || state_ == State::acquiring) {
         return;
     }
-    if (state_ == State::disturbed) {
+    if (state_ == State::disturbed || silent_s_ > cfg_.error_valid_s) {
         // The error since the last good sample is unknown, and returning to the
         // old reference would pull the view off its new centre by all of it.
         // Straight ahead is what it is now: take a new reference.
@@ -879,6 +892,7 @@ void MagHeadingLock::note_recenter() {
 
 float MagHeadingLock::update(const Vec3& b, bool fresh, float head_rate_degs, float dt) {
     since_fresh_s_ += dt;
+    silent_s_ += dt;
     if (fresh) {
         const float horizontal = std::sqrt(b.x * b.x + b.y * b.y);
         field_ut_ = std::sqrt(horizontal * horizontal + b.z * b.z);
@@ -908,6 +922,10 @@ float MagHeadingLock::update(const Vec3& b, bool fresh, float head_rate_degs, fl
             error_deg_ = wrap_pi(heading - ref_heading_rad_) * kDegPerRad;
             error_mean_deg_ = error_deg_;
             have_error_ = usable;
+            silent_s_ = 0.0f;
+            // The bias is still known, the heading is not: only the proportional
+            // schedule starts again.
+            settle_age_s_ = 0.0f;
             ++home_returns_;
         };
 
@@ -917,13 +935,15 @@ float MagHeadingLock::update(const Vec3& b, bool fresh, float head_rate_degs, fl
                 acq_hy_ += b.y / horizontal;
                 acq_field_ += field_ut_;
                 acq_dip_ += dip_deg_;
-                acq_time_s_ += sample_dt;
+                // A silence before this reading is not time spent measuring.
+                acq_time_s_ += std::min(sample_dt, 0.1f);
                 ++acq_n_;
                 if (acq_time_s_ >= cfg_.acquire_s && acq_n_ > 0) {
                     ref_heading_rad_ = std::atan2(acq_hy_, acq_hx_);
                     ref_field_ut_ = acq_field_ / static_cast<float>(acq_n_);
                     ref_dip_deg_ = acq_dip_ / static_cast<float>(acq_n_);
                     state_ = State::locked;
+                    silent_s_ = 0.0f;
                     rejected_s_ = 0.0f;
                     integral_degs_ = 0.0f;
                     error_mean_deg_ = 0.0f;
@@ -938,10 +958,12 @@ float MagHeadingLock::update(const Vec3& b, bool fresh, float head_rate_degs, fl
                 std::fabs(dip_deg_ - ref_dip_deg_) <= cfg_.dip_tolerance_deg;
             const float err = wrap_pi(heading - ref_heading_rad_) * kDegPerRad;
             if (usable && field_ok && std::fabs(err) <= cfg_.max_plausible_error_deg) {
-                // Back from a disturbance the old mean says nothing.
+                // Back from a disturbance, or after a silence, the old mean
+                // says nothing.
                 const float blend =
-                    state_ == State::locked ? std::min(1.0f, sample_dt / kErrorMeanTauS) : 1.0f;
+                    state_ == State::locked ? std::min(1.0f, silent_s_ / kErrorMeanTauS) : 1.0f;
                 state_ = State::locked;
+                silent_s_ = 0.0f;
                 rejected_s_ = 0.0f;
                 home_match_s_ = 0.0f;
                 error_deg_ = err;
@@ -1002,15 +1024,32 @@ float MagHeadingLock::update(const Vec3& b, bool fresh, float head_rate_degs, fl
         }
     }
 
+    if (state_ == State::locked) {
+        was_locked_ = true;
+        locked_age_s_ += dt;
+        settle_age_s_ += dt;
+        if (silent_s_ > cfg_.error_valid_s) {
+            have_error_ = false;
+        }
+    }
+
     // While the hard-iron tracker confirms a field step the field is suspect:
     // measure, but apply nothing (a few seconds of gyro-only yaw).
     const bool suspect = cfg_.hard_iron.enabled && tracker_.step_pending();
     if (state_ != State::locked || !have_error_ || cfg_.observe_only || suspect) {
         return 0.0f;
     }
-    const float kp = 1.0f / cfg_.tau_s;
-    const float ki = cfg_.integral_gain_scale * kp * kp * 0.25f;
-    integral_degs_ += ki * error_deg_ * dt;
+    const float kp = 1.0f / scheduled_tau_s(settle_age_s_);
+    const float ki_tau = scheduled_tau_s(locked_age_s_);
+    const float ki = cfg_.integral_gain_scale * 0.25f / (ki_tau * ki_tau);
+    if (cfg_.integral_to_bias) {
+        const float bound = cfg_.integral_error_limit_deg;
+        const float e = bound > 0.0f ? std::max(-bound, std::min(bound, error_deg_)) : error_deg_;
+        bias_step_degs_ += ki * e * dt;
+        bias_taught_degs_ += ki * e * dt;
+    } else {
+        integral_degs_ += ki * error_deg_ * dt;
+    }
     integral_degs_ = std::max(-cfg_.integral_limit_degs, std::min(cfg_.integral_limit_degs, integral_degs_));
     float rate = kp * error_deg_ + integral_degs_;
     rate = std::max(-cfg_.max_correction_degs, std::min(cfg_.max_correction_degs, rate));

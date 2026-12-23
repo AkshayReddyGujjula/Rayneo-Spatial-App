@@ -4,7 +4,9 @@
 #include "layout/layout.h"
 #include "render/camera.h"
 #include "render/desktop_rotation.h"
+#include "render/overlay_panel.h"
 #include "render/screen_geometry.h"
+#include "render/sharpness.h"
 
 #include <windows.h>
 #include <d3d11.h>
@@ -14,6 +16,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <array>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -41,6 +44,11 @@ struct CursorUpdate {
     uint32_t shape_pitch = 0;
     const uint8_t* shape_pixels = nullptr;
     size_t shape_bytes = 0;
+};
+
+struct TextureSize {  // in texels
+    float width = 0.0f;
+    float height = 0.0f;
 };
 
 class Renderer {
@@ -87,11 +95,23 @@ public:
     // The part of needs_render() that does not depend on a display.
     bool picture_changes(const Quat& head, float fov_horizontal_deg) const;
     // Sharper filter for the desktop images (small text between two pixel
-    // positions keeps its edges). Off: plain bilinear.
-    void set_sharp_text(bool on) {
-        if (sharp_text_ != on) picture_changed_ = true;
-        sharp_text_ = on;
+    // positions keeps its edges). Off, or strength 0: plain bilinear. See
+    // sharpness.h for the strength; the default one costs nothing extra.
+    void set_sharp_text(bool on, int strength_pct = kSharpnessDefaultPct) {
+        const float amount = on ? sharpness_amount(strength_pct) : 0.0f;
+        if (sharpness_ != amount) picture_changed_ = true;
+        sharpness_ = amount;
     }
+    // Brightness of the whole picture, background included: 1 = normal, 0 =
+    // every pixel black (nothing is drawn, not even a cursor that inverts).
+    void set_output_level(float level) {
+        if (output_level_ != level) picture_changed_ = true;
+        output_level_ = level;
+    }
+    // Draws one screen closer (screen_zoom.h) and in front of all the others.
+    // -1, or a factor of 1 or less: none. True when that changed the picture.
+    // set_layout() ends the zoom.
+    bool set_zoom(int screen_index, float factor);
     // Looks up the display the window is on (it can move between displays and
     // modes). Cheap; call it about once a second.
     void refresh_output();
@@ -112,6 +132,22 @@ public:
         }
     }
     size_t screen_count() const { return screen_draws_.size(); }
+    uint32_t width() const { return width_; }
+    uint32_t height() const { return height_; }
+    // A panel over the whole picture (overlay_panel.h) and how it looks now:
+    // opacity (0 = not drawn) and a colour multiplier. The output level
+    // applies to it as well.
+    void set_panel(std::shared_ptr<const OverlayPanel> panel) {
+        if (panel_ == panel) return;
+        if (panel_opacity_ > 0.0f) picture_changed_ = true;
+        panel_ = std::move(panel);
+    }
+    void set_panel_look(float opacity, float r, float g, float b) {
+        const std::array<float, 3> color{r, g, b};
+        if (panel_opacity_ != opacity || (opacity > 0.0f && panel_color_ != color)) picture_changed_ = true;
+        panel_opacity_ = opacity;
+        panel_color_ = color;
+    }
 
 private:
     struct ScreenDraw;
@@ -119,8 +155,10 @@ private:
     bool create_device(bool allow_warp, std::string& error);
     bool create_pipeline(std::string& error);
     bool create_depth_buffer(std::string& error);
+    bool upload_geometry();
     void upload_screen_constants(ScreenDraw& screen);
     bool update_cursor_batch();
+    void draw_panel();
 
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
@@ -137,10 +175,14 @@ private:
     Microsoft::WRL::ComPtr<ID3D11PixelShader> pixel_shader_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> rotated_pixel_shader_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> cursor_pixel_shader_;
-    // The three desktop shaders with the sharper filter.
+    // The three desktop shaders with the sharper filter at its default
+    // strength, and at any other one.
     Microsoft::WRL::ComPtr<ID3D11PixelShader> sharp_pixel_shader_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> sharp_rotated_pixel_shader_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> sharp_seam_pixel_shader_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> tuned_pixel_shader_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> tuned_rotated_pixel_shader_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> tuned_seam_pixel_shader_;
     Microsoft::WRL::ComPtr<ID3D11InputLayout> input_layout_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> vertex_buffer_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> constant_buffer_;
@@ -155,15 +197,18 @@ private:
     // Mirrors cbuffer ScreenColor (b2).
     struct ScreenConstants {
         float color[4];
-        float surface_u[4];
+        float surface_u[4];  // [3]: sharpness_amount()
         float surface_v[4];
+        float texture_size[4];  // width and height in texels
     };
-    static_assert(sizeof(ScreenConstants) == 48);
+    static_assert(sizeof(ScreenConstants) == 64);
 
     struct ScreenDraw {
         UINT vertex_start = 0;
         Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> label_texture;
         Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> live_texture;
+        TextureSize label_size;
+        TextureSize live_size;
         DesktopRotation live_rotation = DesktopRotation::Identity;
         ScreenLayout layout;
         std::array<ScreenGeometryVertex, 6> geometry{};
@@ -209,7 +254,14 @@ private:
     int early_vblanks_ = 0;
     // What the frame on the display was drawn from.
     bool picture_changed_ = true;
-    bool sharp_text_ = false;
+    float output_level_ = 1.0f;
+    float sharpness_ = 0.0f;  // sharpness_amount(), 0 = plain bilinear
+    std::shared_ptr<const OverlayPanel> panel_;
+    float panel_opacity_ = 0.0f;
+    std::array<float, 3> panel_color_{1.0f, 1.0f, 1.0f};
+    int zoom_screen_ = -1;
+    float zoom_factor_ = 1.0f;
+    bool geometry_dirty_ = false;  // a zoom step is not in the vertex buffer yet
     Quat drawn_head_;
     float drawn_fov_ = 0.0f;
     CameraSigns signs_;

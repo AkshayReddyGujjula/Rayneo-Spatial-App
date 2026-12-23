@@ -4,6 +4,7 @@
 // ui_page_layout.cpp, ui_onboarding.cpp). Not part of the public paint API.
 
 #include "app_shell/app_state.h"
+#include "app_shell/app_version.h"
 #include "app_shell/ui_help.h"
 #include "app_shell/ui_paint.h"
 #include "app_shell/ui_widgets.h"
@@ -58,6 +59,9 @@ enum EngineHelpRow : int {
     kRowRefreshHz = 26,
     kRowExactRefresh = 27,
     kRowSharpText = 28,
+    kRowRestOnTable = 34,
+    kRowSharpStrength = 29,
+    kRowZoom = 30,
 };
 
 // Fixed rows inside kHelpTools.
@@ -72,6 +76,7 @@ enum ToolsHelpRow : int {
     kRowTheme = 7,
     kRowSetupGuide = 8,
     kRowCalEarbuds = 9,
+    kRowSmoothness = 10,
 };
 
 // One paint pass: the canvas, the state, fonts/theme, the hotspot sink and
@@ -197,13 +202,15 @@ void paint_diagnostics(Ui& ui, const RECT& content);
 void paint_settings(Ui& ui, const RECT& content);
 // Settings page card in its own file (ui_page_refresh.cpp); returns its bottom.
 int settings_card_refresh(Ui& ui, int left, int top, int width);
+// Diagnostics page card in its own file (ui_page_smoothness.cpp).
+int diagnostics_card_smoothness(Ui& ui, int left, int top, int width);
 // Header actions for the pages that have them (right-aligned at right).
 // title_right: where the page title ends; the "Unsaved changes" badge is
 // dropped rather than drawn over it in a narrow window (Revert still shows).
 void paint_layout_header_actions(Ui& ui, int right, int top, int height, int title_right);
 void paint_wizard(Ui& ui, const RECT& client);
 
-// Matches the VERSIONINFO block in resources/rayneo_spatial.rc.
-inline constexpr const wchar_t* kAppVersion = L"1.0.0";
+// "1.1.0", from app_version.h (the file properties of the exe use it too).
+inline constexpr const wchar_t* kAppVersion = L"" RAYNEO_VERSION_TEXT;
 
 }  // namespace gt::ui::detail

@@ -1,8 +1,10 @@
 name: windows-build-and-test
 
-# Real MSVC + Windows build and test run. Only for the optimisation branch
-# (and by hand); nothing here publishes or deploys.
+# Real MSVC + Windows build and test run: every pull request into main, the
+# optimisation branch, and by hand. Nothing here publishes or deploys.
 on:
+  pull_request:
+    branches: [main]
   push:
     branches: [performance-optimizations]
   workflow_dispatch:
