@@ -9,6 +9,9 @@ IMU warm-up 4 s, then the window) with only a pulsing "Starting" for feedback.
 No glasses were available. Everything below is synthetic (`pose_selftest`), a parser/model test
 (`app_selftest`) or an offscreen render (`ui_snapshot`). The engine and controller were never run live.
 
+**Since 2026-12-23** a workspace start warms the sensor up during the takeover, so `imu_warmup` lasts about 1 s
+after it and starts at a progress of up to 0.75 ([second-round.md](../performance/second-round.md)).
+
 ## 1. Status key contract (new, optional)
 
 Two keys appended to `logs/engine-status.txt`; no existing key was renamed or renumbered.
