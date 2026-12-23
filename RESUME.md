@@ -9,16 +9,15 @@ Stop rule: at 95% of a usage window, update this section, push, and wait for the
       plus real desktop duplication (`capture_smoketest`) and the benchmarks. Baseline 11/11.
 - [x] Engine frame loop: in-view capture schedule, wait before capture, background housekeeping
       (e4d9021), `loop_bench` (d4e6043). 11/11 on Windows.
-- [ ] GPU: dirty-rect copies, depth buffer, constants, `gpu_selftest`, `perf_bench` (branch `perf-gpu`)
-- [ ] True 120 Hz monitors and glasses mode (branch `perf-hz`)
-- [ ] Controller and IMU CPU (branch `perf-shell`)
-- [ ] Merge the three branches, full suite on Windows, benchmark numbers from CI
-- [ ] Independent review of the merged diff, fixes
-- [ ] AGENTS.md, docs/performance/, README/WINDOWS-APP
-- [ ] Claude artifact with before/after charts (measured numbers only)
-- [ ] Delete the hourly resume task, final message
-
-The `perf-*` branches are local worktrees in the session's scratchpad until they are merged.
+- [x] GPU: dirty-rect copies, depth buffer, constants, `gpu_selftest`, `perf_bench`
+- [x] True 120 Hz monitors and glasses mode
+- [x] Controller and IMU CPU
+- [x] Merged; 12/12 suites on Windows; old-versus-new numbers from one Windows machine
+- [x] Independent review; fixes (AGENTS.md bug 44, refused rates, replugged glasses, stuck helper)
+- [x] AGENTS.md, docs/performance/
+- [x] Report page with before/after charts
+- [x] RUN COMPLETE. What is left needs the laptop and the glasses: docs/performance/refresh.md
+      "On the laptop" and gpu.md "Still to check".
 
 ---
 

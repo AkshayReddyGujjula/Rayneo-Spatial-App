@@ -22,6 +22,16 @@ The table was measured before the refresh-rate setting was merged. With it merge
 every state under Wine: 46.9 MiB shown and 39.2 MiB hidden. **On real Windows there is no such increase**
 (old and new build on one cloud machine, 1024x768 desktop): shown 5.2 -> 5.3 MiB, hidden 5.2 -> 2.6 MiB.
 
+CPU on that Windows machine (`controller_probe`, process cycle counter, ms per minute, mean of two runs;
+both runs agree within 7%):
+
+| State | Before | Now |
+|---|---:|---:|
+| Shown, no engine | 496 | 150 |
+| Shown, engine running (stand-in) | 506 | 152 |
+| Hidden, no engine | 43.9 | 5.9 |
+| Hidden, engine running (stand-in) | 92.0 | 13.2 |
+
 The back buffer freed while hidden is width x height x 4 bytes: 7.7 MiB here, 19.3 MiB at 2880x1760
 (calculated).
 

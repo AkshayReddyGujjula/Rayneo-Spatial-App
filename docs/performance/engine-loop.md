@@ -36,6 +36,18 @@ Time the render thread is held up. One frame at 120 Hz is 8333 us.
 A second machine gave 573 / 2188, 156 / 6437, 76 / 241, 169 / 759 and 132 / 563 us for the old jobs.
 Captures per second in view (`view_selftest`): 76.0 -> 120.0 at 120 Hz, and 60.0 at 60 Hz.
 
+## Old and new engine side by side (real Windows, no graphics card)
+
+`spatial_desk --no-virtual-displays --no-imu --monitor 0`, five rounds of 15 s, old (bc995b9) and new
+alternating on one cloud machine. CPU time from the process cycle counter. The processor also does the
+graphics card's work here, so expect the same direction on the laptop, not the same percentages.
+
+| | Before: median (range) | Now: median (range) |
+|---|---:|---:|
+| CPU ms per frame | 11.75 (10.50-13.40) | 8.77 (8.20-9.41) |
+| CPU ms per second | 534 (492-546) | 450 (435-462) |
+| Private memory, MiB | 11.2 (11.2-12.0) | 8.5 (8.3-9.3) |
+
 ## A rule for the background thread
 
 It must never do anything that waits for the render thread. The render thread joins it on exit and can be
