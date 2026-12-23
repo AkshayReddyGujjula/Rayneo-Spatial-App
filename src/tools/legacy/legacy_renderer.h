@@ -52,6 +52,10 @@ public:
     bool init(HWND hwnd, uint32_t width, uint32_t height, std::string& error);
     bool init_offscreen(uint32_t width, uint32_t height, std::string& error);  // legacy seam
     ID3D11Texture2D* target() const { return offscreen_.Get(); }               // legacy seam
+    // legacy seam, for gpu_selftest: leave the (constant) vertex colour out of
+    // the shaders (call before init_offscreen), and the depth buffer unbound.
+    void set_no_vertex_colour() { no_vertex_colour_ = true; }
+    void set_depth_unbound(bool unbound) { depth_unbound_ = unbound; }
     void shutdown();
     bool set_layout(const Layout& layout, std::string& error,
                     std::span<const std::optional<size_t>> capture_sources = {});
@@ -127,6 +131,8 @@ private:
     std::vector<ScreenDraw> screen_draws_;
 
     Microsoft::WRL::ComPtr<ID3D11Texture2D> offscreen_;  // legacy seam
+    bool no_vertex_colour_ = false;                      // legacy seam
+    bool depth_unbound_ = false;                         // legacy seam
 
     uint32_t width_ = 0;
     uint32_t height_ = 0;

@@ -46,13 +46,18 @@ struct CursorUpdate {
 class Renderer {
 public:
     bool init(HWND hwnd, uint32_t width, uint32_t height, std::string& error);
+    // Test and benchmark seam: renders into target() instead of a swapchain.
+    bool init_offscreen(uint32_t width, uint32_t height, std::string& error);
+    ID3D11Texture2D* target() const { return offscreen_.Get(); }
+    // Whether the current layout has screens that can overlap (screen_overlap.h).
+    bool uses_depth() const { return depth_view_.Get() != nullptr; }
     void shutdown();
     bool set_layout(const Layout& layout, std::string& error,
                     std::span<const std::optional<size_t>> capture_sources = {});
     // rotation: how the captured surface must be turned to be upright (a
     // rotated DXGI output delivers its unrotated scan-out image; GDI and the
     // label textures are already upright). Applied as a UV transform in the
-    // pixel shaders, so the copy stays a plain CopyResource.
+    // pixel shaders, so the copy stays a plain copy.
     bool set_screen_texture(size_t screen_index, ID3D11ShaderResourceView* texture,
                             std::string& error,
                             DesktopRotation rotation = DesktopRotation::Identity);
@@ -78,26 +83,43 @@ public:
     size_t screen_count() const { return screen_draws_.size(); }
 
 private:
+    struct ScreenDraw;
+
+    bool create_device(bool allow_warp, std::string& error);
+    bool create_pipeline(std::string& error);
+    bool create_depth_buffer(std::string& error);
+    void upload_screen_constants(ScreenDraw& screen);
+    bool update_cursor_batch();
+
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
     Microsoft::WRL::ComPtr<IDXGISwapChain2> swapchain_;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> offscreen_;
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> render_target_;
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> depth_texture_;
+    // Present only while the layout has overlapping screens.
     Microsoft::WRL::ComPtr<ID3D11DepthStencilView> depth_view_;
     Microsoft::WRL::ComPtr<ID3D11VertexShader> vertex_shader_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> pixel_shader_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> rotated_pixel_shader_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> cursor_pixel_shader_;
     Microsoft::WRL::ComPtr<ID3D11InputLayout> input_layout_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> vertex_buffer_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> constant_buffer_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> cursor_vertex_buffer_;
-    Microsoft::WRL::ComPtr<ID3D11Buffer> cursor_constant_buffer_;
-    Microsoft::WRL::ComPtr<ID3D11Buffer> screen_color_buffer_;
     Microsoft::WRL::ComPtr<ID3D11RasterizerState> rasterizer_;
     Microsoft::WRL::ComPtr<ID3D11DepthStencilState> depth_state_;
     Microsoft::WRL::ComPtr<ID3D11DepthStencilState> cursor_depth_state_;
+    Microsoft::WRL::ComPtr<ID3D11DepthStencilState> no_depth_state_;
     Microsoft::WRL::ComPtr<ID3D11BlendState> cursor_blend_state_;
     Microsoft::WRL::ComPtr<ID3D11SamplerState> sampler_;
+
+    // Mirrors cbuffer ScreenColor (b2).
+    struct ScreenConstants {
+        float color[4];
+        float surface_u[4];
+        float surface_v[4];
+    };
+    static_assert(sizeof(ScreenConstants) == 48);
 
     struct ScreenDraw {
         UINT vertex_start = 0;
@@ -117,8 +139,19 @@ private:
         Microsoft::WRL::ComPtr<ID3D11Texture2D> cursor_texture;
         Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> cursor_view;
         float color[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        // Constants live in one buffer per screen and are uploaded on change.
+        Microsoft::WRL::ComPtr<ID3D11Buffer> constants;
+        std::optional<ScreenConstants> uploaded_constants;
+        Microsoft::WRL::ComPtr<ID3D11Buffer> cursor_constants;
+        bool in_view = false;  // this frame
     };
     std::vector<ScreenDraw> screen_draws_;
+
+    // Screens with a drawable cursor, in cursor vertex buffer order. Rebuilt
+    // only when a cursor, a live texture or the layout changed.
+    std::array<size_t, 8> cursor_screens_{};
+    size_t cursor_count_ = 0;
+    bool cursor_batch_dirty_ = true;
 
     uint32_t width_ = 0;
     uint32_t height_ = 0;

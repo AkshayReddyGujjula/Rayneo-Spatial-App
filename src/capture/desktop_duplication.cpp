@@ -203,7 +203,7 @@ void DesktopDuplicator::read_duplication_geometry() {
     } else {
         desktop_size_from_surface(rotation_, width_, height_, surface_width_, surface_height_);
     }
-    if (logged_rotation_ != static_cast<int>(rotation_)) {
+    if (logged_rotation_ != static_cast<int>(rotation_) && !test_source_) {
         std::printf("  capture output %ls: DXGI duplication, rotation %d deg (DXGI_MODE_ROTATION "
                     "%d), mode %ux%u, desktop coordinates %ldx%ld\n",
                     output_name_.c_str(), desktop_rotation_degrees(rotation_),

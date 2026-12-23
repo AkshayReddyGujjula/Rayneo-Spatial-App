@@ -429,23 +429,32 @@ bool Renderer::init(HWND hwnd, uint32_t width, uint32_t height, std::string& err
         return false;
     }
 
+    std::string shader_source = kShaderSource;  // legacy seam
+    if (no_vertex_colour_) {
+        for (const std::string part : {"    float4 color : COLOR;\n", "    output.color = input.color;\n",
+                                       " * input.color"}) {
+            for (size_t at; (at = shader_source.find(part)) != std::string::npos;) {
+                shader_source.erase(at, part.size());
+            }
+        }
+    }
     ComPtr<ID3DBlob> vs_blob;
     ComPtr<ID3DBlob> ps_blob;
     ComPtr<ID3DBlob> cursor_ps_blob;
     ComPtr<ID3DBlob> errors;
-    hr = compile_shader(kShaderSource, std::strlen(kShaderSource), "scene.hlsl", nullptr, nullptr, "vs_main",
+    hr = compile_shader(shader_source.data(), shader_source.size(), "scene.hlsl", nullptr, nullptr, "vs_main",
                     "vs_5_0", 0, 0, &vs_blob, &errors);
     if (FAILED(hr)) {
         error = errors ? static_cast<const char*>(errors->GetBufferPointer()) : "vertex shader compile failed";
         return false;
     }
-    hr = compile_shader(kShaderSource, std::strlen(kShaderSource), "scene.hlsl", nullptr, nullptr, "ps_main",
+    hr = compile_shader(shader_source.data(), shader_source.size(), "scene.hlsl", nullptr, nullptr, "ps_main",
                     "ps_5_0", 0, 0, &ps_blob, &errors);
     if (FAILED(hr)) {
         error = errors ? static_cast<const char*>(errors->GetBufferPointer()) : "pixel shader compile failed";
         return false;
     }
-    hr = compile_shader(kShaderSource, std::strlen(kShaderSource), "scene.hlsl", nullptr, nullptr,
+    hr = compile_shader(shader_source.data(), shader_source.size(), "scene.hlsl", nullptr, nullptr,
                     "ps_cursor", "ps_5_0", 0, 0, &cursor_ps_blob, &errors);
     if (FAILED(hr)) {
         error = errors ? static_cast<const char*>(errors->GetBufferPointer())
@@ -693,7 +702,7 @@ void Renderer::render(const Quat& head, float fov_horizontal_deg, float time_s) 
     context_->ClearDepthStencilView(depth_view_.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
 
     ID3D11RenderTargetView* targets[] = {render_target_.Get()};
-    context_->OMSetRenderTargets(1, targets, depth_view_.Get());
+    context_->OMSetRenderTargets(1, targets, depth_unbound_ ? nullptr : depth_view_.Get());  // legacy seam
     context_->OMSetDepthStencilState(depth_state_.Get(), 0);
 
     D3D11_VIEWPORT viewport{};

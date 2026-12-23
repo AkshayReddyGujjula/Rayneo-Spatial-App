@@ -69,7 +69,7 @@ add_executable(spatial_desk
   src/render/renderer.cpp
   src/render/screen_visibility.cpp
 )
-target_link_libraries(spatial_desk PRIVATE rayneo_core rayneo_layout rayneo_vdd rayneo_capture d3d11 dxgi d3dcompiler user32 gdi32)
+target_link_libraries(spatial_desk PRIVATE rayneo_core rayneo_layout rayneo_vdd rayneo_capture d3d11 dxgi user32 gdi32)
 
 # Controller application model: no windows, covered by app_selftest.
 # It owns the preference file, the layout editing rules, the engine command
@@ -205,3 +205,22 @@ add_test(NAME view_selftest COMMAND view_selftest "${CMAKE_SOURCE_DIR}/scratch")
 add_executable(app_selftest src/tools/app_selftest.cpp)
 target_link_libraries(app_selftest PRIVATE rayneo_app_model)
 add_test(NAME app_selftest COMMAND app_selftest)
+
+# The original capture and draw code, kept as the reference for pixel
+# comparisons (gpu_selftest) and before/after timing (perf_bench --legacy).
+add_library(rayneo_gpu_test STATIC
+  src/render/camera.cpp
+  src/render/renderer.cpp
+  src/tools/legacy/legacy_desktop_duplication.cpp
+  src/tools/legacy/legacy_renderer.cpp
+)
+target_link_libraries(rayneo_gpu_test PUBLIC
+  rayneo_core rayneo_layout rayneo_capture d3d11 dxgi user32 gdi32)
+
+add_executable(gpu_selftest src/tools/gpu_selftest.cpp)
+target_link_libraries(gpu_selftest PRIVATE rayneo_gpu_test)
+add_test(NAME gpu_selftest COMMAND gpu_selftest)
+
+# Informational before/after timing of the capture and draw path (no pass/fail).
+add_executable(perf_bench src/tools/perf_bench.cpp)
+target_link_libraries(perf_bench PRIVATE rayneo_gpu_test)
