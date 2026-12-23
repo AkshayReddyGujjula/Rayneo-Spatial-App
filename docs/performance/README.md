@@ -10,6 +10,7 @@ written before that, without glasses or GPU: their numbers come from tests and c
 | [gpu.md](gpu.md) | Partial capture copies, depth buffer, constants, picture comparison |
 | [refresh.md](refresh.md) | Virtual monitors and glasses at 120 Hz |
 | [controller-imu.md](controller-imu.md) | Controller painting and sleep, IMU thread |
+| [heading-drift.md](heading-drift.md) | Why the centre screen drifted while worn, and what the compass owns now |
 
 `.github/workflows/perf-ci.yml` runs every suite and benchmark on real Windows for each push to
 `performance-optimizations`. A commit message that contains `[compare]` also builds the original commit

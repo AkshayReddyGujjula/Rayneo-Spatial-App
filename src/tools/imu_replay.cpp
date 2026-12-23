@@ -9,10 +9,16 @@
 //              [--startup-audit STEP [--audit-horizon S] [--audit-out OUT.csv]]
 //              [--confirm S] [--confirm-agree DEG_S] [--cal-window S]
 //              [--episode S] [--episode-gates TILT,PREDICT_DEG,RATIO]
+//              [--own 0|1] [--lock-tau S] [--lock-ki SCALE] [--lock-start S,GROWTH]
+//              [--lock-error-limit DEG] [--reseed-ratio R]
 //
 // --trace writes a decimated row per 1/HZ s (bias, gates, pose, and the
 // calibrated magnetometer heading in the estimate's own earth frame, whose
-// change is the gyro-only heading drift). --startup-audit restarts a fresh
+// change is the gyro-only heading drift; the last columns are the fused
+// quaternion, the raw magnetometer, the yaw rate and the lock's state, error,
+// integral and total correction). --own 0 gives the vertical bias back to rest
+// adaptation (with --lock-tau 10 --lock-ki 0.5 --lock-start 0,0 that is the
+// lock as it was before 2026-12-23). --startup-audit restarts a fresh
 // estimator every STEP s of the recording and reports time-to-tracking and
 // the first-minute gyro-only drift against the magnetometer (needs a mag
 // calibration in the orientation file). --confirm / --confirm-agree /
@@ -356,6 +362,11 @@ int main(int argc, char** argv) {
     SmoothEval eval;
     float lock_tau = 0.0f;
     float lock_ki = -1.0f;
+    int own_bias = -1;
+    float lock_error_limit = -1.0f;
+    float reseed_ratio = -1.0f;
+    float lock_start_tau = -1.0f;
+    float lock_growth = 0.0f;
     PoseSmoother::Config smooth_cfg;
     Vec3 bias_error{};
     float from_s = 0.0f;
@@ -436,6 +447,18 @@ int main(int argc, char** argv) {
             lock_tau = static_cast<float>(std::atof(argv[++i]));
         } else if (!std::strcmp(a, "--lock-ki") && i + 1 < argc) {
             lock_ki = static_cast<float>(std::atof(argv[++i]));
+        } else if (!std::strcmp(a, "--reseed-ratio") && i + 1 < argc) {
+            reseed_ratio = static_cast<float>(std::atof(argv[++i]));
+        } else if (!std::strcmp(a, "--lock-error-limit") && i + 1 < argc) {
+            lock_error_limit = static_cast<float>(std::atof(argv[++i]));
+        } else if (!std::strcmp(a, "--own") && i + 1 < argc) {
+            own_bias = std::atoi(argv[++i]);
+        } else if (!std::strcmp(a, "--lock-start") && i + 1 < argc) {
+            Vec3 g{};
+            if (std::sscanf(argv[++i], "%f,%f", &g.x, &g.y) == 2) {
+                lock_start_tau = g.x;
+                lock_growth = g.y;
+            }
         } else if (!std::strcmp(a, "--stabilise") && i + 1 < argc) {
             apply_reading_hold(std::atoi(argv[++i]), smooth_cfg);
         } else if (!std::strcmp(a, "--hold") && i + 1 < argc) {
@@ -530,6 +553,19 @@ int main(int argc, char** argv) {
     if (lock_ki >= 0.0f) {
         cfg.mag_lock.integral_gain_scale = lock_ki;
     }
+    if (reseed_ratio >= 0.0f) {
+        cfg.compass_reseed_ratio = reseed_ratio;
+    }
+    if (lock_error_limit >= 0.0f) {
+        cfg.mag_lock.integral_error_limit_deg = lock_error_limit;
+    }
+    if (own_bias >= 0) {
+        cfg.compass_owns_bias = own_bias != 0;
+    }
+    if (lock_start_tau >= 0.0f) {
+        cfg.mag_lock.tau_start_s = lock_start_tau;
+        cfg.mag_lock.tau_growth = lock_growth;
+    }
     cfg.mag_lock.hard_iron.enabled = track_hard_iron;
     if (confirm_s >= 0.0f) {
         cfg.startup_confirm_s = confirm_s;
@@ -590,7 +626,8 @@ int main(int argc, char** argv) {
             return 1;
         }
         std::fprintf(trace, "t,temp_c,still,rest,adapt,bias_x,bias_y,bias_z,yaw,pitch,roll,mag_heading,"
-                            "mag_h_ut,mag_v_ut,yaw_travel_pos,yaw_travel_neg,rollbacks\n");
+                            "mag_h_ut,mag_v_ut,yaw_travel_pos,yaw_travel_neg,rollbacks,"
+                            "qw,qx,qy,qz,mx,my,mz,rate_z,lock_state,lock_err,lock_int,lock_corr\n");
     }
     MagCalibration trace_cal;
     trace_cal.valid = have_hard_iron;
@@ -687,11 +724,15 @@ int main(int argc, char** argv) {
             if (t >= next_trace) {
                 const Vec3 f = rotate(q, head_map(mag_to_package(s.mag_ut, trace_cal)));
                 const Euler te = est.euler();
-                std::fprintf(trace, "%.3f,%.2f,%d,%d,%d,%.4f,%.4f,%.4f,%.3f,%.3f,%.3f,%.3f,%.2f,%.2f,%.4f,%.4f,%u\n",
+                std::fprintf(trace, "%.3f,%.2f,%d,%d,%d,%.4f,%.4f,%.4f,%.3f,%.3f,%.3f,%.3f,%.2f,%.2f,%.4f,%.4f,%u,"
+                                    "%.6f,%.6f,%.6f,%.6f,%.3f,%.3f,%.3f,%.3f,%d,%.4f,%.5f,%.4f\n",
                              t, s.temp_c, est.still() ? 1 : 0, est.rest() ? 1 : 0, est.adapt_state(), b.x, b.y,
                              b.z, te.yaw_deg, te.pitch_deg, te.roll_deg,
                              std::atan2(f.y, f.x) * 57.29578f, std::sqrt(f.x * f.x + f.y * f.y), f.z,
-                             travel_pos, travel_neg, est.escape_rollbacks());
+                             travel_pos, travel_neg, est.escape_rollbacks(), q.w, q.x, q.y, q.z, s.mag_ut.x,
+                             s.mag_ut.y, s.mag_ut.z, w.z, static_cast<int>(est.mag_lock().state()),
+                             est.mag_lock().error_deg(), est.mag_lock().integral_degs(),
+                             est.mag_lock().total_correction_deg());
                 next_trace = t + 1.0f / std::max(trace_hz, 0.1f);
             }
         }
