@@ -307,6 +307,44 @@ int display_scale_choice_index(int display_scale_pct) {
     return -1;
 }
 
+ExactRefreshView exact_refresh_view(const ExactRefreshState& state) {
+    ExactRefreshView view;
+    view.enabled = state.driver_ready && !state.engine_busy && !state.working;
+    if (state.registered && !state.restart_needed) {
+        view.tone = ExactRefreshView::Tone::Ok;
+        view.badge = L"On";
+        view.detail = L"The virtual screens update in step with the glasses: the smoothest motion for the "
+                      L"least work.";
+        view.removes = true;
+        view.action = state.ours ? L"Turn off" : L"";
+    } else if (state.restart_needed) {
+        view.tone = ExactRefreshView::Tone::Warning;
+        view.badge = L"Restart Windows";
+        if (state.registered) {
+            view.detail = L"Saved, but the display driver has not picked it up yet. Restart Windows once, or "
+                          L"stop everything that uses virtual displays and try again.";
+            view.action = L"Try again";
+        } else {
+            view.detail = L"Turned off. The display driver keeps the mode until Windows restarts.";
+        }
+    } else if (!state.driver_ready) {
+        view.badge = L"Off";
+        view.detail = L"Needs the Parsec virtual display driver, which is not ready on this PC.";
+    } else {
+        view.badge = L"Off";
+        view.detail = L"The display driver has no 120 Hz mode of its own, so the virtual screens run at 144 Hz: "
+                      L"more work, and slightly uneven on 120 Hz glasses. This adds the missing mode. Windows "
+                      L"asks for administrator permission once.";
+        view.action = L"Enable exact 120 Hz";
+    }
+    if (state.working) {
+        view.action = L"Working...";
+    } else if (state.engine_busy && !view.action.empty()) {
+        view.detail += L" Stop the engine first to change this.";
+    }
+    return view;
+}
+
 int refresh_hz_choice_index(int refresh_hz) {
     for (int i = 0; i < kRefreshHzChoiceCount; ++i) {
         if (kRefreshHzChoices[i] == refresh_hz) {

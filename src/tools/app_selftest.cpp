@@ -415,6 +415,43 @@ void test_engine_commands() {
               "the engine refuses a malformed or out-of-range --refresh-hz");
     }
 
+    // The "Exact 120 Hz" row: never offers an action that cannot work.
+    {
+        using Tone = gt::ExactRefreshView::Tone;
+        gt::ExactRefreshState exact;
+        gt::ExactRefreshView view = gt::exact_refresh_view(exact);
+        check(view.action.empty() && view.badge == L"Off" && !view.enabled,
+              "exact 120 Hz: without the driver there is nothing to press");
+        exact.driver_ready = true;
+        view = gt::exact_refresh_view(exact);
+        check(view.enabled && !view.removes && view.action == L"Enable exact 120 Hz" &&
+                  view.detail.find(L"administrator") != std::wstring::npos,
+              "exact 120 Hz: off offers the button and names the permission prompt");
+        exact.engine_busy = true;
+        view = gt::exact_refresh_view(exact);
+        check(!view.enabled && view.detail.find(L"Stop the engine") != std::wstring::npos,
+              "exact 120 Hz: refused while the engine runs, with the reason");
+        exact.engine_busy = false;
+        exact.working = true;
+        check(!gt::exact_refresh_view(exact).enabled, "exact 120 Hz: no second helper while one runs");
+        exact.working = false;
+        exact.registered = true;
+        view = gt::exact_refresh_view(exact);
+        check(view.tone == Tone::Ok && view.badge == L"On" && view.action.empty(),
+              "exact 120 Hz: a mode registered by other software is on, with no undo offered");
+        exact.ours = true;
+        view = gt::exact_refresh_view(exact);
+        check(view.removes && view.enabled && view.action == L"Turn off", "exact 120 Hz: our own mode can be undone");
+        exact.restart_needed = true;
+        view = gt::exact_refresh_view(exact);
+        check(view.tone == Tone::Warning && view.badge == L"Restart Windows" && !view.removes &&
+                  view.action == L"Try again",
+              "exact 120 Hz: a pending restart is not shown as on");
+        exact.registered = false;
+        view = gt::exact_refresh_view(exact);
+        check(view.tone == Tone::Warning && view.action.empty(), "exact 120 Hz: a pending undo only waits for Windows");
+    }
+
     // Heading-lock status keys -> Tracking page badge state.
     const auto lock_of = [&](const std::string& text) {
         gt::EngineStatusFile parsed;

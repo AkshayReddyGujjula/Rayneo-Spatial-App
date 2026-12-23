@@ -104,9 +104,11 @@ add_library(rayneo_app_ui STATIC
   src/app_shell/diagnostics.cpp
   src/app_shell/engine_client.cpp
   src/app_shell/paths.cpp
+  src/app_shell/refresh_setup.cpp
   src/app_shell/tray_icon.cpp
   src/app_shell/ui_onboarding.cpp
   src/app_shell/ui_page_layout.cpp
+  src/app_shell/ui_page_refresh.cpp
   src/app_shell/ui_pages.cpp
   src/app_shell/ui_paint.cpp
   src/app_shell/ui_theme.cpp

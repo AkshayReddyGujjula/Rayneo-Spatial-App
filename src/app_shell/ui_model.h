@@ -71,6 +71,28 @@ inline constexpr int kRefreshHzChoices[kRefreshHzChoiceCount] = {120, 60};
 // Index of value in kRefreshHzChoices, or -1 when it is not offered.
 int refresh_hz_choice_index(int refresh_hz);
 
+// The Settings page's "Exact 120 Hz virtual screens" row: whether the
+// virtual-display driver has a registered 1920x1080 @ 120 Hz mode, and what
+// the one-time administrator helper would do next.
+struct ExactRefreshState {
+    bool registered = false;
+    bool ours = false;            // written by this app, so it can be turned off
+    bool restart_needed = false;  // changed, but the driver has not re-read it
+    bool working = false;         // the helper is running
+    bool driver_ready = false;
+    bool engine_busy = false;
+};
+struct ExactRefreshView {
+    enum class Tone { Neutral, Ok, Warning };
+    Tone tone = Tone::Neutral;
+    std::wstring badge;
+    std::wstring detail;
+    std::wstring action;   // button label; empty = no button
+    bool removes = false;  // the button is the undo
+    bool enabled = false;
+};
+ExactRefreshView exact_refresh_view(const ExactRefreshState& state);
+
 struct EngineOptions {
     // Motion-to-photon prediction horizon during fast head turns, passed as
     // --predict-ms. 0 = off. Inactive below 10 deg/s, so reading is unaffected.
