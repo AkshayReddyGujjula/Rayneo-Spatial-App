@@ -2,18 +2,22 @@
 // shown and hidden. Informational, not a test.
 //
 //   controller_probe "<path to RayNeo Spatial.exe>" [--seconds N] [--engine DIR]
+//   controller_probe --pid N [--seconds N]     any running process, once
 //
 // Starts that controller (close a running one first), measures it, and ends
 // it. --engine DIR stands in for a running engine without glasses: it owns
 // the engine's window class, answers the controller's queries, and appends
 // rows to DIR/telemetry.csv (the controller's logs folder; use a copy of the
-// app, not the real one). Prints "@@bench {json}" lines. Wine reports another
-// process's CPU time wrongly: there, read /proc/<pid>/stat instead.
+// app, not the real one). Prints "@@bench {json}" lines. CPU time comes from
+// the process's cycle counter: Windows' own CPU times advance in 15.6 ms ticks
+// and miss a thread that sleeps between them. Wine has no such counter: there,
+// read /proc/<pid>/stat instead.
 
 #include "app/engine_protocol.h"
 
 #include <windows.h>
 
+#include <intrin.h>
 #include <psapi.h>
 #include <shellapi.h>
 
@@ -35,15 +39,27 @@ struct Usage {
     double working_mib = 0.0;
 };
 
+// Cycles per millisecond of the counter QueryProcessCycleTime reports in.
+double cycles_per_ms() {
+    static const double rate = [] {
+        LARGE_INTEGER frequency{}, start{}, end{};
+        QueryPerformanceFrequency(&frequency);
+        QueryPerformanceCounter(&start);
+        const unsigned long long cycles = __rdtsc();
+        Sleep(200);
+        const unsigned long long cycles_end = __rdtsc();
+        QueryPerformanceCounter(&end);
+        return static_cast<double>(cycles_end - cycles) * static_cast<double>(frequency.QuadPart) /
+               (static_cast<double>(end.QuadPart - start.QuadPart) * 1000.0);
+    }();
+    return rate;
+}
+
 Usage usage_of(HANDLE process) {
     Usage usage;
-    FILETIME created{}, exited{}, kernel{}, user{};
-    if (GetProcessTimes(process, &created, &exited, &kernel, &user)) {
-        const auto ms = [](const FILETIME& t) {
-            return static_cast<double>((static_cast<unsigned long long>(t.dwHighDateTime) << 32) | t.dwLowDateTime) /
-                   10000.0;
-        };
-        usage.cpu_ms = ms(kernel) + ms(user);
+    ULONG64 cycles = 0;
+    if (QueryProcessCycleTime(process, &cycles)) {
+        usage.cpu_ms = static_cast<double>(cycles) / cycles_per_ms();
     }
     PROCESS_MEMORY_COUNTERS_EX memory{};
     memory.cb = sizeof(memory);
@@ -98,6 +114,24 @@ void run_for(double seconds, FakeEngine& engine) {
     }
 }
 
+int measure_process(DWORD pid, double seconds) {
+    const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+    if (process == nullptr) {
+        std::printf("controller_probe: could not open process %lu (error %lu)\n", pid, GetLastError());
+        return 1;
+    }
+    const Usage before = usage_of(process);
+    const ULONGLONG t0 = GetTickCount64();
+    Sleep(static_cast<DWORD>(seconds * 1000.0));
+    const Usage after = usage_of(process);
+    std::printf("@@bench {\"bench\":\"process\",\"cpu_ms_per_s\":%.3f,\"private_mib\":%.1f,"
+                "\"working_set_mib\":%.1f}\n",
+                (after.cpu_ms - before.cpu_ms) * 1000.0 / static_cast<double>(GetTickCount64() - t0),
+                after.private_mib, after.working_mib);
+    CloseHandle(process);
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -108,13 +142,20 @@ int main() {
         return 2;
     }
     double seconds = 20.0;
+    DWORD pid = 0;
     FakeEngine engine;
-    for (int i = 2; i + 1 < argc; ++i) {
+    for (int i = 1; i + 1 < argc; ++i) {
         if (std::wcscmp(argv[i], L"--seconds") == 0) {
             seconds = std::max(1.0, _wtof(argv[i + 1]));
+        } else if (std::wcscmp(argv[i], L"--pid") == 0) {
+            pid = static_cast<DWORD>(_wtoi(argv[i + 1]));
         } else if (std::wcscmp(argv[i], L"--engine") == 0) {
             engine.csv = std::filesystem::path(argv[i + 1]) / "telemetry.csv";
         }
+    }
+    if (pid != 0) {
+        LocalFree(argv);
+        return measure_process(pid, seconds);
     }
     if (FindWindowW(kControllerClass, nullptr) != nullptr ||
         FindWindowW(gt::kEngineWindowClass, nullptr) != nullptr) {

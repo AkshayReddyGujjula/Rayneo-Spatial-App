@@ -19,9 +19,8 @@ Controller process, window maximised (1920x1054 client), Home page, 60 s per sta
 
 The table was measured before the refresh-rate setting was merged. With it merged the CPU figures hold
 (shown with the stand-in engine 200-250 ms, hidden 0-30 ms), but private memory is about 6 MiB higher in
-every state: 46.9 MiB shown and 39.2 MiB hidden. A separate build of each side shows the increase comes with
-the refresh-rate build; it is heap memory and its cause was not traced. So the merged app saves about
-7 MiB while hidden and nothing while shown.
+every state under Wine: 46.9 MiB shown and 39.2 MiB hidden. **On real Windows there is no such increase**
+(old and new build on one cloud machine, 1024x768 desktop): shown 5.2 -> 5.3 MiB, hidden 5.2 -> 2.6 MiB.
 
 The back buffer freed while hidden is width x height x 4 bytes: 7.7 MiB here, 19.3 MiB at 2880x1760
 (calculated).
@@ -51,6 +50,10 @@ IMU worker (`imu_bench`, 1 million samples, median of 3 runs, share of one core 
 | Raw log off | 786 | 713 | 0.037 | 0.034 |
 
 The raw-log-off difference is close to the run-to-run noise.
+
+The same bench on real Windows with the Microsoft compiler (old and new alternating on one machine,
+500,000 samples, median of 3): raw log on 2299 -> 628 ns per sample, off 372 -> 337 ns. The hashes of the
+published poses are equal in every run (estimator `9e78d5876de8579c`, worker `23ca2bac62824885`).
 
 Log volume, unchanged: `imu_raw.csv` about 86 bytes x 476 Hz = 147 MB per hour (measured row size);
 `telemetry.csv` one row of about 100 bytes per rendered frame, so roughly 43 MB per hour at 120 fps and

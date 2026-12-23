@@ -3,7 +3,7 @@
 # commit message contains [compare].
 $ErrorActionPreference = 'Continue'
 $root = (Get-Location).Path
-$rounds = 3
+$rounds = 5
 
 function Emit($table) { '@@compare ' + ($table | ConvertTo-Json -Compress) }
 
@@ -21,15 +21,15 @@ function Measure-Engine($side, $round) {
         -RedirectStandardOutput "$root\engine-$side.txt" -RedirectStandardError "$root\engine-$side.err"
     Start-Sleep 5
     if ($p.HasExited) { "engine $side exited early"; Get-Content "$root\engine-$side.txt" -Tail 15; return }
-    $p.Refresh(); $cpu = $p.TotalProcessorTime.TotalMilliseconds; $watch = [Diagnostics.Stopwatch]::StartNew()
-    $rows = (Get-Content $status | Select-String '^elapsed').Line
-    Start-Sleep 12
-    $p.Refresh(); $seconds = $watch.Elapsed.TotalSeconds
-    $used = $p.TotalProcessorTime.TotalMilliseconds - $cpu
+    # Cycle counts: the CPU times of Windows advance in 15.6 ms ticks.
+    $line = & "$root\new\build\controller_probe.exe" --pid $p.Id --seconds 15 | Where-Object { $_ -like '@@bench*' }
+    if (-not $line) { "engine $side could not be measured"; Stop-Process $p -Force; return }
+    $used = ($line -replace '^@@bench ', '' | ConvertFrom-Json).cpu_ms_per_s
+    $p.Refresh()
     $fps = [double](((Get-Content $status | Select-String '^fps=').Line) -replace 'fps=', '')
     Emit ([ordered]@{ what = 'engine'; side = $side; round = $round; fps = $fps
-        cpu_ms_per_s = [math]::Round($used / $seconds, 2)
-        cpu_ms_per_frame = [math]::Round($used / $seconds / [math]::Max($fps, 1), 3)
+        cpu_ms_per_s = [math]::Round($used, 2)
+        cpu_ms_per_frame = [math]::Round($used / [math]::Max($fps, 1), 3)
         private_mib = [math]::Round($p.PrivateMemorySize64 / 1MB, 1)
         working_set_mib = [math]::Round($p.WorkingSet64 / 1MB, 1); threads = $p.Threads.Count })
     Stop-Process $p -Force; $p.WaitForExit()
@@ -39,7 +39,7 @@ function Measure-Engine($side, $round) {
 function Measure-Controller($side, $engine) {
     $dir = "$root\$side"
     '{"onboarding_complete": true}' | Set-Content -Encoding ascii "$dir\config\app.json"
-    $arguments = @("`"$dir\build\RayNeo Spatial.exe`"", '--seconds', '15')
+    $arguments = @("`"$dir\build\RayNeo Spatial.exe`"", '--seconds', '20')
     if ($engine) { $arguments += @('--engine', "$dir\logs") }
     & "$root\new\build\controller_probe.exe" @arguments | ForEach-Object {
         if ($_ -like '@@bench*') { $_ -replace '^@@bench \{', "@@compare {`"what`":`"controller`",`"side`":`"$side`"," } else { $_ } }
@@ -48,6 +48,7 @@ function Measure-Controller($side, $engine) {
 for ($round = 1; $round -le $rounds; $round++) {
     foreach ($side in 'old', 'new') {
         Measure-Engine $side $round
+        if ($round -gt 3) { continue }
         "imu $side round $round"
         & "$root\$side\build\imu_bench.exe" --samples 500000 --mag --raw-log "$root\imu-$side.csv" |
             ForEach-Object { "imu[$side] $_" }

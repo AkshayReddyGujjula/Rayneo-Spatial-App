@@ -41,7 +41,7 @@ ran against Wine's registry. Pose suite output is identical to the baseline.
 
 **Not tested:** anything that needs the glasses, the Parsec driver or a Windows display mode change.
 That includes the wiring in `spatial_desk.cpp`, the adapter restart, and whether the driver accepts
-120 Hz from its registry slot. The code has been compiled with g++ only, not MSVC.
+120 Hz from its registry slot. The suites also pass with the Microsoft compiler on real Windows.
 
 ## On the laptop
 
@@ -63,6 +63,10 @@ If a start fails or the glasses go black, choose 60 Hz in Settings and keep `log
 ## Risks
 
 - The glasses may blank for a moment at start (and after a layout reload) if Windows has them at 60 Hz.
+- If Windows refuses 144 Hz (or exact 120 Hz) in its mode test, the engine takes the next choice, down to
+  60 Hz, and logs it. A mode that passes the test and fails afterwards still ends the start.
+- The **On** badge reads the driver's settings. If Windows still has to restart and the controller was
+  restarted instead, it says On while the driver gives 144 Hz; `logs/engine.log` has the real rate.
 - If the engine is killed, the glasses keep 120 Hz until the next display change or reconnect.
 - A reload that moves the glasses aside stores 120 Hz for that monitor arrangement in Windows.
 - Slots 2 to 4 belong to Parsec's own host. If 0 and 1 are taken, Parsec may erase the 120 Hz mode.

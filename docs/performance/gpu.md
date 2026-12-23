@@ -32,10 +32,14 @@ rasteriser. No GPU was available.
 - **Bytes copied** depend only on the workload and carry over to real hardware for the same rectangles.
 - **The times do not carry over.** Here the CPU also does the GPU's work. They show less work per
   frame, not what the laptop will save. Single runs varied by up to about 30%.
+- The same benchmark on a Windows cloud machine with Microsoft's software rasteriser: frame time
+  6.61 -> 5.37 ms (idle), 6.68 -> 5.53 (typing), 7.01 -> 5.60 (scrolling), 7.16 -> 5.91 (video on all
+  three); CPU per frame 25.0 -> 19.5, 26.2 -> 19.8, 25.4 -> 19.8 and 26.2 -> 21.7 ms. Also a machine
+  without a GPU, so also not a laptop figure.
 - Our own drawing code takes about 0.01-0.03 ms per frame before and after (driver work excluded).
-- **Memory: no measurable change here** (about 274 MB private in both). Wine's shader compiler is not
-  Microsoft's, so this says nothing about unloading the real one. Without a depth buffer,
-  1920x1080x4 = 8.3 MB of graphics memory is not allocated (calculated).
+- **Memory on Windows:** private 76.6 -> 69.7 MB, working set 87.8 -> 77.4 MB. With a software
+  rasteriser this includes what would be graphics memory; the depth buffer that is no longer allocated
+  is 1920x1080x4 = 8.3 MB (calculated).
 
 ## Is the picture the same?
 
@@ -50,15 +54,15 @@ rasteriser. No GPU was available.
   compared.
 - Compared with the untouched original there are small differences: usually 1/255 (the vertex colour
   interpolates to 0.9999999 instead of 1), plus 61 larger ones in 30 frames of the shipped layout.
-  The larger ones appear only when no depth buffer is bound. This is attributed to the emulation
-  layer, and is **not yet confirmed on real Direct3D**.
+  On real Windows (Microsoft's rasteriser) it is 38 larger ones out of 27.6 million pixels, all on the
+  seam where the two screens are equally near; everything else is within 1/255.
 - Removing the seam test makes the suite fail.
 
 ## Left out
 
 - **Holding a frame until the next poll.** Microsoft recommends it, but this app polls without
-  waiting, and a slowly polled screen might then miss every other update. The code is there
-  (`set_hold_frames`), off. `capture_smoketest` prints the comparison on real Windows; decide from that.
+  waiting, and a slowly polled screen might then miss every other update. `capture_smoketest` compared
+  both on real Windows and holding was not better, so it stays off (`set_hold_frames`).
 - **Setting pipeline state only once.** All our per-frame code is about 0.01-0.03 ms, so there is
   almost nothing to gain, and a missed state would be a visible bug.
 - **Comparing frames in the GDI fallback.** It needs another 8.3 MB per screen and the screen read
@@ -67,8 +71,8 @@ rasteriser. No GPU was available.
 
 ## Still to check
 
-- Windows build with the Microsoft compiler, and the CI output of `gpu_selftest`, `perf_bench` and
-  `capture_smoketest` (it compares partial copies of a real desktop with full ones).
+- Done on real Windows: the suites with the Microsoft compiler, and `capture_smoketest` on a real desktop
+  (8 of 8 rounds of partial copies identical to a full copy, with 16.5% of the bytes).
 - With the glasses: the seams between the screens while turning the head, scrolling and dragging
   windows (no stale patches), the cursor crossing a seam, a portrait screen, protected video.
 - GPU and power use on the laptop, before and after.
