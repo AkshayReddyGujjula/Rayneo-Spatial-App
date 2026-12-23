@@ -1,5 +1,7 @@
 #include "app_shell/ui_widgets.h"
 
+#include "app_shell/ui_retained.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdarg>
@@ -70,6 +72,41 @@ void draw_text_in(HDC dc, HFONT font, COLORREF color, const RECT& rect, const st
     SelectObject(dc, previous);
 }
 
+// Bounds of recorded calls: generous, because a pixel outside them is assumed
+// untouched. Anti-aliasing reaches one pixel past an edge; GDI may let a
+// glyph's side bearing overhang its text rectangle.
+constexpr int kEdge = 2;
+constexpr int kGlyphOverhang = 12;
+
+RECT grown(RECT rect, int by) {
+    InflateRect(&rect, by, by);
+    return rect;
+}
+
+RECT box_around(float x0, float y0, float x1, float y1, float margin) {
+    return RECT{static_cast<LONG>(std::floor(std::min(x0, x1) - margin)) - kEdge,
+                static_cast<LONG>(std::floor(std::min(y0, y1) - margin)) - kEdge,
+                static_cast<LONG>(std::ceil(std::max(x0, x1) + margin)) + kEdge,
+                static_cast<LONG>(std::ceil(std::max(y0, y1) + margin)) + kEdge};
+}
+
+RECT circle_box(int center_x, int center_y, float r) {
+    const float x = static_cast<float>(center_x);
+    const float y = static_cast<float>(center_y);
+    return box_around(x, y, x, y, r);
+}
+
+RECT points_box(const POINT* points, int count, float margin) {
+    RECT box{points[0].x, points[0].y, points[0].x, points[0].y};
+    for (int i = 1; i < count; ++i) {
+        box.left = std::min(box.left, points[i].x);
+        box.top = std::min(box.top, points[i].y);
+        box.right = std::max(box.right, points[i].x);
+        box.bottom = std::max(box.bottom, points[i].y);
+    }
+    return grown(box, static_cast<int>(std::ceil(margin)) + kEdge);
+}
+
 }  // namespace
 
 GdiplusSession::GdiplusSession() {
@@ -86,6 +123,12 @@ GdiplusSession::~GdiplusSession() {
 }
 
 void Canvas::fill(const RECT& rect, COLORREF color) const {
+    if (list_ != nullptr) {
+        DrawOp& op = list_->add(DrawOp::Kind::Fill, rect);
+        op.rect = rect;
+        op.color = color;
+        return;
+    }
     HBRUSH brush = CreateSolidBrush(color);
     FillRect(dc_, &rect, brush);
     DeleteObject(brush);
@@ -93,6 +136,14 @@ void Canvas::fill(const RECT& rect, COLORREF color) const {
 
 void Canvas::fill_round(const RECT& rect, int radius, COLORREF color, int alpha) const {
     if (rect.right <= rect.left || rect.bottom <= rect.top || alpha <= 0) {
+        return;
+    }
+    if (list_ != nullptr) {
+        DrawOp& op = list_->add(DrawOp::Kind::FillRound, grown(rect, kEdge));
+        op.rect = rect;
+        op.i[0] = radius;
+        op.color = color;
+        op.alpha = alpha;
         return;
     }
     Gfx gfx(dc_);
@@ -127,6 +178,15 @@ void Canvas::outline_round(const RECT& rect, int radius, float thickness, COLORR
     if (rect.right <= rect.left || rect.bottom <= rect.top || alpha <= 0) {
         return;
     }
+    if (list_ != nullptr) {
+        DrawOp& op = list_->add(DrawOp::Kind::OutlineRound, grown(rect, kEdge));
+        op.rect = rect;
+        op.i[0] = radius;
+        op.f[0] = thickness;
+        op.color = color;
+        op.alpha = alpha;
+        return;
+    }
     Gfx gfx(dc_);
     const float inset = thickness / 2.0f;
     Gdiplus::GraphicsPath path;
@@ -142,6 +202,15 @@ void Canvas::fill_circle(int center_x, int center_y, float r, COLORREF color, in
     if (r <= 0.0f || alpha <= 0) {
         return;
     }
+    if (list_ != nullptr) {
+        DrawOp& op = list_->add(DrawOp::Kind::FillCircle, circle_box(center_x, center_y, r));
+        op.i[0] = center_x;
+        op.i[1] = center_y;
+        op.f[0] = r;
+        op.color = color;
+        op.alpha = alpha;
+        return;
+    }
     Gfx gfx(dc_);
     Gdiplus::SolidBrush brush(argb(color, alpha));
     gfx->FillEllipse(&brush, static_cast<float>(center_x) - r, static_cast<float>(center_y) - r,
@@ -153,6 +222,16 @@ void Canvas::ring(int center_x, int center_y, float r, float thickness, COLORREF
     if (r <= 0.0f || alpha <= 0) {
         return;
     }
+    if (list_ != nullptr) {
+        DrawOp& op = list_->add(DrawOp::Kind::Ring, circle_box(center_x, center_y, r + thickness));
+        op.i[0] = center_x;
+        op.i[1] = center_y;
+        op.f[0] = r;
+        op.f[1] = thickness;
+        op.color = color;
+        op.alpha = alpha;
+        return;
+    }
     Gfx gfx(dc_);
     Gdiplus::Pen pen(argb(color, alpha), thickness);
     gfx->DrawEllipse(&pen, static_cast<float>(center_x) - r, static_cast<float>(center_y) - r,
@@ -161,6 +240,17 @@ void Canvas::ring(int center_x, int center_y, float r, float thickness, COLORREF
 
 void Canvas::line(float x0, float y0, float x1, float y1, float thickness, COLORREF color,
                   int alpha) const {
+    if (list_ != nullptr) {
+        DrawOp& op = list_->add(DrawOp::Kind::Line, box_around(x0, y0, x1, y1, thickness));
+        op.f[0] = x0;
+        op.f[1] = y0;
+        op.f[2] = x1;
+        op.f[3] = y1;
+        op.f[4] = thickness;
+        op.color = color;
+        op.alpha = alpha;
+        return;
+    }
     Gfx gfx(dc_);
     Gdiplus::Pen pen(argb(color, alpha), thickness);
     pen.SetStartCap(Gdiplus::LineCapRound);
@@ -170,6 +260,13 @@ void Canvas::line(float x0, float y0, float x1, float y1, float thickness, COLOR
 
 void Canvas::polyline(const POINT* points, int count, float thickness, COLORREF color) const {
     if (count < 2) {
+        return;
+    }
+    if (list_ != nullptr) {
+        DrawOp& op = list_->add(DrawOp::Kind::Polyline, points_box(points, count, thickness));
+        op.points.assign(points, points + count);
+        op.f[0] = thickness;
+        op.color = color;
         return;
     }
     std::vector<Gdiplus::PointF> converted;
@@ -187,6 +284,13 @@ void Canvas::fill_polygon(const POINT* points, int count, COLORREF color, int al
     if (count < 3) {
         return;
     }
+    if (list_ != nullptr) {
+        DrawOp& op = list_->add(DrawOp::Kind::FillPolygon, points_box(points, count, 0.0f));
+        op.points.assign(points, points + count);
+        op.color = color;
+        op.alpha = alpha;
+        return;
+    }
     std::vector<Gdiplus::PointF> converted;
     converted.reserve(static_cast<size_t>(count));
     for (int i = 0; i < count; ++i) {
@@ -202,6 +306,17 @@ void Canvas::arc(int center_x, int center_y, float r, float start_deg, float swe
     if (r <= 0.0f) {
         return;
     }
+    if (list_ != nullptr) {
+        DrawOp& op = list_->add(DrawOp::Kind::Arc, circle_box(center_x, center_y, r + thickness));
+        op.i[0] = center_x;
+        op.i[1] = center_y;
+        op.f[0] = r;
+        op.f[1] = start_deg;
+        op.f[2] = sweep_deg;
+        op.f[3] = thickness;
+        op.color = color;
+        return;
+    }
     Gfx gfx(dc_);
     Gdiplus::Pen pen(argb(color, 255), thickness);
     pen.SetStartCap(Gdiplus::LineCapRound);
@@ -211,6 +326,15 @@ void Canvas::arc(int center_x, int center_y, float r, float start_deg, float swe
 }
 
 void Canvas::shadow(const RECT& rect, int radius, int depth) const {
+    if (list_ != nullptr) {
+        DrawOp& op = list_->add(DrawOp::Kind::Shadow, grown(rect, depth * 2 + kEdge));
+        op.rect = rect;
+        op.i[0] = radius;
+        op.i[1] = depth;
+        op.color = theme_->shadow;
+        op.alpha = theme_->dark ? 1 : 0;  // compared only: selects the layer strength
+        return;
+    }
     const int base = theme_->dark ? 34 : 14;
     // Measured: the stacked translucent layers cost about 70% of a frame at
     // 2878x1714 (each layer blended the card's whole area). The card is drawn
@@ -252,16 +376,33 @@ void Canvas::separator(const RECT& rect, COLORREF color) const {
 
 void Canvas::text(HFONT font, COLORREF color, const RECT& rect, const std::wstring& value,
                   UINT format) const {
+    if (list_ != nullptr) {
+        DrawOp& op = list_->add(DrawOp::Kind::Text, (format & DT_NOCLIP) != 0 ? bounds_ : grown(rect, kGlyphOverhang));
+        op.font = font;
+        op.color = color;
+        op.rect = rect;
+        op.text = value;
+        op.format = format;
+        return;
+    }
     draw_text_in(dc_, font, color, rect, value, format);
 }
 
 void Canvas::push_clip(const RECT& rect) {
+    if (list_ != nullptr) {
+        list_->push_clip(rect);
+        return;
+    }
     const int saved = SaveDC(dc_);
     IntersectClipRect(dc_, rect.left, rect.top, rect.right, rect.bottom);
     clip_stack_.push_back(saved);
 }
 
 void Canvas::pop_clip() {
+    if (list_ != nullptr) {
+        list_->pop_clip();
+        return;
+    }
     if (!clip_stack_.empty()) {
         RestoreDC(dc_, clip_stack_.back());
         clip_stack_.pop_back();

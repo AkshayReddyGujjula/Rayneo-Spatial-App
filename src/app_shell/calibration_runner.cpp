@@ -1,5 +1,7 @@
 #include "app_shell/calibration_runner.h"
 
+#include "app_shell/process_power.h"
+
 #include "app_shell/engine_commands.h"
 #include "app_shell/paths.h"
 
@@ -76,6 +78,7 @@ bool CalibrationRunner::start(const std::filesystem::path& tool, const std::vect
     startup.hStdError = stdout_write;
     startup.hStdInput = stdin_read;
     PROCESS_INFORMATION info{};
+    const EcoPause full_speed;
     const BOOL created = CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE,
                                        CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, nullptr,
                                        working_directory.empty() ? nullptr : working_directory.c_str(),

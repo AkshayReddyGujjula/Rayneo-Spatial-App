@@ -1,5 +1,7 @@
+#include "vdd/custom_mode.h"
 #include "vdd/display_config.h"
 #include "vdd/display_scale.h"
+#include "vdd/refresh_rate.h"
 #include "vdd/vdd_client.h"
 #include "vdd/workspace_reload.h"
 
@@ -9,6 +11,7 @@
 #include <string>
 #include <cstdio>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #ifndef NOMINMAX
@@ -636,6 +639,584 @@ void test_portrait_toggle_reload() {
 
 }  // namespace
 
+void test_refresh_selection() {
+    std::printf("vdd_selftest: desktop refresh selection\n");
+    // What the Parsec VDD lists for 1920x1080 (measured live).
+    const std::vector<int> parsec{24, 30, 60, 144, 240};
+    check(gt::choose_desktop_refresh_rate(parsec, 120) == 144,
+          "120 Hz on the stock VDD picks 144, never half the rate at 60");
+    check(gt::choose_desktop_refresh_rate({24, 30, 60, 120, 144, 240}, 120) == 120,
+          "a registered 120 Hz mode is used exactly");
+    check(gt::choose_desktop_refresh_rate(parsec, 60) == 60, "battery saver stays at 60 Hz");
+    check(gt::choose_desktop_refresh_rate({24, 60}, 120) == 60,
+          "nothing at or above the target: the highest listed rate");
+    check(gt::choose_desktop_refresh_rate({59, 119, 144}, 120) == 119 &&
+              gt::choose_desktop_refresh_rate({59, 144}, 60) == 59,
+          "119 and 59 are the fractional twins of 120 and 60");
+    check(gt::choose_desktop_refresh_rate({119, 120}, 120) == 120 &&
+              gt::choose_desktop_refresh_rate({144, 120, 119}, 119) == 120,
+          "the exact integer rate wins over its twin");
+    check(gt::choose_desktop_refresh_rate({}, 120) == 0 && gt::choose_desktop_refresh_rate({0, 1}, 120) == 0,
+          "no listed rate gives 0 (the caller polls or fails)");
+    const auto refusing = [](std::vector<int> refused) {
+        return [refused](int rate) {
+            return std::find(refused.begin(), refused.end(), rate) == refused.end();
+        };
+    };
+    check(gt::choose_accepted_refresh_rate(parsec, 120, refusing({})) == 144 &&
+              gt::choose_accepted_refresh_rate(parsec, 120, refusing({144})) == 60,
+          "144 Hz refused by Windows: back to 60, not up to 240");
+    check(gt::choose_accepted_refresh_rate({24, 60, 120, 144, 240}, 120, refusing({120})) == 144 &&
+              gt::choose_accepted_refresh_rate({24, 60, 120, 144, 240}, 120, refusing({120, 144})) == 60,
+          "exact 120 Hz refused: 144, then 60");
+    check(gt::choose_accepted_refresh_rate({60, 119, 120, 144}, 120, refusing({120})) == 119,
+          "exact 120 Hz refused: its fractional twin 119 before 144");
+    check(gt::choose_accepted_refresh_rate(parsec, 120, [](int) { return false; }) == 144 &&
+              gt::choose_accepted_refresh_rate({}, 120, [](int) { return true; }) == 0,
+          "a display that cannot be tested keeps the untested choice");
+    check(gt::nominal_refresh_rate(59) == 60 && gt::nominal_refresh_rate(119) == 120 &&
+              gt::nominal_refresh_rate(143) == 144 && gt::nominal_refresh_rate(239) == 240 &&
+              gt::nominal_refresh_rate(23) == 24 && gt::nominal_refresh_rate(29) == 30,
+          "fractional rates round to their nominal rate");
+    check(gt::nominal_refresh_rate(60) == 60 && gt::nominal_refresh_rate(120) == 120 &&
+              gt::nominal_refresh_rate(75) == 75 && gt::nominal_refresh_rate(100) == 100 &&
+              gt::nominal_refresh_rate(165) == 165 && gt::nominal_refresh_rate(1) == 0,
+          "integer rates stay, driver default (0/1) is unknown");
+    check(gt::session_refresh_target(120, 60) == 60 && gt::session_refresh_target(120, 59) == 60,
+          "desktops follow 60 Hz glasses down");
+    check(gt::session_refresh_target(120, 120) == 120 && gt::session_refresh_target(120, 119) == 120 &&
+              gt::session_refresh_target(60, 120) == 60,
+          "the option caps desktops on 120 Hz glasses");
+    check(gt::session_refresh_target(120, 0) == 120 && gt::session_refresh_target(120, 1) == 120,
+          "an unknown glasses rate keeps the option");
+}
+
+// Windows rebuilt the arrangement after the glasses' link blinked: the laptop
+// panel is the primary again and one virtual desktop is off the desktop. Fake
+// desktop with the rules that make the order of the repair matter.
+struct FakeArrangement {
+    bool dropped = false;         // a virtual desktop is not part of the desktop
+    bool panel_attached = false;
+    bool panel_primary = false;
+    bool rate_requests = true;
+    int blinks_left = 0;          // the glasses' rate switch blinks this many more times
+    int reattaches = 0;
+    std::string reattach_error;
+
+    void blink() { dropped = panel_attached = panel_primary = true; }
+    gt::ArrangementRepairOps ops() {
+        gt::ArrangementRepairOps made;
+        made.holds = [this] { return !dropped && !panel_attached; };
+        made.reattach = [this](std::string& error) {
+            ++reattaches;
+            error = reattach_error;
+            if (error.empty()) dropped = false;
+            return error.empty();
+        };
+        made.reposition = [this](std::string& error) {
+            if (dropped) error = "a virtual desktop is missing";
+            else panel_primary = false;
+            return error.empty();
+        };
+        made.redetach = [this](std::string& error) {
+            if (panel_primary) error = "the primary display cannot be detached";
+            else panel_attached = false;
+            if (rate_requests && blinks_left > 0) {
+                --blinks_left;
+                blink();
+            }
+            return error.empty();
+        };
+        made.stop_rate_requests = [this] { rate_requests = false; };
+        return made;
+    }
+};
+
+void test_arrangement_repair() {
+    std::string error;
+    {
+        FakeArrangement fake;
+        check(gt::hold_workspace_arrangement(fake.ops(), 3, error) == gt::ArrangementResult::Held &&
+                  fake.reattaches == 0,
+              "an arrangement that holds is left alone");
+    }
+    {
+        FakeArrangement fake;
+        fake.blink();
+        check(gt::hold_workspace_arrangement(fake.ops(), 3, error) ==
+                      gt::ArrangementResult::Repaired &&
+                  error.empty() && fake.reattaches == 1 && fake.rate_requests,
+              "a dropped desktop and a returned laptop panel are put right in one go");
+    }
+    {
+        FakeArrangement fake;
+        fake.blink();
+        fake.blinks_left = 100;
+        check(gt::hold_workspace_arrangement(fake.ops(), 3, error) ==
+                      gt::ArrangementResult::Repaired &&
+                  fake.reattaches == 3 && !fake.rate_requests,
+              "a rate switch that blinks every time is given up on the last attempt");
+    }
+    {
+        FakeArrangement fake;
+        fake.blink();
+        fake.reattach_error = "refused";
+        check(gt::hold_workspace_arrangement(fake.ops(), 3, error) ==
+                      gt::ArrangementResult::Failed &&
+                  error == "refused" && fake.reattaches == 3,
+              "three failed attempts end the start with the reason");
+    }
+    {
+        // Windows remembers a new virtual display as switched off: waiting
+        // alone never ends well.
+        bool off = true;
+        int attaches = 0;
+        std::vector<int> waits;
+        gt::AddedDisplayWaitOps ops;
+        ops.wait = [&](int timeout_ms, std::string& detail) {
+            waits.push_back(timeout_ms);
+            if (off) detail = "timed out";
+            return !off;
+        };
+        ops.attach_inactive = [&] {
+            ++attaches;
+            off = false;
+            return 1;
+        };
+        check(gt::wait_for_added_virtual_displays(ops, 5000, error) && attaches == 1 &&
+                  waits == std::vector<int>({2500, 2500}),
+              "a new virtual display that Windows keeps switched off is attached");
+        check(gt::wait_for_added_virtual_displays(ops, 5000, error) && attaches == 1,
+              "displays that arrive by themselves are not touched");
+    }
+    std::vector<gt::ConfiguredDisplay> ghost(1);
+    ghost[0].device_name = L"\\\\.\\DISPLAY9999";
+    check(!gt::workspace_arrangement_holds(ghost, 0, {}) &&
+              gt::workspace_arrangement_holds({}, 0, {}),
+          "a virtual desktop that is not attached means the arrangement does not hold");
+}
+
+// Fake glasses for GlassesRateSession: one monitor, its live mode, its stored
+// (registry) mode and what the driver answers.
+struct FakeGlasses {
+    static constexpr const wchar_t* kId = L"MONITOR\\TCL0001\\0007";
+    std::wstring name = L"\\\\.\\DISPLAY2";
+    bool attached = true;
+    std::vector<int> rates{60, 120};
+    DEVMODEW live{};
+    DEVMODEW stored{};
+    LONG test_result = DISP_CHANGE_SUCCESSFUL;
+    LONG change_result = DISP_CHANGE_SUCCESSFUL;
+    bool ignores_change = false;    // reports success, changes nothing
+    bool lands_anyway = false;      // reports change_result but applies the mode
+    bool drops_out = false;         // the link goes down on the next change
+    bool wrong_size_once = false;   // the next change comes up at another size
+    int reads_back_after_ms = 0;
+    int slept_ms = 0;
+    int pending_hz = 0;
+    int tests = 0;
+    int changes = 0;
+    bool wrote_registry = false;
+    std::vector<int> set_rates;
+
+    FakeGlasses() {
+        live.dmSize = sizeof(live);
+        live.dmPelsWidth = 1920;
+        live.dmPelsHeight = 1080;
+        live.dmBitsPerPel = 32;
+        live.dmDisplayFrequency = 60;
+        live.dmPosition.x = 1920;
+        stored = live;
+    }
+    gt::GlassesRateOps ops() {
+        gt::GlassesRateOps made;
+        made.resolve = [this](std::wstring& id) {
+            if (!attached || (!id.empty() && id != kId)) return std::wstring{};
+            id = kId;
+            return name;
+        };
+        made.read_mode = [this](const std::wstring& device, DEVMODEW& mode) {
+            if (device != name || !attached) return false;
+            mode = live;
+            return true;
+        };
+        made.list_modes = [this](const std::wstring&) {
+            std::vector<DEVMODEW> modes;
+            for (const int rate : rates) {
+                DEVMODEW mode = live;
+                mode.dmDisplayFrequency = static_cast<DWORD>(rate);
+                modes.push_back(mode);
+                mode.dmPelsWidth = 3840;  // the side-by-side 3D mode
+                mode.dmDisplayFrequency = 90;
+                modes.push_back(mode);
+            }
+            return modes;
+        };
+        made.change = [this](const std::wstring& device, DEVMODEW* mode, DWORD flags) -> LONG {
+            check(device == name, "the change goes to the live glasses name");
+            if ((flags & CDS_UPDATEREGISTRY) != 0) wrote_registry = true;
+            if ((flags & CDS_TEST) != 0) {
+                ++tests;
+                return test_result;
+            }
+            ++changes;
+            if (mode == nullptr) {
+                live = stored;
+                return DISP_CHANGE_SUCCESSFUL;
+            }
+            if (change_result != DISP_CHANGE_SUCCESSFUL && !lands_anyway) return change_result;
+            if (ignores_change) return DISP_CHANGE_SUCCESSFUL;
+            if (drops_out) {
+                attached = false;
+                return DISP_CHANGE_SUCCESSFUL;
+            }
+            live.dmPosition = mode->dmPosition;
+            live.dmPelsWidth = wrong_size_once ? 1280 : mode->dmPelsWidth;
+            wrong_size_once = false;
+            set_rates.push_back(static_cast<int>(mode->dmDisplayFrequency));
+            if (reads_back_after_ms > 0) {
+                pending_hz = static_cast<int>(mode->dmDisplayFrequency);
+            } else {
+                live.dmDisplayFrequency = mode->dmDisplayFrequency;
+            }
+            return change_result;
+        };
+        made.sleep_ms = [this](int ms) {
+            slept_ms += ms;
+            if (pending_hz != 0 && slept_ms >= reads_back_after_ms) {
+                live.dmDisplayFrequency = static_cast<DWORD>(pending_hz);
+                pending_hz = 0;
+            }
+        };
+        return made;
+    }
+    int hz() const { return static_cast<int>(live.dmDisplayFrequency); }
+};
+
+void test_glasses_rate() {
+    std::printf("vdd_selftest: session refresh rate of the glasses\n");
+    {
+        FakeGlasses fake;
+        {
+            gt::GlassesRateSession session(fake.ops());
+            check(session.plan(120) == 120 && fake.changes == 0 && fake.tests == 0,
+                  "planning predicts 120 Hz and changes nothing");
+            check(session.apply(120) && fake.hz() == 120 && fake.tests == 1 && fake.changes == 1 &&
+                      session.changed(),
+                  "60 Hz glasses are switched to 120 Hz after a mode test");
+            check(fake.live.dmPosition.x == 1920 && fake.live.dmPelsWidth == 1920,
+                  "the switch keeps position and resolution");
+            fake.name = L"\\\\.\\DISPLAY9";  // churn renumbers GDI names
+        }
+        check(fake.hz() == 60 && !fake.wrote_registry,
+              "leaving the session puts 60 Hz back, through the renumbered name, without the registry");
+    }
+    {
+        FakeGlasses fake;
+        fake.live.dmDisplayFrequency = 119;
+        {
+            gt::GlassesRateSession session(fake.ops());
+            check(session.plan(120) == 120 && session.apply(120) && !session.changed(),
+                  "glasses already at 119.88 Hz are left alone");
+        }
+        check(fake.changes == 0 && fake.hz() == 119, "nothing to put back either");
+    }
+    {
+        FakeGlasses fake;
+        fake.live.dmDisplayFrequency = 120;
+        fake.stored = fake.live;
+        {
+            gt::GlassesRateSession session(fake.ops());
+            check(session.plan(60) == 60 && session.apply(60) && fake.hz() == 60,
+                  "battery saver runs 120 Hz glasses at 60 Hz for the session");
+        }
+        check(fake.hz() == 120, "battery saver hands the 120 Hz back");
+    }
+    {
+        FakeGlasses fake;
+        fake.rates = {60};
+        gt::GlassesRateSession session(fake.ops());
+        check(session.plan(120) == 60 && !session.apply(120) && fake.changes == 0 && fake.tests == 0,
+              "a panel without 120 Hz at this resolution stays at 60 (the 3840-wide mode is not used)");
+    }
+    {
+        FakeGlasses fake;
+        fake.test_result = DISP_CHANGE_BADMODE;
+        gt::GlassesRateSession session(fake.ops());
+        check(!session.apply(120) && fake.changes == 0 && fake.hz() == 60 && !session.changed(),
+              "a refused mode test changes nothing");
+    }
+    {
+        FakeGlasses fake;
+        fake.change_result = DISP_CHANGE_FAILED;
+        gt::GlassesRateSession session(fake.ops());
+        check(!session.apply(120) && fake.hz() == 60 && !session.changed() && session.attempted(),
+              "a refused change leaves the glasses at 60 Hz");
+    }
+    {
+        FakeGlasses fake;
+        fake.change_result = DISP_CHANGE_FAILED;
+        fake.lands_anyway = true;
+        {
+            gt::GlassesRateSession session(fake.ops());
+            check(session.apply(120) && session.changed(), "a change that lands despite its error counts");
+        }
+        check(fake.hz() == 60, "and is undone on exit like any other");
+    }
+    {
+        FakeGlasses fake;
+        fake.ignores_change = true;
+        gt::GlassesRateSession session(fake.ops());
+        check(!session.apply(120) && !session.changed() && fake.slept_ms >= 1000 && fake.slept_ms <= 5000,
+              "a silently ignored change is found by the bounded readback");
+    }
+    {
+        FakeGlasses fake;
+        fake.reads_back_after_ms = 1200;
+        gt::GlassesRateSession session(fake.ops());
+        check(session.apply(120) && fake.slept_ms >= 1200 && fake.slept_ms < 1500,
+              "a slow link retrain is waited for, no longer than needed");
+    }
+    {
+        FakeGlasses fake;
+        fake.wrong_size_once = true;
+        gt::GlassesRateSession session(fake.ops());
+        check(!session.apply(120) && fake.live.dmPelsWidth == 1920 && fake.hz() == 60 && !session.changed(),
+              "a switch that comes up at another resolution is undone at once");
+    }
+    {
+        FakeGlasses fake;
+        fake.drops_out = true;
+        {
+            gt::GlassesRateSession session(fake.ops());
+            check(!session.apply(120) && session.attempted(), "glasses dropping out in the switch is not fatal");
+            fake.attached = true;
+            fake.drops_out = false;
+            fake.live.dmDisplayFrequency = 120;
+        }
+        check(fake.hz() == 60, "glasses that came back at the session rate still get 60 Hz on exit");
+    }
+    {
+        // Dropped out during the start-up switch and back at the stored rate:
+        // asked again; if they still refuse, nothing later fights the 60 Hz
+        // the desktops were then set to.
+        FakeGlasses fake;
+        fake.drops_out = true;
+        gt::GlassesRateSession session(fake.ops());
+        session.plan(120);
+        session.apply(120);
+        fake.attached = true;
+        fake.drops_out = false;
+        fake.live = fake.stored;
+        session.reassert();
+        check(fake.hz() == 120, "glasses back from a drop-out are switched again");
+        fake.live = fake.stored;
+        fake.ignores_change = true;
+        session.reassert();
+        const int before = fake.changes;
+        session.accept_current();
+        session.reassert();
+        session.restore();
+        check(fake.hz() == 60 && fake.changes == before,
+              "once 60 Hz is accepted nothing switches them again");
+    }
+    for (const bool link_down : {false, true}) {
+        // Asked to stop while they run at the session rate, or while the link
+        // is down: a commit that drops them to 60 Hz is not undone any more.
+        FakeGlasses fake;
+        gt::GlassesRateSession session(fake.ops());
+        session.plan(120);
+        session.apply(120);
+        fake.attached = !link_down;
+        session.accept_current();
+        fake.attached = true;
+        fake.live = fake.stored;
+        session.reassert();
+        check(fake.hz() == 60, link_down ? "no more rate requests after a stop with the link down"
+                                         : "no more rate requests after a stop at 120 Hz");
+    }
+    {
+        FakeGlasses fake;
+        gt::GlassesRateSession session(fake.ops());
+        check(session.plan(119) == 120 && session.apply(119) && fake.hz() == 120,
+              "a 119 Hz request means the glasses' 120 Hz mode");
+    }
+    {
+        FakeGlasses fake;
+        fake.attached = false;
+        gt::GlassesRateSession session(fake.ops());
+        check(session.plan(120) == 0 && !session.apply(120) && !session.attempted() && fake.changes == 0,
+              "without glasses nothing is planned or changed");
+        fake.attached = true;
+        check(session.apply(120) && fake.hz() == 120, "a later attempt works once they appear");
+    }
+    {
+        FakeGlasses fake;
+        gt::GlassesRateSession session(fake.ops());
+        session.reassert();
+        check(fake.changes == 0, "reassert before any switch is a no-op");
+        session.apply(120);
+        session.reassert();
+        check(fake.changes == 1, "reassert at the session rate is a no-op");
+        fake.live = fake.stored;  // a commit re-applied the stored settings
+        session.reassert();
+        check(fake.hz() == 120 && fake.changes == 2, "reassert returns to 120 Hz after a commit dropped it");
+        fake.live = fake.stored;
+        fake.change_result = DISP_CHANGE_FAILED;
+        for (int i = 0; i < 6; ++i) session.reassert();
+        check(fake.changes == 5, "reassert gives up after three failures in a row");
+        fake.change_result = DISP_CHANGE_SUCCESSFUL;
+        session.restore();
+        check(fake.changes == 5 && fake.hz() == 60, "exit sees 60 Hz already back and changes nothing");
+    }
+    {
+        FakeGlasses fake;
+        fake.rates = {60, 90, 120};
+        gt::GlassesRateSession session(fake.ops());
+        session.apply(120);
+        fake.live.dmDisplayFrequency = 90;  // the user picked a rate in Settings meanwhile
+        session.restore();
+        check(fake.hz() == 90, "a rate the user chose during the session is kept");
+    }
+    {
+        FakeGlasses fake;
+        gt::GlassesRateSession session(fake.ops());
+        session.apply(120);
+        fake.attached = false;
+        session.restore();
+        check(fake.changes == 1, "unplugged glasses at exit: nothing to put back, no failure");
+    }
+    {
+        FakeGlasses fake;
+        gt::GlassesRateSession session(fake.ops());
+        session.apply(120);
+        fake.rates = {120};  // the driver no longer lists the old rate
+        session.restore();
+        check(fake.hz() == 60 && fake.changes == 2, "a refused restore falls back to the stored mode");
+    }
+}
+
+void test_custom_mode() {
+    std::printf("vdd_selftest: exact 120 Hz mode registration\n");
+    using R = gt::CustomModeResult;
+    const gt::VddCustomMode want = gt::kExact120Mode;
+    const gt::VddCustomMode foreign{2560, 1080, 120, false};
+    const gt::VddCustomMode theirs{1920, 1080, 120, false};
+    gt::VddModeSlots slots;
+    check(gt::find_custom_mode(slots, want) == -1 && gt::plan_custom_mode_slot(slots, want) == 0,
+          "an empty registry uses slot 0");
+    slots[0] = foreign;
+    check(gt::plan_custom_mode_slot(slots, want) == 1, "a foreign slot 0 is kept; slot 1 is next");
+    slots[1] = foreign;
+    check(gt::plan_custom_mode_slot(slots, want) == 2, "slots 2-4 only when 0 and 1 are taken");
+    slots[3] = theirs;
+    check(gt::find_custom_mode(slots, want) == 3 && gt::plan_custom_mode_slot(slots, want) == 3 &&
+              gt::plan_custom_mode_removal(slots, want) == -1,
+          "the same mode registered by someone else is used, never removed");
+    slots = {foreign, foreign, foreign, foreign, foreign};
+    check(gt::plan_custom_mode_slot(slots, want) == -1, "five foreign slots: nothing is overwritten");
+    slots[1] = gt::VddCustomMode{1920, 1080, 90, true};
+    check(gt::plan_custom_mode_removal(slots, want) == -1,
+          "our marker on another mode (rewritten by hand) is not removed");
+    slots[4] = want;
+    check(gt::plan_custom_mode_removal(slots, want) == 4, "our own mode is found for the undo");
+
+    struct Machine {
+        gt::VddModeSlots slots;
+        bool present = true;
+        bool active = false;
+        bool readable = true;
+        bool writable = true;
+        bool restarts = true;
+        int writes = 0;
+        int clears = 0;
+        int restarts_done = 0;
+        gt::CustomModeOps ops() {
+            gt::CustomModeOps made;
+            made.read_slots = [this](gt::VddModeSlots& out) {
+                out = slots;
+                return readable;
+            };
+            made.write_slot = [this](int slot, const gt::VddCustomMode& mode) {
+                ++writes;
+                if (writable) slots[static_cast<size_t>(slot)] = mode;
+                return writable;
+            };
+            made.clear_slot = [this](int slot) {
+                ++clears;
+                if (writable) slots[static_cast<size_t>(slot)].reset();
+                return writable;
+            };
+            made.driver_present = [this] { return present; };
+            made.displays_active = [this] { return active; };
+            made.restart_adapter = [this] {
+                ++restarts_done;
+                return restarts;
+            };
+            return made;
+        }
+    };
+    {
+        Machine pc;
+        check(gt::register_custom_mode(pc.ops(), want) == R::Done && pc.slots[0] &&
+                  pc.slots[0]->same_mode(want) && pc.slots[0]->ours && pc.restarts_done == 1,
+              "registering writes one slot and restarts the adapter");
+        check(gt::register_custom_mode(pc.ops(), want) == R::Done && pc.writes == 1 && pc.restarts_done == 2,
+              "registering again writes nothing but restarts the adapter");
+        check(gt::unregister_custom_mode(pc.ops(), want) == R::Done && !pc.slots[0] && pc.restarts_done == 3,
+              "the undo clears it");
+        check(gt::unregister_custom_mode(pc.ops(), want) == R::Done && pc.clears == 1 && pc.restarts_done == 3,
+              "a second undo touches nothing");
+    }
+    {
+        Machine pc;
+        pc.active = true;
+        check(gt::register_custom_mode(pc.ops(), want) == R::RestartNeeded && pc.slots[0] &&
+                  pc.restarts_done == 0,
+              "active virtual displays are never unplugged: written, restart needed");
+        pc.active = false;
+        pc.restarts = false;
+        check(gt::register_custom_mode(pc.ops(), want) == R::RestartNeeded,
+              "a vetoed adapter restart asks for a Windows restart");
+    }
+    {
+        Machine pc;
+        pc.present = false;
+        check(gt::register_custom_mode(pc.ops(), want) == R::DriverMissing && pc.writes == 0,
+              "without the driver nothing is written");
+        pc.present = true;
+        pc.writable = false;
+        check(gt::register_custom_mode(pc.ops(), want) == R::WriteFailed && pc.restarts_done == 0,
+              "a refused write is reported and nothing restarts");
+        pc.writable = true;
+        pc.readable = false;
+        const int writes_before = pc.writes;
+        check(gt::register_custom_mode(pc.ops(), want) == R::WriteFailed && pc.restarts_done == 0 &&
+                  pc.writes == writes_before,
+              "unreadable slots are never written over");
+        pc.readable = true;
+        pc.slots = {foreign, foreign, foreign, foreign, foreign};
+        check(gt::register_custom_mode(pc.ops(), want) == R::NoFreeSlot && pc.writes == writes_before,
+              "no free slot: reported, nothing written");
+        pc.slots[0] = theirs;
+        const int clears_before = pc.clears;
+        check(gt::unregister_custom_mode(pc.ops(), want) == R::Done && pc.clears == clears_before &&
+                  pc.slots[0],
+              "the undo never removes someone else's identical mode");
+    }
+    check(gt::custom_mode_result_from_exit_code(0) == R::Done &&
+              gt::custom_mode_result_from_exit_code(10) == R::RestartNeeded &&
+              gt::custom_mode_result_from_exit_code(11) == R::NoFreeSlot &&
+              gt::custom_mode_result_from_exit_code(13) == R::DriverMissing &&
+              gt::custom_mode_result_from_exit_code(1) == R::WriteFailed &&
+              gt::custom_mode_result_from_exit_code(0xC0000005) == R::WriteFailed,
+          "helper exit codes map back; a crash never reads as success");
+    gt::VddModeSlots live;
+    const bool readable = gt::read_vdd_custom_modes(live);
+    std::printf("  this PC: custom modes %s, exact 120 Hz in slot %d\n", readable ? "readable" : "unreadable",
+                gt::find_custom_mode(live, want));
+}
+
 // Fake display world for DisplayScaleSession: name -> monitor id, per-id
 // scale state, the active virtual displays by driver index, and an in-memory
 // backup file.
@@ -1027,6 +1608,32 @@ void test_display_scale_backup() {
     }
 }
 
+// The engine sweeps from its housekeeping thread while the render thread may be
+// blocked: in a reload, or joining that very thread at the end of the session.
+void test_notice_sweep_needs_no_message_pump() {
+    std::printf("vdd_selftest: notice sweep beside a blocked window thread\n");
+    const HWND window = CreateWindowExW(WS_EX_NOACTIVATE, L"STATIC", L"RayNeo sweep test",
+                                        WS_POPUP | WS_VISIBLE, 0, 0, 16, 16, nullptr, nullptr,
+                                        GetModuleHandleW(nullptr), nullptr);
+    check(window != nullptr, "a visible window of this process exists");
+    const HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    std::thread sweep([done] {
+        gt::dismiss_taskbar_autohide_notices();
+        SetEvent(done);
+    });
+    // Deliberately no message loop here.
+    const bool finished = WaitForSingleObject(done, 5000) == WAIT_OBJECT_0;
+    check(finished, "the sweep finishes without waiting for this process's window thread");
+    while (!finished &&
+           MsgWaitForMultipleObjects(1, &done, FALSE, INFINITE, QS_ALLINPUT) != WAIT_OBJECT_0) {
+        MSG message;
+        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&message);
+    }
+    sweep.join();
+    CloseHandle(done);
+    DestroyWindow(window);
+}
+
 int main() {
     std::printf("vdd_selftest: protocol serialization\n");
     const auto remove = gt::vdd_remove_payload(7);
@@ -1043,6 +1650,7 @@ int main() {
     check(status != gt::VddDriverStatus::Inaccessible, "Windows display class is accessible");
 
     const int taskbar_state = gt::query_taskbar_state();
+    test_arrangement_repair();
     std::printf("  detected taskbar state: %d\n", taskbar_state);
     check(taskbar_state >= 0 && taskbar_state <= 3,
           "taskbar state query returns valid ABM_GETSTATE bits");
@@ -1082,6 +1690,7 @@ int main() {
                                               LR"(C:\Windows\explorer.exe)", notice),
               "a differently titled window is left alone");
     }
+    test_notice_sweep_needs_no_message_pump();
 
     std::printf("vdd_selftest: glasses display matching\n");
     check(gt::is_glasses_display(L"Generic PnP Monitor",
@@ -1151,7 +1760,10 @@ int main() {
     check(gt::choose_refresh_rate({24, 60, 120, 144}, 120) == 120,
           "preferred refresh rate wins when available");
     check(gt::choose_refresh_rate({24, 60, 144}, 120) == 60,
-          "refresh selection falls back without exceeding the preference");
+          "refresh selection for a physical display falls back without exceeding the preference");
+    test_refresh_selection();
+    test_glasses_rate();
+    test_custom_mode();
 
     std::printf("vdd_selftest: workspace topology planning\n");
     check(gt::select_center_driver({{0, -45.0f}, {1, 0.0f}, {2, 45.0f}}) == 1,

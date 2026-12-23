@@ -1,3 +1,29 @@
+# Performance run, 2026-12-23: resume notes
+
+Branch `performance-optimizations`. Goal: three virtual monitors at 120 Hz with the least CPU, RAM
+and GPU, no drift, every feature kept. Hard stop 09:00 London on 2026-12-23.
+Stop rule: at 95% of a usage window, update this section, push, and wait for the hourly resume task.
+
+## Status
+- [x] CI: `.github/workflows/perf-ci.yml` builds with MSVC and runs all suites on real Windows,
+      plus real desktop duplication (`capture_smoketest`) and the benchmarks. Baseline 11/11.
+- [x] Engine frame loop: in-view capture schedule, wait before capture, background housekeeping
+      (e4d9021), `loop_bench` (d4e6043). 11/11 on Windows.
+- [x] GPU: dirty-rect copies, depth buffer, constants, `gpu_selftest`, `perf_bench`
+- [x] True 120 Hz monitors and glasses mode
+- [x] Controller and IMU CPU
+- [x] Merged; 12/12 suites on Windows; old-versus-new numbers from one Windows machine
+- [x] Independent review; fixes (AGENTS.md bug 44, refused rates, replugged glasses, stuck helper)
+- [x] AGENTS.md, docs/performance/
+- [x] Report page with before/after charts
+- [x] First part complete (no hardware).
+- [x] Second part, on the laptop with the glasses: measured, two hardware-only start failures fixed, heading
+      lock, frame skipping, driver threads, Sharper text. Results: docs/performance/laptop.md.
+      Left for a wearer: "Only a wearer can judge" on that page.
+      The app before this work: branch `backup/main-before-performance-2026-12-23`, tag `backup-main-2026-12-23`.
+
+---
+
 # Overnight improvement run — resume notes
 
 Branch: `overnight-claude-improvements` (local only — never push, never merge into `main`).

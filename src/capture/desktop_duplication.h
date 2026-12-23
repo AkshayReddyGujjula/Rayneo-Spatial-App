@@ -10,9 +10,11 @@
 #include <wrl/client.h>
 
 #include "capture/capture_surface_state.h"
+#include "capture/dirty_rects.h"
 #include "render/desktop_rotation.h"
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -56,6 +58,9 @@ struct CapturedDesktop {
     CapturedPointer pointer;
 };
 
+// Test seam: hands out a duplication in place of the adapter's real output.
+using DuplicationSource = std::function<HRESULT(IDXGIOutputDuplication**)>;
+
 class DesktopDuplicator {
 public:
     DesktopDuplicator() = default;
@@ -67,17 +72,34 @@ public:
     bool initialize(ID3D11Device* device, ID3D11DeviceContext* context,
                     const std::wstring& output_name, std::string& error,
                     bool force_gdi_fallback = false);
+    bool initialize_for_test(ID3D11Device* device, ID3D11DeviceContext* context,
+                             DuplicationSource source, std::string& error);
+    // Passing the same CapturedDesktop on every poll reuses its pointer buffer.
     CapturePollResult poll(CapturedDesktop& frame, std::string& error);
     void reset();
+
+    // Diagnostic: copy the whole surface on every new image, as if DXGI had
+    // no dirty rects. The resulting pixels are the same.
+    void set_full_copies(bool full) { full_copies_ = full; }
+    // Keep each frame until the next poll instead of releasing it right after
+    // the copy: see docs/performance/gpu.md for when that pays.
+    void set_hold_frames(bool hold) { hold_frames_ = hold; }
 
     const std::wstring& output_name() const { return output_name_; }
     uint64_t frames_captured() const { return frames_captured_; }
     uint64_t access_lost_count() const { return access_lost_count_; }
+    // Desktop pixels copied into the capture texture so far, in bytes (DXGI).
+    uint64_t bytes_copied() const { return bytes_copied_; }
     CaptureBackend backend() const { return backend_; }
     DesktopRotation rotation() const { return rotation_; }
 
 private:
     bool create_duplication(std::string& error);
+    void read_duplication_geometry();
+    HRESULT release_held_frame();
+    void copy_surface(ID3D11Texture2D* source, const DXGI_OUTDUPL_FRAME_INFO& info,
+                      bool allow_partial);
+    void plan_changed_rects(const DXGI_OUTDUPL_FRAME_INFO& info, FrameCopyPlan& plan);
     bool ensure_copy_texture(ID3D11Texture2D* source, std::string& error);
     // Allocates the GDI texture and DIB for width x height, replacing the old
     // ones only when both allocations succeeded (the old surface survives a
@@ -107,6 +129,16 @@ private:
     CaptureBackend backend_ = CaptureBackend::DesktopDuplication;
     bool force_gdi_fallback_ = false;
     PublishedDesktop published_;  // invalidated on re-duplication / copy replacement
+    // The copy texture equals the desktop as of the last acquired frame, so the
+    // next frame's dirty rects are all that separates the two.
+    bool copy_current_ = false;
+    bool protected_content_masked_ = false;
+    bool full_copies_ = false;
+    bool hold_frames_ = false;
+    bool frame_held_ = false;  // acquired and not released yet
+    uint64_t bytes_copied_ = 0;
+    std::vector<uint8_t> metadata_;  // move and dirty rects; grows, never shrinks
+    DuplicationSource test_source_;
 
     HDC gdi_desktop_dc_ = nullptr;
     HDC gdi_memory_dc_ = nullptr;

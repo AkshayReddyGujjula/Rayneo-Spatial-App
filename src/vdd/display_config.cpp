@@ -1,4 +1,5 @@
 #include "vdd/display_config.h"
+#include "vdd/refresh_rate.h"
 #include "vdd/vdd_client.h"
 
 #ifndef NOMINMAX
@@ -140,25 +141,58 @@ int parse_vdd_driver_index(const std::wstring& device_id) {
     return uid - 0x100;
 }
 
-int choose_refresh_rate(const std::vector<int>& available, int preferred);
-
+// Rate for one virtual desktop, with the reason in the log.
 // Measured live 2026-11-19: right after a VDD removal Windows can be
 // re-applying its saved arrangement for the remaining monitors, and a VDD
 // briefly lists no modes. Poll instead of failing the reload, against one
 // deadline shared by the whole batch (2 s in total, not per display).
-int settled_refresh_rate(const std::wstring& device_name, int width, int height, int preferred,
-                         std::chrono::steady_clock::time_point deadline) {
+int settled_refresh_rate(const std::wstring& device_name, int width, int height, bool portrait,
+                         int preferred, std::chrono::steady_clock::time_point deadline) {
     for (int waited = 0;; waited += 100) {
-        const int refresh = choose_refresh_rate(refresh_rates(device_name, width, height), preferred);
+        const std::vector<int> offered = refresh_rates(device_name, width, height);
+        // Listed is not always accepted. Without this test a refused 144 Hz
+        // would fail the whole takeover where 60 Hz used to work.
+        const int refresh = choose_accepted_refresh_rate(offered, preferred, [&](int rate) {
+            DEVMODEW mode{};
+            mode.dmSize = sizeof(mode);
+            // The mode that will be staged: portrait is the rotated one.
+            mode.dmPelsWidth = static_cast<DWORD>(portrait ? height : width);
+            mode.dmPelsHeight = static_cast<DWORD>(portrait ? width : height);
+            mode.dmDisplayFrequency = static_cast<DWORD>(rate);
+            mode.dmDisplayOrientation = portrait ? DMDO_90 : DMDO_DEFAULT;
+            mode.dmFields =
+                DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_DISPLAYORIENTATION;
+            const LONG tested = ChangeDisplaySettingsExW(device_name.c_str(), &mode, nullptr,
+                                                         CDS_TEST, nullptr);
+            if (tested != DISP_CHANGE_SUCCESSFUL) {
+                std::printf("  %ls refresh: Windows refused %d Hz in the mode test (code %ld)\n",
+                            device_name.c_str(), rate, tested);
+            }
+            return tested == DISP_CHANGE_SUCCESSFUL;
+        });
         if (refresh != 0 || std::chrono::steady_clock::now() >= deadline) {
             if (refresh != 0 && waited > 0) {
                 std::printf("  %ls listed its modes again after %d ms\n", device_name.c_str(), waited);
+            }
+            if (refresh != 0) {
+                std::string rates;
+                for (const int rate : offered) {
+                    rates += (rates.empty() ? "" : "/") + std::to_string(rate);
+                }
+                const int nominal = nominal_refresh_rate(refresh);
+                std::printf("  %ls refresh: target %d Hz -> %d Hz (%s; offers %s)\n",
+                            device_name.c_str(), preferred, refresh,
+                            nominal == preferred  ? "exact"
+                            : nominal > preferred ? "target not available, next rate above"
+                                                  : "target not available, highest rate below",
+                            rates.c_str());
             }
             return refresh;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
 }
+
 int choose_refresh_rate(const std::vector<int>& available, int preferred) {
     if (available.empty()) {
         return 0;
@@ -1337,7 +1371,8 @@ bool commit_topology_snapshots(const std::vector<DisplayModeSnapshot>& snapshots
             }
         }
     }
-    return staged && commit_display_changes() == DISP_CHANGE_SUCCESSFUL;
+    // Always committed: a half staged batch must not stay pending.
+    return commit_display_changes() == DISP_CHANGE_SUCCESSFUL && staged;
 }
 
 }  // namespace
@@ -1428,6 +1463,213 @@ bool redetach_internal_display(const RedetachOps& ops, const RECT& pristine_lapt
     return true;
 }
 
+ArrangementResult hold_workspace_arrangement(const ArrangementRepairOps& ops, int attempts,
+                                             std::string& error) {
+    error.clear();
+    if (ops.holds()) {
+        return ArrangementResult::Held;
+    }
+    for (int attempt = 1; attempt <= attempts; ++attempt) {
+        std::printf("Windows replaced the workspace arrangement; setting it again "
+                    "(attempt %d of %d)\n",
+                    attempt, attempts);
+        if (attempt == attempts) {
+            ops.stop_rate_requests();
+        }
+        // The laptop panel goes last: it may be the primary display, and only
+        // the re-pin gives the desktop another one.
+        std::string detail;
+        const bool ok = ops.reattach(detail) && ops.reposition(detail) && ops.redetach(detail);
+        if (ops.holds()) {
+            error.clear();
+            return ArrangementResult::Repaired;
+        }
+        error = ok ? "Windows keeps replacing the workspace arrangement" : detail;
+        std::printf("  %s\n", error.c_str());
+    }
+    return ArrangementResult::Failed;
+}
+
+bool workspace_arrangement_holds(const std::vector<ConfiguredDisplay>& displays, int center_driver,
+                                 const std::wstring& panel_name) {
+    if (!panel_name.empty() && is_display_attached(panel_name)) {
+        return false;
+    }
+    return std::all_of(displays.begin(), displays.end(), [&](const ConfiguredDisplay& display) {
+        return is_display_attached(display.device_name) &&
+               display_layout_matches(display.device_name, display.x, display.y, display.width,
+                                      display.height, static_cast<DWORD>(display.orientation), true,
+                                      display.driver_index == center_driver);
+    });
+}
+
+namespace {
+
+// A Parsec adapter that is off but alive (it lists modes; the ghosts earlier
+// displays leave behind do not). `driver_index` is -1 when Windows dropped the
+// monitor's identity with the display.
+struct InactiveVirtualAdapter {
+    std::wstring name;
+    int driver_index = -1;
+};
+
+std::vector<InactiveVirtualAdapter> inactive_virtual_adapters() {
+    std::vector<InactiveVirtualAdapter> found;
+    DISPLAY_DEVICEW adapter{};
+    adapter.cb = sizeof(adapter);
+    for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &adapter, 0); ++i) {
+        InactiveVirtualAdapter entry;
+        entry.name = adapter.DeviceName;
+        const bool candidate = (adapter.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) == 0 &&
+                               contains_case_insensitive(adapter.DeviceString, L"parsec");
+        adapter = DISPLAY_DEVICEW{};
+        adapter.cb = sizeof(adapter);
+        if (!candidate || refresh_rates(entry.name, 1920, 1080).empty()) continue;
+        DISPLAY_DEVICEW monitor{};
+        monitor.cb = sizeof(monitor);
+        for (DWORD m = 0; EnumDisplayDevicesW(entry.name.c_str(), m, &monitor,
+                                              EDD_GET_DEVICE_INTERFACE_NAME); ++m) {
+            const std::wstring id = monitor.DeviceID;
+            if (contains_case_insensitive(id, L"PSCCDD0")) {
+                entry.driver_index = parse_vdd_driver_index(id);
+                break;
+            }
+            monitor = DISPLAY_DEVICEW{};
+            monitor.cb = sizeof(monitor);
+        }
+        found.push_back(std::move(entry));
+    }
+    return found;
+}
+
+std::set<int> missing_virtual_displays(const std::vector<int>& driver_indices) {
+    std::set<int> missing(driver_indices.begin(), driver_indices.end());
+    for (const VirtualDisplayInfo& display : enumerate_virtual_displays()) {
+        if (display.active) missing.erase(display.driver_index);
+    }
+    return missing;
+}
+
+}  // namespace
+
+bool virtual_display_missing(const std::vector<int>& driver_indices) {
+    return !missing_virtual_displays(driver_indices).empty();
+}
+
+bool is_primary_display(const std::wstring& device_name) { return adapter_is_primary(device_name); }
+
+bool reattach_virtual_displays(const std::vector<ConfiguredDisplay>& displays, std::string& error) {
+    std::vector<int> indices;
+    for (const ConfiguredDisplay& display : displays) indices.push_back(display.driver_index);
+    const std::set<int> missing = missing_virtual_displays(indices);
+    if (missing.empty()) return true;
+    std::vector<InactiveVirtualAdapter> off = inactive_virtual_adapters();
+    int slot_x = GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    std::vector<std::wstring> staged;
+    for (const ConfiguredDisplay& display : displays) {
+        if (!missing.contains(display.driver_index)) {
+            continue;
+        }
+        // By identity; without one, the adapter it was on, then any that is off.
+        auto match = std::find_if(off.begin(), off.end(), [&](const auto& entry) {
+            return entry.driver_index == display.driver_index;
+        });
+        if (match == off.end()) {
+            match = std::find_if(off.begin(), off.end(), [&](const auto& entry) {
+                return entry.driver_index < 0 && entry.name == display.device_name;
+            });
+        }
+        if (match == off.end()) {
+            match = std::find_if(off.begin(), off.end(),
+                                 [](const auto& entry) { return entry.driver_index < 0; });
+        }
+        if (match == off.end()) {
+            commit_display_changes();  // nothing may stay pending
+            error = "virtual display " + std::to_string(display.driver_index) +
+                    " has no adapter to attach";
+            return false;
+        }
+        const std::wstring name = match->name;
+        off.erase(match);
+        DEVMODEW mode{};
+        mode.dmSize = sizeof(mode);
+        mode.dmPelsWidth = static_cast<DWORD>(display.width);
+        mode.dmPelsHeight = static_cast<DWORD>(display.height);
+        mode.dmDisplayFrequency = static_cast<DWORD>(display.refresh_hz);
+        mode.dmDisplayOrientation = static_cast<DWORD>(display.orientation);
+        mode.dmPosition.x = slot_x;
+        mode.dmPosition.y = 0;
+        mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_POSITION |
+                        DM_DISPLAYORIENTATION;
+        const LONG result = ChangeDisplaySettingsExW(name.c_str(), &mode, nullptr,
+                                                     CDS_UPDATEREGISTRY | CDS_NORESET, nullptr);
+        if (result != DISP_CHANGE_SUCCESSFUL) {
+            commit_display_changes();  // nothing may stay pending
+            error = "Windows rejected re-attaching " + ascii_device_name(name) +
+                    " (code " + std::to_string(result) + ")";
+            return false;
+        }
+        slot_x += display.width;
+        staged.push_back(name);
+    }
+    const LONG committed = commit_display_changes();
+    for (const std::wstring& name : staged) {
+        if (committed != DISP_CHANGE_SUCCESSFUL || !wait_for_attach_state(name, true)) {
+            error = ascii_device_name(name) + " did not re-attach";
+            return false;
+        }
+        std::printf("  re-attached %ls\n", name.c_str());
+    }
+    return true;
+}
+
+namespace {
+
+// Attaches the virtual displays of `driver_indices` that exist but are off.
+int attach_inactive_virtual_displays(const std::vector<int>& driver_indices) {
+    std::vector<ConfiguredDisplay> off;
+    for (const int driver_index : missing_virtual_displays(driver_indices)) {
+        ConfiguredDisplay display;
+        display.driver_index = driver_index;
+        display.width = 1920;
+        display.height = 1080;
+        display.refresh_hz = 60;  // every driver version lists it; the takeover sets the real one
+        off.push_back(std::move(display));
+    }
+    if (off.empty()) return 0;
+    std::printf("Windows keeps %zu new virtual display(s) switched off; attaching\n", off.size());
+    std::string error;
+    if (!reattach_virtual_displays(off, error)) {
+        std::printf("  %s\n", error.c_str());
+        return 0;
+    }
+    return static_cast<int>(off.size());
+}
+
+}  // namespace
+
+bool wait_for_added_virtual_displays(const AddedDisplayWaitOps& ops, int timeout_ms,
+                                     std::string& error) {
+    if (ops.wait(timeout_ms / 2, error)) {
+        return true;
+    }
+    ops.attach_inactive();
+    return ops.wait(timeout_ms - timeout_ms / 2, error);
+}
+
+bool wait_for_added_virtual_displays(const std::vector<int>& driver_indices, int timeout_ms,
+                                     const char* phase, std::vector<VirtualDisplayInfo>& displays,
+                                     std::string& error) {
+    AddedDisplayWaitOps ops;
+    ops.wait = [&](int part_ms, std::string& detail) {
+        return wait_for_virtual_displays(driver_indices, part_ms, phase, displays, detail);
+    };
+    ops.attach_inactive = [&] { return attach_inactive_virtual_displays(driver_indices); };
+    const bool ready = wait_for_added_virtual_displays(ops, timeout_ms, error);
+    if (ready) error.clear();
+    return ready;
+}
+
 bool restore_display_topology(WorkspaceTopology& topo, VddClient& vdd, std::string& error);
 
 bool apply_workspace_topology(const std::vector<DisplayModeSnapshot>& snapshots,
@@ -1459,7 +1701,8 @@ bool apply_workspace_topology(const std::vector<DisplayModeSnapshot>& snapshots,
     // rebuilt from that same active set, never from a pre-wait enumeration
     // that may still point at registry ghosts.
     std::vector<VirtualDisplayInfo> enumerated;
-    if (!wait_for_virtual_displays(indices, kVirtualDisplayWaitMs, "startup", enumerated, error)) {
+    if (!wait_for_added_virtual_displays(indices, kVirtualDisplayWaitMs, "startup", enumerated,
+                                         error)) {
         return false;
     }
     const auto device_names = active_virtual_display_names(enumerated);
@@ -1487,8 +1730,8 @@ bool apply_workspace_topology(const std::vector<DisplayModeSnapshot>& snapshots,
             error = "a planned virtual display has no Windows display name";
             return false;
         }
-        const int refresh = settled_refresh_rate(name->second, width, height, preferred_hz,
-                                                 mode_deadline);
+        const int refresh = settled_refresh_rate(name->second, width, height, desktop.portrait,
+                                                 preferred_hz, mode_deadline);
         if (refresh == 0) {
             error = "the Parsec VDD does not expose the requested display mode on " + ascii_device_name(name->second);
             return false;
@@ -1800,8 +2043,8 @@ bool reposition_virtual_displays(const std::vector<PlannedDesktop>& planned,
         // A failed portrait toggle must roll the rotation back too.
         snapshot.mode.dmFields |= DM_DISPLAYORIENTATION;
         snapshot.primary = adapter_is_primary(name->second);
-        const int refresh = settled_refresh_rate(name->second, width, height, preferred_hz,
-                                                 mode_deadline);
+        const int refresh = settled_refresh_rate(name->second, width, height, desktop.portrait,
+                                                 preferred_hz, mode_deadline);
         if (refresh == 0) {
             error = "the Parsec VDD does not expose the requested display mode on " + ascii_device_name(name->second);
             return false;
@@ -1825,7 +2068,9 @@ bool reposition_virtual_displays(const std::vector<PlannedDesktop>& planned,
                             previous.dmPelsWidth != mode.dmPelsWidth ||
                             previous.dmPelsHeight != mode.dmPelsHeight ||
                             previous.dmDisplayOrientation != mode.dmDisplayOrientation ||
-                            previous.dmDisplayFrequency != mode.dmDisplayFrequency ||
+                            // 143 and 144 are the same mode read back: no commit.
+                            nominal_refresh_rate(static_cast<int>(previous.dmDisplayFrequency)) !=
+                                nominal_refresh_rate(refresh) ||
                             previous.dmPosition.x != mode.dmPosition.x ||
                             previous.dmPosition.y != mode.dmPosition.y;
         snapshots.push_back(std::move(snapshot));
@@ -2725,12 +2970,26 @@ BOOL CALLBACK find_autohide_notice(HWND hwnd, LPARAM param) {
     if (!IsWindowVisible(hwnd)) {
         return TRUE;
     }
+    // The class comes first: it is a cheap filter, and unlike GetWindowTextW it
+    // never sends a message. The sweep runs on the housekeeping thread, and
+    // reading the title of the engine's own render window would wait for the
+    // render thread, which waits for this one while the engine stops.
     wchar_t title[64]{};
     wchar_t window_class[64]{};
-    GetWindowTextW(hwnd, title, 64);
     GetClassNameW(hwnd, window_class, 64);
     if (std::wcscmp(window_class, L"#32770") != 0) {
-        return TRUE;  // cheap pre-filter before the process and text reads
+        return TRUE;
+    }
+    // A dialog of our own process (a driver or shell hook can open one on the
+    // render thread) would wait in the same way.
+    DWORD owner = 0;
+    GetWindowThreadProcessId(hwnd, &owner);
+    if (owner == GetCurrentProcessId()) {
+        return TRUE;
+    }
+    GetWindowTextW(hwnd, title, 64);
+    if (std::wcscmp(title, L"Taskbar") != 0) {
+        return TRUE;
     }
     NoticeTextScan scan;
     EnumChildWindows(hwnd, collect_child_text, reinterpret_cast<LPARAM>(&scan));

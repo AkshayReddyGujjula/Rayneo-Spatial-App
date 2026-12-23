@@ -72,6 +72,7 @@ enum UiId : int {
     kUiNightTint = 1331,
     kUiNightTintStrength = 1332,
     kUiCursorToCenter = 1333,
+    kUiSharpText = 1334,
     // Redesigned shell (sidebar pages, setup guide, in-app calibration).
     kUiNavBase = 1400,    // + AppPage: sidebar navigation
     kUiGoBase = 1410,     // + AppPage: in-page "go to" links
@@ -101,6 +102,9 @@ enum UiId : int {
     kUiMagTrackHardIron = 1484,  // earbud magnet compensation (--mag-track-hard-iron)
     kUiCalEarbuds = 1485,        // compass calibration "earbuds in" (--earbuds)
     kUiDisplayScaleBase = 1490,  // + index into kDisplayScaleChoices (Windows default/100..175%)
+    kUiRefreshHzBase = 1500,     // + index into kRefreshHzChoices (120/60 Hz)
+    kUiExactRefreshOn = 1504,    // register the driver's exact 120 Hz mode (elevated helper)
+    kUiExactRefreshOff = 1505,   // ... and its undo
 };
 
 inline bool ui_is_wizard(int id) {
@@ -215,6 +219,12 @@ inline const wchar_t* severity_text(Severity severity) {
     }
 }
 
+inline constexpr double kFileCheckIntervalS = 2.0;
+// Sensor and display-driver enumeration opens every HID device, the streaming
+// glasses included. Windows announces device changes (WM_DEVICECHANGE), so the
+// timed check only covers a missed announcement.
+inline constexpr double kDeviceCheckIntervalS = 30.0;
+
 struct AppState {
     Paths paths;
     AppConfig config;
@@ -244,6 +254,7 @@ struct AppState {
 
     double now_s = 0.0;
     double next_expensive_check_s = 0.0;
+    double next_device_check_s = 0.0;  // backstop; device changes check at once
     bool starting = false;
     // Taskbar auto-hide lifecycle: captured at engine start, re-applied
     // after every display recovery and engine exit. The engine restores it
@@ -308,6 +319,9 @@ struct AppState {
     // Magnetic heading lock as reported by the engine status file ("mag"),
     // refreshed by poll_engine(); Unknown while no fresh status exists.
     HeadingLockState heading_lock = HeadingLockState::Unknown;
+    // Exact 120 Hz mode of the virtual-display driver (Settings page); the
+    // registry half is refreshed with the expensive checks.
+    ExactRefreshState exact_refresh;
 
     void add_event(const std::wstring& text);
     void set_banner(const std::wstring& text, Severity severity);

@@ -1,5 +1,7 @@
 #include "app_shell/app_state.h"
 
+#include "app_shell/process_power.h"
+
 #include "app_shell/clock.h"
 #include "app_shell/diagnostics.h"
 #include "app_shell/session_logs.h"
@@ -113,6 +115,11 @@ bool start_engine(AppState& state, LaunchMode mode, std::wstring& error) {
     }
     if (state.engine.busy()) {
         error = L"the engine is already running";
+        return false;
+    }
+    if (state.exact_refresh.working) {
+        // The helper may be restarting the virtual-display driver right now.
+        error = L"the display driver is being set up; try again in a moment";
         return false;
     }
     if (state.engine.adopt_if_running()) {
@@ -258,6 +265,7 @@ void restore_taskbar_after_churn(AppState& state) {
 }
 
 bool recover_display_topology(AppState& state) {
+    const EcoPause full_speed;  // the laptop display is off until this is done
     const LONG result =
         SetDisplayConfig(0, nullptr, 0, nullptr, SDC_APPLY | SDC_TOPOLOGY_EXTEND);
     restore_taskbar_after_churn(state);
@@ -461,6 +469,9 @@ void push_comfort_setting(AppState& state, int ui_id) {
         sent = state.engine.send_command(
             kEngineMessageSetNightTint,
             static_cast<WPARAM>(comfort.night_tint ? comfort.night_tint_pct : 0), 0, error);
+    } else if (ui_id == kUiSharpText) {
+        sent = state.engine.send_command(kEngineMessageSetSharpText,
+                                         static_cast<WPARAM>(comfort.sharp_text ? 1 : 0), 0, error);
     }
     if (!sent) {
         state.add_event(L"view comfort not applied live (" + wide_from_utf8(error) +
@@ -605,14 +616,15 @@ void poll_engine(AppState& state) {
         }
     }
 
-    // While the engine runs steady, track the live taskbar state so a
-    // mid-session user change becomes the value handed back (never during
+    // While the engine runs steady, track the live taskbar state so that
+    // auto-hide switched on mid-session is handed back too (never during
     // Starting/Stopping churn, and never inside a sticky window, where the
     // re-assert below wins).
     if (state.engine.snapshot().state == EngineProcessState::Running &&
         state.taskbar_state_at_engine_start >= 0 &&
         state.now_s >= state.taskbar_restore_until_s) {
-        state.taskbar_state_at_engine_start = gt::query_taskbar_state();
+        state.taskbar_state_at_engine_start =
+            taskbar_state_to_restore(state.taskbar_state_at_engine_start, gt::query_taskbar_state());
     }
     // Sticky taskbar window armed by restore_taskbar_after_churn: re-assert
     // while Explorer settles (its tray recreation lags churn by seconds).
@@ -730,7 +742,8 @@ void run_expensive_diagnostics(AppState& state) {
     collect_layout_file(state.paths, state.diagnostics);
     collect_telemetry(state.paths, state.diagnostics);
     collect_engine_log(state.paths, state.diagnostics);
-    state.next_expensive_check_s = state.now_s + 2.0;
+    state.next_expensive_check_s = state.now_s + kFileCheckIntervalS;
+    state.next_device_check_s = state.now_s + kDeviceCheckIntervalS;
 }
 
 }  // namespace gt

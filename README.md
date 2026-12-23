@@ -102,7 +102,7 @@ controller runs it for you.
 
 | | |
 |---|---|
-| **Glasses** | RayNeo GT on USB, set to **Extend** (<kbd>Win</kbd>+<kbd>P</kbd> → Extend) so they appear as a separate display. 1920×1080 at 120 Hz gives the best feel. |
+| **Glasses** | RayNeo GT on USB, set to **Extend** (<kbd>Win</kbd>+<kbd>P</kbd> → Extend) so they appear as a separate display. They run at 1920×1080, 120 Hz while the engine runs. |
 | **OS** | Windows 10 (1809 or later) or Windows 11, x64 |
 | **Virtual monitors** | The signed Parsec VDD driver, installed by you (it is never bundled or installed by this project; see step 1 below). Without it, **Start preview** still renders labelled test screens. |
 | **The app** | A staged portable folder (`RayNeoSpatial\`). To make one yourself, see [Build from source](#build-from-source). |
@@ -156,7 +156,7 @@ Every setting has a `?` hover help.
 |---|---|
 | **Home** | Start workspace / Start preview, or Recenter / Reload layout / Stop while running; a **Readiness** checklist with a fix for each problem; startup steps; live head angles |
 | **Layout** | Presets, the arrangement editor, the screen list and the selected screen's settings |
-| **Comfort** | Reading stabilisation, screen dimming, night tint, cursor to centre |
+| **Comfort** | Reading stabilisation, sharper text, screen dimming, night tint, cursor to centre |
 | **Tracking** | Yaw/pitch tracking, preview without head tracking, **Turn prediction**, **Screen scaling**, the compass lock status, and both calibrations (**Calibrate now**, **Calibrate compass**, or **Open in console**) |
 | **Diagnostics** | Health checks, **Recover displays**, the engine log and logs folder |
 | **Settings** | Theme (Dark, Light, Match Windows), keep running in the notification area, **Run setup guide**, shortcuts, version and paths, Quit |
@@ -185,6 +185,11 @@ presets keep each screen's orientation. **Save and apply** to use it.
 Manual (a brightness slider per screen) or Focus (the screen you look at stays bright, the
 others fade). Night tint warms every screen, with a warmth slider. All apply live.
 
+Sharper text (off by default) draws the screens more sharply so small text keeps crisper edges
+instead of softening slightly between pixel positions. It takes a little more work from the graphics
+chip and can make edges look harsher or fine detail shimmer as you move, so try it while reading with
+the glasses on and keep whichever looks better.
+
 **Turn prediction** shows the world slightly ahead during fast head turns so it keeps up with
 you: Off, 20, 35 (default) or 50 ms. Raise it if screens trail a quick turn, lower it if they
 overshoot when you stop. It has no effect while you read, and applies at the next start.
@@ -195,6 +200,13 @@ Settings > Display > Scale value, not the resolution) on each virtual screen onl
 glasses or the laptop panel, and puts every screen back to its own previous scale when the
 workspace stops or a screen is removed. 175% is the most Windows allows on a 1080p screen; a
 higher engine value (`--display-scale`) is clamped and logged. It applies at the next start.
+
+**Refresh rate** (Settings page): 120 Hz (default) or 60 Hz to save battery. While the engine
+runs, the glasses are switched to that rate if they offer it, and get their own rate back when it
+stops. The virtual screens follow the glasses. The virtual-display driver has no 120 Hz mode of
+its own, so they run at 144 Hz until you press **Enable exact 120 Hz** on the same page (Windows
+asks for administrator permission once). Exact 120 Hz is better on 120 Hz glasses: every frame is
+shown once, and Windows draws about 17% fewer frames than at 144 Hz. It applies at the next start.
 
 Calibration needs the sensor to itself, so stop the engine before calibrating.
 

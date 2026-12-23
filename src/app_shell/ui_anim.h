@@ -71,7 +71,6 @@ inline constexpr float kTauProgress = 0.20f;
 struct AnimationDemand {
     bool window_paints = true;  // visible and not minimized
     bool starting = false;      // engine start in progress
-    bool toast = false;         // a toast is on screen
     bool animating = false;     // Animator::animating()
     bool wants_frames = false;  // Animator::wants_frames()
     bool transition = false;    // page transition running

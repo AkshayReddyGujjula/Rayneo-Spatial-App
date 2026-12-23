@@ -108,9 +108,12 @@ bool read_text_tail(const std::filesystem::path& path, uint64_t max_bytes, std::
     if (start > 0) {
         input.seekg(static_cast<std::streamoff>(start), std::ios::beg);
     }
-    std::ostringstream buffer;
-    buffer << input.rdbuf();
-    text = buffer.str();
+    text.clear();
+    text.reserve(static_cast<size_t>(size - start) + 1);
+    char chunk[8192];
+    while (input.read(chunk, sizeof(chunk)) || input.gcount() > 0) {
+        text.append(chunk, static_cast<size_t>(input.gcount()));
+    }
     return true;
 }
 
@@ -171,6 +174,11 @@ bool find_glasses_monitor_rect(RECT& rect) {
 }
 
 void collect_display_and_vdd(DiagnosticsReport& report) {
+    collect_displays(report);
+    collect_vdd_driver(report);
+}
+
+void collect_displays(DiagnosticsReport& report) {
     report.displays.clear();
     EnumDisplayMonitors(nullptr, nullptr, monitor_enum_proc,
                         reinterpret_cast<LPARAM>(&report.displays));
@@ -192,7 +200,9 @@ void collect_display_and_vdd(DiagnosticsReport& report) {
             report.glasses_detail = L"no RayNeo display; check Extend mode (Win+P)";
         }
     }
+}
 
+void collect_vdd_driver(DiagnosticsReport& report) {
     const VddDriverStatus status = VddClient::driver_status();
     report.vdd_status_text = wide_from_utf8(vdd_driver_status_text(status));
     report.vdd_ready = status == VddDriverStatus::Ready;
@@ -314,29 +324,7 @@ void collect_engine_log(const Paths& paths, DiagnosticsReport& report) {
         report.engine_log_tail = L"could not read the engine log: " + wide_from_utf8(error);
         return;
     }
-    std::vector<std::wstring> lines;
-    std::string current;
-    for (const char character : tail) {
-        if (character == '\n') {
-            lines.push_back(wide_from_utf8(current));
-            current.clear();
-        } else if (character != '\r') {
-            current.push_back(character);
-        }
-    }
-    if (!current.empty()) {
-        lines.push_back(wide_from_utf8(current));
-    }
-    const size_t keep = 8;
-    const size_t start = lines.size() > keep ? lines.size() - keep : 0;
-    std::wstring joined;
-    for (size_t index = start; index < lines.size(); ++index) {
-        if (!joined.empty()) {
-            joined += L"\n";
-        }
-        joined += lines[index];
-    }
-    report.engine_log_tail = joined;
+    report.engine_log_tail = wide_from_utf8(last_lines(tail, 8));
 }
 
 void shutdown_hid() {

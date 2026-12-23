@@ -824,6 +824,9 @@ void PoseEstimator::recenter() {
     set_reference(filter_.orientation());
     drift_correction_ = Quat{};
     have_prev_live_ = false;
+    if (mag_lock_active_) {
+        mag_lock_.note_recenter();
+    }
 }
 
 float PoseEstimator::drift_correction_degs() const {

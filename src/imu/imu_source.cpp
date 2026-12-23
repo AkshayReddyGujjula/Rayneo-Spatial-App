@@ -4,6 +4,8 @@
 
 #include "imu/gt_hid.h"
 #include "imu/gt_protocol.h"
+#include "imu/raw_log.h"
+#include "util/deadline_thread.h"
 #include "util/utf8_path.h"
 
 #include <hidapi.h>
@@ -23,6 +25,10 @@ void sleep_checked(const std::atomic<bool>& running, int milliseconds) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
 }
+
+// stdio's default 4 KB buffer meant about 11 file writes per second. 32 KB is
+// 0.7 s of samples, so a crash still loses less than a second of the log.
+constexpr size_t kRawLogBufferBytes = 32u << 10;
 
 }  // namespace
 
@@ -98,6 +104,7 @@ void ImuSource::run() {
         set_status("hidapi initialization failed");
         return;
     }
+    set_deadline_thread(true);
     bool raw_log_opened = false;
     // Session epoch of the published pose (see orientation(epoch)): each
     // connection's estimator starts from a fresh reference, and so does each
@@ -149,16 +156,19 @@ void ImuSource::run() {
 #else
             raw_log = std::fopen(raw_log_path_.c_str(), raw_log_opened ? "ab" : "wb");
 #endif
+            if (raw_log) {
+                std::setvbuf(raw_log, nullptr, _IOFBF, kRawLogBufferBytes);
+            }
             if (raw_log && !raw_log_opened) {
                 raw_log_opened = true;
-                std::fputs("host_us,tick_100us,ax,ay,az,gx,gy,gz,mx,my,mz,temp_c\n", raw_log);
+                std::fputs(kRawLogHeader, raw_log);
             }
         }
         const auto raw_log_epoch = SteadyClock::now();
 
         auto rate_window_start = SteadyClock::now();
         int rate_window_samples = 0;
-        std::string last_phase;
+        const char* last_phase = nullptr;
         auto last_imu_time = SteadyClock::now();
 
         while (running_.load()) {
@@ -196,24 +206,20 @@ void ImuSource::run() {
             // healthy 476 Hz stream misleadingly print as 0 Hz until tracking
             // opened, which hid calibration-gate failures in live tests.
             ++rate_window_samples;
-            const auto rate_now = SteadyClock::now();
             const double rate_elapsed =
-                std::chrono::duration<double>(rate_now - rate_window_start).count();
+                std::chrono::duration<double>(last_imu_time - rate_window_start).count();
             if (rate_elapsed >= 1.0) {
                 sample_rate_hz_.store(rate_window_samples / rate_elapsed,
                                       std::memory_order_relaxed);
-                rate_window_start = rate_now;
+                rate_window_start = last_imu_time;
                 rate_window_samples = 0;
             }
 
             if (raw_log) {
-                const auto host_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                                         SteadyClock::now() - raw_log_epoch)
-                                         .count();
-                std::fprintf(raw_log, "%lld,%u,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.2f,%.2f,%.2f,%.2f\n",
-                             static_cast<long long>(host_us), r.imu.tick_100us, r.imu.accel_mps2.x,
-                             r.imu.accel_mps2.y, r.imu.accel_mps2.z, r.imu.gyro_degs.x, r.imu.gyro_degs.y,
-                             r.imu.gyro_degs.z, r.imu.mag_ut.x, r.imu.mag_ut.y, r.imu.mag_ut.z, r.imu.temp_c);
+                const auto host_us =
+                    std::chrono::duration_cast<std::chrono::microseconds>(last_imu_time - raw_log_epoch).count();
+                char row[kRawLogRowMax];
+                std::fwrite(row, 1, format_raw_log_row(row, static_cast<long long>(host_us), r.imu), raw_log);
             }
             const bool ready = estimator.add_sample(r.imu);
             temp_c_.store(r.imu.temp_c, std::memory_order_relaxed);
@@ -229,6 +235,7 @@ void ImuSource::run() {
                 mag_integral_degs_.store(lock.integral_degs(), std::memory_order_relaxed);
                 mag_total_deg_.store(lock.total_correction_deg(), std::memory_order_relaxed);
                 mag_reacq_.store(lock.reacquisitions(), std::memory_order_relaxed);
+                mag_home_returns_.store(lock.home_returns(), std::memory_order_relaxed);
                 const Vec3 off = lock.hard_iron_tracker().offset_from_calibration_ut();
                 mag_hi_offset_ut_.store(std::sqrt(off.x * off.x + off.y * off.y + off.z * off.z),
                                         std::memory_order_relaxed);

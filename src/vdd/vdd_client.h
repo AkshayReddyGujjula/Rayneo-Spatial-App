@@ -27,6 +27,13 @@ std::vector<int> vdd_cleanup_order(const std::vector<int>& addition_order);
 bool retry_vdd_removal(int index, const std::function<bool(int, std::string&)>& remove,
                        const std::function<void(int)>& sleep_ms, std::string& error);
 
+// Disables and re-enables the Parsec VDD adapter so it re-reads its registry
+// settings. Needs an administrator, and the caller makes sure no virtual
+// display is active. The disable is not persistent: if the enable never runs,
+// the next Windows start brings the adapter back. False when Windows vetoed
+// it or the adapter did not come back within a few seconds.
+bool restart_vdd_adapter();
+
 class VddClient {
 public:
     VddClient() = default;

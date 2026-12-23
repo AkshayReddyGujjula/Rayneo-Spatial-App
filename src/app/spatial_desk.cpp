@@ -1,4 +1,6 @@
+#include "app/capture_schedule.h"
 #include "app/engine_protocol.h"
+#include "app/housekeeping.h"
 #include "app/view_comfort.h"
 #include "capture/desktop_duplication.h"
 #include "imu/imu_source.h"
@@ -6,16 +8,21 @@
 #include "imu/orientation_calibration.h"
 #include "layout/layout.h"
 #include "render/renderer.h"
+#include "render/screen_geometry.h"
+#include "render/screen_visibility.h"
 #include "vdd/display_config.h"
 #include "vdd/display_scale.h"
+#include "vdd/refresh_rate.h"
 #include "vdd/vdd_client.h"
 #include "vdd/workspace_reload.h"
+#include "util/deadline_thread.h"
 #include "util/utf8_path.h"
 
 #include <windows.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -24,12 +31,14 @@
 #include <condition_variable>
 #include <cwctype>
 #include <cstring>
+#include <limits>
 #include <fstream>
 #include <filesystem>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -45,13 +54,6 @@ struct MonitorEntry {
     std::wstring description;
     bool glasses = false;
     bool virtual_display = false;
-};
-
-// Per-screen capture throttle. Tiers index active_fps / mid_fps / idle_fps:
-// 0 = active (closest to the view), 1 = mid, 2 = idle.
-struct CaptureTierState {
-    int tier = 1;
-    double next_poll_time = 0.0;
 };
 
 constexpr int kFatalCaptureFailures = 120;
@@ -105,6 +107,7 @@ struct Options {
     std::string status_path;
     bool virtual_displays = true;
     int display_scale = 0;  // --display-scale: Windows scale % on the virtual displays; 0 = untouched
+    int refresh_hz = gt::kDefaultRefreshHz;  // --refresh-hz: target for the glasses and the desktops
 };
 
 enum HotkeyId : int {
@@ -137,6 +140,8 @@ struct AppState {
     bool capture_pitch_hold = false;
     gt::Quat held_yaw_twist{};
     gt::Quat held_pitch_twist{};
+    // Set by WM_DISPLAYCHANGE, consumed by the housekeeping thread.
+    std::atomic<bool> display_changed{false};
 };
 
 AppState* g_app = nullptr;
@@ -157,6 +162,10 @@ void set_stabilise_level(AppState& app, int level, const char* source) {
 // heartbeat, and keeps the last published report for the heartbeat to repeat.
 std::mutex g_status_write_mutex;
 StatusReport g_status_last;
+// Orders the synchronous writes against the render loop's background ones: a
+// queued report never overwrites a newer one (a final "stopped" above all).
+std::atomic<uint64_t> g_status_sequence{0};
+uint64_t g_status_written = 0;  // guarded by g_status_write_mutex
 
 void write_status_file(const StatusReport& report) {
     if (report.path.empty()) {
@@ -220,10 +229,26 @@ void write_status_file(const StatusReport& report) {
     }
 }
 
-void publish_status(const StatusReport& report) {
+void publish_status_as(const StatusReport& report, uint64_t sequence) {
     std::lock_guard<std::mutex> lock(g_status_write_mutex);
+    if (sequence < g_status_written) {
+        return;
+    }
+    g_status_written = sequence;
     g_status_last = report;
     write_status_file(report);
+}
+
+void publish_status(const StatusReport& report) {
+    publish_status_as(report, ++g_status_sequence);
+}
+
+// The render loop's variant: creating, writing and renaming a file can take
+// a large part of a 120 Hz frame, so the housekeeping thread does it.
+void publish_status_async(gt::Housekeeper& housekeeper, const StatusReport& report) {
+    housekeeper.post([report, sequence = ++g_status_sequence] {
+        publish_status_as(report, sequence);
+    });
 }
 
 // Keeps the status file fresh while the main thread is blocked in the startup
@@ -339,6 +364,11 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
                 g_app->quit = true;
             }
             return 0;
+        case WM_DISPLAYCHANGE:
+            if (g_app != nullptr) {
+                g_app->display_changed.store(true, std::memory_order_relaxed);
+            }
+            break;
         case WM_KEYDOWN:
             // No ESC quit or plain-R recenter here: both fired while typing
             // or escaping other apps. Quit is Ctrl+Alt+Q / Ctrl+Shift+\ only
@@ -450,6 +480,12 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
                 }
             }
             return 0;
+        case gt::kEngineMessageSetSharpText:
+            if (g_app != nullptr && wparam <= 1) {
+                g_app->comfort.sharp_text = wparam == 1;
+                std::printf("  sharper text %s\n", g_app->comfort.sharp_text ? "on" : "off");
+            }
+            return 0;
         case gt::kEngineMessageCursorToCenter:
             if (g_app != nullptr) {
                 g_app->cursor_to_center = true;
@@ -516,6 +552,7 @@ void print_usage() {
         "  --screen-brightness a,b,..  manual brightness %% per screen (10..100)\n"
         "  --focus-dim P   focus mode: brightness %% of screens you are not looking at\n"
         "  --night-tint P  warm night tint strength %% (0 = off)\n"
+        "  --sharp-text S  sharper filter for the screens on|off (default off)\n"
         "  --no-mag        disable the magnetometer heading lock even if calibrated\n"
         "  --mag-track-hard-iron  (experimental) follow head-worn magnets such as earbuds\n"
         "                  going in or out, instead of letting them rotate the workspace\n"
@@ -529,6 +566,8 @@ void print_usage() {
         "  --display-scale P  Windows display scale %% on the virtual displays while the\n"
         "                workspace runs (100,125,150,175,...; clamped to the display's\n"
         "                maximum); each display's own scale is restored on exit (0 = untouched)\n"
+        "  --refresh-hz N  target refresh rate of the glasses and the virtual displays\n"
+        "                (30..240, default 120); the glasses' own rate is restored on exit\n"
         "  --status FILE  write a key=value engine status file for the controller\n"
         "  workspace mode detaches the laptop panel until exit (its windows move to\n"
         "                the center desktop); Ctrl+Shift+\\ exits the engine\n"
@@ -594,6 +633,12 @@ bool parse_args(int argc, char** argv, Options& opt, bool& show_help) {
                 return false;
             }
             opt.display_scale = static_cast<int>(value);
+        } else if (std::strcmp(a, gt::kEngineArgRefreshHz) == 0 && i + 1 < argc) {
+            if (!gt::parse_engine_refresh_hz(argv[++i], opt.refresh_hz)) {
+                std::printf("invalid --refresh-hz '%s': use a whole number from %d to %d\n", argv[i],
+                            gt::kEngineRefreshHzMin, gt::kEngineRefreshHzMax);
+                return false;
+            }
         } else if (std::strcmp(a, "--help") == 0 || std::strcmp(a, "-h") == 0) {
             print_usage();
             show_help = true;
@@ -787,6 +832,16 @@ bool bind_desktop_captures(
             std::printf("  screen '%s': DXGI unavailable, using CPU GDI capture fallback\n",
                         layout.screens[screen_index].id.c_str());
         }
+        // Diagnostic for a screen that shows stale patches: start the
+        // controller (or the engine) with RAYNEO_FULL_CAPTURE_COPIES=1 set and
+        // every frame is copied whole instead of only its changed areas.
+        wchar_t full_copies[4]{};
+        if (GetEnvironmentVariableW(L"RAYNEO_FULL_CAPTURE_COPIES", full_copies, 4) == 1 &&
+            full_copies[0] == L'1') {
+            std::printf("  screen '%s': full capture copies (RAYNEO_FULL_CAPTURE_COPIES)\n",
+                        layout.screens[screen_index].id.c_str());
+            duplicator->set_full_copies(true);
+        }
         candidate[screen_index].duplicator = std::move(duplicator);
     }
     if (update_layout && !renderer.set_layout(layout, error, sources)) return false;
@@ -804,11 +859,15 @@ bool bind_desktop_captures(
 // by its monitor id; when the id is known but no longer enumerates, the
 // window stays put rather than follow a stale name onto another display
 // (possibly a captured virtual one: invariant 8).
-void fit_window_to_display(HWND hwnd, const std::wstring& monitor_id) {
+//
+// Live GDI name and rectangle of the display with this monitor id. False when
+// it is not part of the desktop now (unplugged, or known to Windows but
+// disconnected). Reads only (safe on any thread).
+bool find_display_by_id(const std::wstring& monitor_id, std::wstring& device_name, RECT& rect) {
     if (monitor_id.empty()) {
-        return;  // no verified identity: never trust a possibly renumbered name
+        return false;
     }
-    std::wstring device_name;
+    device_name.clear();
     for (const auto& [name, id] : gt::live_device_identities()) {
         if (id == monitor_id) {
             device_name = name;
@@ -816,7 +875,7 @@ void fit_window_to_display(HWND hwnd, const std::wstring& monitor_id) {
         }
     }
     if (device_name.empty()) {
-        return;
+        return false;
     }
     struct Search {
         const std::wstring* name;
@@ -838,19 +897,50 @@ void fit_window_to_display(HWND hwnd, const std::wstring& monitor_id) {
             return TRUE;
         },
         reinterpret_cast<LPARAM>(&search));
+    rect = search.rect;
+    return search.found;
+}
+
+// Reads only (safe on any thread): true, with the display's rectangle, when
+// the window is not exactly on its display. `attached` (optional) tells whether
+// that display is there at all.
+bool window_off_display(HWND hwnd, const std::wstring& monitor_id, RECT& target,
+                        bool* attached = nullptr) {
+    if (attached != nullptr) {
+        *attached = true;
+    }
+    if (monitor_id.empty()) {
+        return false;  // no verified identity: never trust a possibly renumbered name
+    }
+    std::wstring device_name;
+    RECT rect{};
+    if (!find_display_by_id(monitor_id, device_name, rect)) {
+        // Gone, or still listed by Windows but not part of the desktop.
+        if (attached != nullptr) {
+            *attached = false;
+        }
+        return false;
+    }
     RECT current{};
-    if (!search.found || !GetWindowRect(hwnd, &current) || EqualRect(&current, &search.rect)) {
+    if (!GetWindowRect(hwnd, &current) || EqualRect(&current, &rect)) {
+        return false;
+    }
+    target = rect;
+    return true;
+}
+
+void fit_window_to_display(HWND hwnd, const std::wstring& monitor_id) {
+    RECT target{};
+    if (!window_off_display(hwnd, monitor_id, target)) {
         return;
     }
-    if (!SetWindowPos(hwnd, HWND_TOPMOST, search.rect.left, search.rect.top,
-                      search.rect.right - search.rect.left,
-                      search.rect.bottom - search.rect.top, SWP_NOACTIVATE)) {
+    if (!SetWindowPos(hwnd, HWND_TOPMOST, target.left, target.top, target.right - target.left,
+                      target.bottom - target.top, SWP_NOACTIVATE)) {
         std::printf("  warning: could not move the render window to (%ld,%ld) (error %lu)\n",
-                    search.rect.left, search.rect.top, GetLastError());
+                    target.left, target.top, GetLastError());
         return;
     }
-    std::printf("  render window follows its display to (%ld,%ld)\n", search.rect.left,
-                search.rect.top);
+    std::printf("  render window follows its display to (%ld,%ld)\n", target.left, target.top);
 }
 
 // Ctrl+Alt+F / the controller's "Cursor to centre": the middle screen is the
@@ -1047,6 +1137,12 @@ int wmain(int argc, wchar_t** argv) {
         }
         display_scale.apply(targets);
     };
+    // Declared before the topology guard, so on every early return the glasses
+    // get their own rate back after the topology restore's last commit.
+    gt::GlassesRateSession glasses_rate(gt::win32_glasses_rate_ops());
+    // The one target every virtual-display mode set of this session uses.
+    // Settled once the render display is known, below.
+    int session_hz = opt.refresh_hz;
     TopologyGuard topology_guard;
     topology_guard.scale = &display_scale;
     gt::WorkspaceTopology workspace_topo;
@@ -1146,6 +1242,11 @@ int wmain(int argc, wchar_t** argv) {
                 return 1;
             }
         }
+        if (started && !opt.monitor_explicit) {
+            // Read-only: the glasses are switched after the takeover, but the
+            // desktops are created at the rate the pair will end up with.
+            session_hz = gt::session_refresh_target(opt.refresh_hz, glasses_rate.plan(opt.refresh_hz));
+        }
         if (started && !gt::wait_for_no_virtual_displays(10000)) {
             std::printf("warning: stale virtual displays are still attached; continuing\n");
         }
@@ -1157,8 +1258,8 @@ int wmain(int argc, wchar_t** argv) {
         }
         if (started) {
             started = gt::apply_workspace_topology(
-                pristine, plan.desktops, plan.center_driver, 1920, 1080, 120, internal_display,
-                seed, vdd, workspace_topo, virtual_displays, vdd_error);
+                pristine, plan.desktops, plan.center_driver, 1920, 1080, session_hz,
+                internal_display, seed, vdd, workspace_topo, virtual_displays, vdd_error);
         }
         if (!started) {
             std::printf("virtual display startup failed: %s\n", vdd_error.c_str());
@@ -1182,6 +1283,11 @@ int wmain(int argc, wchar_t** argv) {
         const int repaired_takeover = workspace_topo.windows_repaired;
         topology_guard.arm(std::move(workspace_topo));
         g_topology_takeover = true;
+        // The takeover is complete and its restore is armed. A mode set can
+        // blink the glasses' link, and the monitor scan below waits for them.
+        if (!opt.monitor_explicit) {
+            glasses_rate.apply(opt.refresh_hz);
+        }
         // The takeover has created and positioned the virtual displays (its
         // window migration already ran inside apply_workspace_topology).
         apply_display_scale();
@@ -1330,12 +1436,13 @@ int wmain(int argc, wchar_t** argv) {
         }
         return 1;
     }
-    const MonitorEntry& target = monitors[selected];
-    const std::wstring render_device = target.name;
-    // Stable identity of the render target (GDI names renumber, bug 15).
+    MonitorEntry target = monitors[selected];
+    // Stable identity of the render target, taken before any further mode
+    // change: GDI names renumber (bug 15), and a renumbered one can belong to
+    // a virtual display.
     std::wstring render_monitor_id;
     for (const auto& [name, id] : gt::live_device_identities()) {
-        if (_wcsicmp(name.c_str(), render_device.c_str()) == 0) {
+        if (_wcsicmp(name.c_str(), target.name.c_str()) == 0) {
             render_monitor_id = id;
             break;
         }
@@ -1344,6 +1451,169 @@ int wmain(int argc, wchar_t** argv) {
         std::printf("warning: the render display has no monitor id; the render window will not "
                     "follow it if Windows moves it\n");
     }
+    // Name and rectangle again after something that can change them. Keeps the
+    // old ones while the display is away.
+    const auto refresh_target = [&] {
+        std::wstring name;
+        RECT rect{};
+        if (find_display_by_id(render_monitor_id, name, rect)) {
+            target.name = name;
+            target.rect = rect;
+        }
+    };
+    // The switch can blink the link: the window needs a display to open on.
+    const auto wait_for_target = [&] {
+        for (int waited = 0; waited < 50 && !render_monitor_id.empty(); ++waited) {
+            std::wstring name;
+            RECT rect{};
+            if (find_display_by_id(render_monitor_id, name, rect)) break;
+            Sleep(100);
+        }
+        refresh_target();
+    };
+    if (target.glasses && !opt.monitor_explicit) {
+        if (!glasses_rate.attempted()) {
+            // Preview mode, or glasses that only came back during the wait.
+            glasses_rate.apply(opt.refresh_hz);
+        } else {
+            // They dropped out during the switch and came back at Windows'
+            // stored rate: ask again before the rate decides the desktops'.
+            glasses_rate.reassert();
+        }
+        wait_for_target();
+    }
+    // The laptop panel the takeover detached: its live GDI name (empty when it
+    // no longer enumerates; its old name may then belong to another panel, bug
+    // 15) and its home rectangle.
+    const auto find_detached_panel = [&](std::wstring& panel_name, RECT& home) {
+        if (!topology_guard.armed || topology_guard.topo.detached_device.empty()) {
+            return false;
+        }
+        for (const auto& entry : topology_guard.topo.snapshots) {
+            if (entry.device_name != topology_guard.topo.detached_device) continue;
+            home.left = entry.mode.dmPosition.x;
+            home.top = entry.mode.dmPosition.y;
+            home.right = home.left + static_cast<LONG>(entry.mode.dmPelsWidth);
+            home.bottom = home.top + static_cast<LONG>(entry.mode.dmPelsHeight);
+            panel_name = entry.monitor_id.empty() ? entry.device_name : std::wstring{};
+            for (const auto& [name, id] : gt::live_device_identities()) {
+                if (!entry.monitor_id.empty() && id == entry.monitor_id) {
+                    panel_name = name;
+                    break;
+                }
+            }
+            return true;
+        }
+        return false;
+    };
+    // Puts dropped virtual desktops back and re-pins all of them, the centre as
+    // the primary. A panel that Windows brought back moves aside.
+    const auto repin_desktops = [&](std::string& detail) {
+        std::vector<gt::VirtualDisplayInfo> live;
+        gt::WorkspacePlan plan;
+        std::vector<gt::ConfiguredDisplay> pinned;
+        if (!gt::wait_for_virtual_displays(vdd.display_indices(), 2000, "re-pin", live, detail) ||
+            !gt::plan_workspace_for_layout(layout, vdd.display_indices(), plan, detail) ||
+            !gt::reposition_virtual_displays(plan.desktops, gt::active_virtual_display_names(live),
+                                             plan.center_driver, 1920, 1080, session_hz, pinned,
+                                             detail)) {
+            return false;
+        }
+        virtual_displays = std::move(pinned);
+        return true;
+    };
+    if (opt.virtual_displays) {
+        int center_driver = -1;
+        for (const auto& display : virtual_displays) {
+            if (display.x == 0 && display.y == 0) center_driver = display.driver_index;
+        }
+        gt::ArrangementRepairOps repair;
+        repair.holds = [&] {
+            int steady = 0;
+            for (int waited = 0; waited < 10 && steady < 3; ++waited) {
+                if (waited > 0) Sleep(100);
+                std::wstring panel;  // every time: it can come back under another name
+                RECT home{};
+                find_detached_panel(panel, home);
+                steady = gt::workspace_arrangement_holds(virtual_displays, center_driver, panel)
+                             ? steady + 1
+                             : 0;
+            }
+            return steady == 3;
+        };
+        repair.reattach = [&](std::string& detail) {
+            return gt::reattach_virtual_displays(virtual_displays, detail);
+        };
+        repair.reposition = repin_desktops;
+        repair.redetach = [&](std::string& detail) {
+            std::wstring panel;
+            RECT home{};
+            if (find_detached_panel(panel, home)) {
+                gt::redetach_internal_display(panel, home, gt::center_desktop_rect(virtual_displays),
+                                              topology_guard.topo.migrated_windows, detail);
+            }
+            glasses_rate.reassert();
+            return detail.empty();
+        };
+        repair.stop_rate_requests = [&] { glasses_rate.accept_current(); };
+        std::string repair_error;
+        const auto held = gt::hold_workspace_arrangement(repair, 3, repair_error);
+        if (held == gt::ArrangementResult::Failed) {
+            std::printf("display landscape at failure:\n%s", gt::describe_display_landscape().c_str());
+            g_status.state = gt::kStatusFailed;
+            g_status.error = gt::engine_status_sanitize(
+                "the workspace displays did not stay in place: " + repair_error);
+            publish_status(g_status);
+            return 1;
+        }
+        if (held == gt::ArrangementResult::Repaired) {
+            std::printf("the workspace arrangement is back in place\n");
+            wait_for_target();
+        }
+    }
+    const int render_hz = gt::current_refresh_rate(target.name);
+    const int planned_hz = session_hz;
+    session_hz = gt::session_refresh_target(opt.refresh_hz, render_hz);
+    // Every later mode set of the virtual displays goes through here: the same
+    // target, and the glasses' rate set again if the commit dropped it.
+    const auto reposition_desktops = [&](const gt::WorkspacePlan& plan,
+                                         const std::map<int, std::wstring>& names,
+                                         std::vector<gt::ConfiguredDisplay>& displays,
+                                         std::string& detail) {
+        const bool ok = gt::reposition_virtual_displays(plan.desktops, names, plan.center_driver,
+                                                        1920, 1080, session_hz, displays, detail);
+        glasses_rate.reassert();
+        return ok;
+    };
+    if (opt.virtual_displays && session_hz != planned_hz) {
+        // The glasses ended up at another rate than planned: desktops faster
+        // than the glasses only cost power.
+        std::printf("refresh: the render display runs at %d Hz, not the planned %d; "
+                    "setting the virtual displays to match\n",
+                    render_hz, planned_hz);
+        glasses_rate.accept_current();  // decided: the re-pin must not switch them again
+        // Live names: a glasses link that dropped out meanwhile renumbers them.
+        std::map<int, std::wstring> names;
+        std::vector<gt::VirtualDisplayInfo> live_vdds;
+        gt::WorkspacePlan plan;
+        std::vector<gt::ConfiguredDisplay> matched;
+        std::string rate_error;
+        const bool ready = gt::wait_for_virtual_displays(vdd.display_indices(), 2000,
+                                                         "refresh match", live_vdds, rate_error);
+        for (const gt::VirtualDisplayInfo& display : live_vdds) {
+            if (display.active) names[display.driver_index] = display.device_name;
+        }
+        if (ready &&
+            gt::plan_workspace_for_layout(layout, vdd.display_indices(), plan, rate_error) &&
+            reposition_desktops(plan, names, matched, rate_error)) {
+            virtual_displays = std::move(matched);
+        } else {
+            std::printf("warning: the virtual displays keep their rate: %s\n", rate_error.c_str());
+        }
+        refresh_target();  // the commit can rename or move the glasses
+    }
+    std::printf("refresh: target %d Hz, render display %d Hz, virtual displays target %d Hz\n",
+                opt.refresh_hz, render_hz, session_hz);
     const int width = target.rect.right - target.rect.left;
     const int height = target.rect.bottom - target.rect.top;
     std::printf("rendering on [%d] %dx%d\n", selected, width, height);
@@ -1429,7 +1699,7 @@ int wmain(int argc, wchar_t** argv) {
         DestroyWindow(hwnd);
         return 1;
     }
-    std::vector<CaptureTierState> capture_states(captures.size());
+    std::vector<gt::CaptureTier> capture_states(captures.size());
 
     gt::ImuSource imu;
     AppState state;
@@ -1479,32 +1749,44 @@ int wmain(int argc, wchar_t** argv) {
     double next_stat = 1.0;
     const gt::CameraSigns signs;
 
-    std::ofstream diagnostics;
-    if (!opt.log_path.empty()) {
-        const std::filesystem::path log_file = gt::path_from_utf8(opt.log_path);
-        const bool write_header = !std::filesystem::exists(log_file);
-        diagnostics.open(log_file, std::ios::out | std::ios::app);
-        if (diagnostics.is_open() && write_header) {
-            diagnostics << "elapsed_s,tick_100us,gx_raw,gy_raw,gz_raw,bias_x,bias_y,bias_z,"
-                           "view_yaw_deg,view_pitch_deg,view_roll_deg,still,"
-                           "rest,adapt_state,corrected_rate_degs,stillness_degs,"
-                           "accel_dev_mps2,escape_rollbacks\n";
-        }
-    }
-    int log_rows = 0;
     std::error_code layout_time_error;
     auto layout_write_time =
         std::filesystem::last_write_time(gt::path_from_utf8(opt.layout_path), layout_time_error);
     double next_layout_check = 0.5;
+    // What the housekeeping thread watches while the render loop draws. It only
+    // reads and raises `attention`; every change (moving the window, reloading
+    // the layout) still happens on this thread, which re-checks for itself.
+    constexpr long long kNoLayoutTime = (std::numeric_limits<long long>::min)();
+    struct {
+        std::atomic<bool> attention{false};
+        std::atomic<long long> layout_time{0};  // the write time already handled
+        std::atomic<double> notices_until{0.0};
+        std::atomic<double> fast_until{30.0};
+        std::atomic<bool> glasses_returned{false};  // were unplugged, are back
+    } watch;
+    watch.layout_time = layout_time_error
+                            ? kNoLayoutTime
+                            : static_cast<long long>(layout_write_time.time_since_epoch().count());
+    // Declared after everything its thread reads: destroyed (and joined) first.
+    gt::Housekeeper housekeeper;
+    if (!opt.log_path.empty()) {
+        housekeeper.open_log(gt::path_from_utf8(opt.log_path),
+                             "elapsed_s,tick_100us,gx_raw,gy_raw,gz_raw,bias_x,bias_y,bias_z,"
+                             "view_yaw_deg,view_pitch_deg,view_roll_deg,still,"
+                             "rest,adapt_state,corrected_rate_degs,stillness_degs,"
+                             "accel_dev_mps2,escape_rollbacks\n");
+    }
     // Windows re-attaches the detached laptop panel whenever a reload adds or
     // removes a virtual display (measured live 2026-11-18: it lands right of
     // the workspace and shoves the glasses further right), sometimes a moment
     // after the reload returns. For a while after any screen-count change the
     // layout tick detaches it again, exactly as the takeover did.
-    double redetach_watch_until = -1.0;
+    // The glasses' rate change at startup is no change of the monitor set, but
+    // a link that dropped out meanwhile is: watch once after it as well.
+    double redetach_watch_until = glasses_rate.changed() ? 15.0 : -1.0;
     // Explorer's auto-hide notice follows a display change by up to a few
     // seconds; the takeover and every reload open a 20 s sweep window.
-    double notice_sweep_until = 20.0;
+    watch.notices_until = 20.0;
     // A transient failure (the returning panel's mode not readable yet) gets
     // retried on later ticks; a detach that keeps failing stops after three.
     int redetach_failures = 0;
@@ -1516,117 +1798,104 @@ int wmain(int argc, wchar_t** argv) {
     // Returns a fatal error only when the capture rebind failed: the bindings
     // may then hold released duplicators, so the engine must leave through the
     // normal display restore before the next capture poll.
+    //
+    // Puts dropped virtual desktops back, re-pins all of them and rebinds the
+    // captures whose output changed. False with `detail` set: try again later.
+    const auto repin_and_rebind = [&](const char* phase, std::string& detail, std::string& fatal) {
+        gt::WorkspacePlan replan;
+        std::vector<gt::VirtualDisplayInfo> live;
+        std::vector<gt::ConfiguredDisplay> pinned;
+        // Names come fresh from the driver index: GDI names renumber across
+        // churn (bug 15).
+        if (!gt::reattach_virtual_displays(virtual_displays, detail) ||
+            !gt::wait_for_virtual_displays(vdd.display_indices(), 2000, phase, live, detail) ||
+            !gt::plan_workspace_for_layout(layout, vdd.display_indices(), replan, detail) ||
+            !reposition_desktops(replan, gt::active_virtual_display_names(live), pinned, detail)) {
+            return false;
+        }
+        if (pinned != virtual_displays) {
+            // Same reuse rule as a reload: unchanged outputs keep their capture.
+            if (!bind_desktop_captures(renderer, layout, pinned, captures, detail)) {
+                fatal = "capture rebind after the laptop re-detach failed: " + detail;
+                return false;
+            }
+            virtual_displays = std::move(pinned);
+            capture_states.assign(captures.size(), gt::CaptureTier{});
+        }
+        fit_window_to_display(hwnd, render_monitor_id);
+        return true;
+    };
     const auto reassert_laptop_detach = [&]() -> std::string {
-        if (!topology_guard.armed || topology_guard.topo.detached_device.empty()) {
+        if (!topology_guard.armed) {
             return {};
         }
-        const auto pristine_panel = std::find_if(
-            topology_guard.topo.snapshots.begin(), topology_guard.topo.snapshots.end(),
-            [&](const auto& entry) {
-                return entry.device_name == topology_guard.topo.detached_device;
-            });
-        if (pristine_panel == topology_guard.topo.snapshots.end()) {
-            return {};
-        }
+        const auto elapsed_now = [&] {
+            return std::chrono::duration<double>(SteadyClock::now() - start).count();
+        };
+        // Blocking waits are spaced out so frames keep rendering between
+        // retries: a last retry still lands inside the watch, but never sooner
+        // than 0.5 s.
+        const auto retry_later = [&](const std::string& why) {
+            std::printf("warning: could not put the virtual desktops back yet; retrying: %s\n",
+                        why.c_str());
+            const double now_s = elapsed_now();
+            next_repin_try =
+                std::max(now_s + 0.5, std::min(now_s + 3.0, redetach_watch_until - 0.75));
+        };
+        std::string detail;
+        std::string fatal;
+        std::wstring panel_name;
         RECT pristine_rect{};
-        pristine_rect.left = pristine_panel->mode.dmPosition.x;
-        pristine_rect.top = pristine_panel->mode.dmPosition.y;
-        pristine_rect.right =
-            pristine_rect.left + static_cast<LONG>(pristine_panel->mode.dmPelsWidth);
-        pristine_rect.bottom =
-            pristine_rect.top + static_cast<LONG>(pristine_panel->mode.dmPelsHeight);
-        // The centre desktop's own extent (1080 x 1920 when it is portrait).
-        const RECT center_rect = gt::center_desktop_rect(virtual_displays);
-        // The panel the takeover detached, by stable monitor id (bug 15). With
-        // a known id that no longer enumerates, nothing is touched: its old
-        // GDI name may now belong to another panel.
-        std::wstring panel_name = pristine_panel->device_name;
-        if (!pristine_panel->monitor_id.empty()) {
+        find_detached_panel(panel_name, pristine_rect);
+        // When Windows also dropped a virtual desktop, or made the panel the
+        // primary, the desktops go first: a primary display cannot be detached
+        // and its windows would be moved onto itself.
+        if (gt::virtual_display_missing(vdd.display_indices()) ||
+            (!panel_name.empty() && gt::is_primary_display(panel_name))) {
+            if (elapsed_now() < next_repin_try) {
+                return {};
+            }
+            std::printf("Windows replaced the workspace arrangement; setting it again\n");
+            if (!repin_and_rebind("re-pin", detail, fatal)) {
+                if (fatal.empty()) retry_later(detail);
+                return fatal;
+            }
+            repin_pending = false;
             panel_name.clear();
-            for (const auto& [name, id] : gt::live_device_identities()) {
-                if (id == pristine_panel->monitor_id) {
-                    panel_name = name;
-                    break;
+            find_detached_panel(panel_name, pristine_rect);
+        }
+        if (!panel_name.empty()) {
+            // The centre desktop's own extent (1080 x 1920 when it is portrait).
+            const RECT center_rect = gt::center_desktop_rect(virtual_displays);
+            const size_t known_windows = topology_guard.topo.migrated_windows.size();
+            std::string redetach_error;
+            if (gt::redetach_internal_display(panel_name, pristine_rect, center_rect,
+                                              topology_guard.topo.migrated_windows,
+                                              redetach_error)) {
+                std::printf("Windows re-attached the laptop display; detached it again "
+                            "(%zu more windows recorded for the restore)\n",
+                            topology_guard.topo.migrated_windows.size() - known_windows);
+                repin_pending = true;
+            } else if (!redetach_error.empty()) {
+                ++redetach_failures;
+                std::printf("warning: could not detach the re-attached laptop display "
+                            "(attempt %d of 3): %s\n",
+                            redetach_failures, redetach_error.c_str());
+                if (redetach_failures >= 3) {
+                    redetach_watch_until = -1.0;  // leave it attached; the restore still works
                 }
             }
         }
-        const size_t known_windows = topology_guard.topo.migrated_windows.size();
-        std::string redetach_error;
-        if (gt::redetach_internal_display(panel_name, pristine_rect, center_rect,
-                                          topology_guard.topo.migrated_windows,
-                                          redetach_error)) {
-            std::printf("Windows re-attached the laptop display; detached it again "
-                        "(%zu more windows recorded for the restore)\n",
-                        topology_guard.topo.migrated_windows.size() - known_windows);
-            repin_pending = true;
-        } else if (!redetach_error.empty()) {
-            ++redetach_failures;
-            std::printf("warning: could not detach the re-attached laptop display "
-                        "(attempt %d of 3): %s\n",
-                        redetach_failures, redetach_error.c_str());
-            if (redetach_failures >= 3) {
-                redetach_watch_until = -1.0;  // leave it attached; the restore still works
-            }
-        }
-        const double now_s = std::chrono::duration<double>(SteadyClock::now() - start).count();
-        if (!repin_pending || now_s < next_repin_try) {
+        if (!repin_pending || elapsed_now() < next_repin_try) {
             return {};
         }
-        // The detach can make Windows compact the arrangement: re-pin the
-        // virtual desktops (a no-op when nothing moved). Names come fresh from
-        // the driver index: the detach is churn, and GDI names renumber
-        // across churn (bug 15).
-        gt::WorkspacePlan replan;
-        std::string pin_error;
-        std::vector<gt::VirtualDisplayInfo> live_vdds;
-        if (!gt::wait_for_virtual_displays(vdd.display_indices(), 2000, "re-detach", live_vdds,
-                                           pin_error)) {
-            std::printf("warning: virtual desktops not ready after the re-detach; retrying: %s\n",
-                        pin_error.c_str());
-            // repin_pending stays set; space the blocking waits out so frames
-            // keep rendering between retries.
-            // Capped so a last retry still lands inside the watch, but never
-            // sooner than 0.5 s (no back-to-back blocking waits).
-            const double retry_now =
-                std::chrono::duration<double>(SteadyClock::now() - start).count();
-            next_repin_try = std::max(retry_now + 0.5,
-                                      std::min(retry_now + 3.0, redetach_watch_until - 0.75));
-            return {};
+        // The detach can make Windows compact the arrangement or recall a
+        // saved one: re-pin the desktops (a no-op when nothing moved).
+        repin_pending = !repin_and_rebind("re-detach", detail, fatal);
+        if (repin_pending && fatal.empty()) {
+            retry_later(detail);
         }
-        repin_pending = false;
-        bool pinned_ok =
-            gt::plan_workspace_for_layout(layout, vdd.display_indices(), replan, pin_error);
-        std::vector<gt::ConfiguredDisplay> pinned;
-        if (pinned_ok) {
-            std::map<int, std::wstring> names;
-            for (const auto& display : live_vdds) {
-                if (display.active) names[display.driver_index] = display.device_name;
-            }
-            pinned_ok = gt::reposition_virtual_displays(replan.desktops, names,
-                                                        replan.center_driver, 1920, 1080, 120,
-                                                        pinned, pin_error);
-        }
-        if (!pinned_ok) {
-            std::printf("warning: could not re-pin the virtual desktops after the re-detach; "
-                        "retrying: %s\n",
-                        pin_error.c_str());
-            // Windows can recall a saved arrangement after the detach: keep
-            // the re-pin pending for later ticks of the watch, spaced as above.
-            repin_pending = true;
-            const double retry_now =
-                std::chrono::duration<double>(SteadyClock::now() - start).count();
-            next_repin_try = std::max(retry_now + 0.5,
-                                      std::min(retry_now + 3.0, redetach_watch_until - 0.75));
-        } else if (pinned != virtual_displays) {
-            // Same reuse rule as a reload: unchanged outputs keep their capture.
-            if (!bind_desktop_captures(renderer, layout, pinned, captures, pin_error)) {
-                return "capture rebind after the laptop re-detach failed: " + pin_error;
-            }
-            virtual_displays = std::move(pinned);
-            capture_states.assign(captures.size(), CaptureTierState{});
-        }
-        fit_window_to_display(hwnd, render_monitor_id);
-        return {};
+        return fatal;
     };
     double next_capture_error_log = 0.0;
     int consecutive_capture_failures = 0;
@@ -1650,7 +1919,82 @@ int wmain(int argc, wchar_t** argv) {
     // The render loop rewrites the status itself from here on.
     status_heartbeat.stop();
     double next_phase_publish = 0.0;
+    housekeeper.start(
+        [&, layout_path = gt::path_from_utf8(opt.layout_path), display_check_countdown = 0,
+         glasses_missing = false]() mutable {
+            const double now_s = std::chrono::duration<double>(SteadyClock::now() - start).count();
+            if (opt.virtual_displays) {
+                // Explorer's "toolbar already hidden on this side" notice
+                // appears after primary-display changes; it is clutter only.
+                // Swept only for a while after the workspace changed the
+                // displays, so a warning the user raises later stays put.
+                if (now_s < watch.notices_until.load()) {
+                    if (const int dismissed = gt::dismiss_taskbar_autohide_notices();
+                        dismissed > 0) {
+                        std::printf("dismissed %d Explorer auto-hide taskbar notice(s)\n",
+                                    dismissed);
+                    }
+                }
+                // Windows can still move the glasses after a commit (it can
+                // re-attach the laptop panel and shove them right), so keep
+                // checking that the render window sits on its display: twice a
+                // second around display changes, every 3 s as a backstop.
+                if (state.display_changed.exchange(false)) {
+                    watch.fast_until = now_s + 30.0;
+                }
+                if (now_s < watch.fast_until.load() || --display_check_countdown <= 0) {
+                    display_check_countdown = 6;
+                    RECT target{};
+                    bool attached = true;
+                    if (window_off_display(hwnd, render_monitor_id, target, &attached)) {
+                        watch.attention = true;
+                    }
+                    if (attached && glasses_missing) {
+                        // Reconnected glasses come back at Windows' stored rate.
+                        watch.glasses_returned = true;
+                        watch.attention = true;
+                    }
+                    glasses_missing = !attached;
+                }
+            }
+            std::error_code time_error;
+            const auto write_time = std::filesystem::last_write_time(layout_path, time_error);
+            if (!time_error && static_cast<long long>(write_time.time_since_epoch().count()) !=
+                                   watch.layout_time.load()) {
+                watch.attention = true;
+            }
+        },
+        0.5);
+    // World-space quads of the current layout, for the in-view test.
+    std::vector<std::array<gt::ScreenGeometryVertex, 6>> screen_quads;
+    const auto rebuild_screen_quads = [&] {
+        screen_quads.clear();
+        for (const gt::ScreenLayout& screen : layout.screens) {
+            screen_quads.push_back(gt::make_screen_quad(screen));
+        }
+    };
+    rebuild_screen_quads();
+    // The pose the previous frame was drawn with, and the last frame period.
+    gt::Quat drawn_head{};
+    bool have_drawn_head = false;
+    // A frame is drawn this often even if nothing changed: it repairs whatever
+    // a display event did to the picture without telling the engine.
+    constexpr double kLongestUndrawnS = 0.25;
+    double last_drawn_s = -1.0;
+    uint64_t drawn_frames = 0;
+    uint64_t drawn_at_stat = 0;
+    renderer.refresh_output();
+    double frame_period_s = 1.0 / 60.0;
+    // This thread and the IMU thread sleep almost all the time but have a
+    // deadline every frame; under load they must run before batch work.
+    gt::set_deadline_thread(true);
+    gt::CapturedDesktop captured;  // reused: keeps its cursor buffer
     while (!state.quit) {
+        // Wait for the swapchain first: everything after this line (messages,
+        // desktop capture, head pose) is then as fresh as it can be when the
+        // frame is drawn. The capture used to run before the wait, so the
+        // desktop image was up to one whole frame older than necessary.
+        renderer.wait_for_frame();
         MSG message;
         while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
             TranslateMessage(&message);
@@ -1665,11 +2009,16 @@ int wmain(int argc, wchar_t** argv) {
 
         const bool force_layout_reload = state.reload_layout;
         state.reload_layout = false;
-        if (elapsed >= next_layout_check || force_layout_reload) {
+        const bool redetach_tick = elapsed < redetach_watch_until && elapsed >= next_layout_check;
+        if (watch.attention.exchange(false) || redetach_tick || force_layout_reload) {
             next_layout_check = elapsed + 0.5;
             if (opt.virtual_displays) {
                 if (elapsed < redetach_watch_until) {
+                    // It can block for seconds when there is something to do;
+                    // the controller drops a status older than 3 s.
+                    status_heartbeat.start();
                     const std::string redetach_fatal = reassert_laptop_detach();
+                    status_heartbeat.stop();
                     if (!redetach_fatal.empty()) {
                         std::printf("%s\n", redetach_fatal.c_str());
                         engine_failed = true;
@@ -1678,21 +2027,16 @@ int wmain(int argc, wchar_t** argv) {
                         break;  // before the capture poll; restore runs below
                     }
                 }
-                // Windows can still move the glasses after a commit (it can
-                // re-attach the laptop panel and shove them right), so keep
-                // re-fitting the render window on this cadence, not only once.
-                fit_window_to_display(hwnd, render_monitor_id);
-                // Explorer's "toolbar already hidden on this side" notice
-                // appears after primary-display changes; it is clutter only.
-                // Swept only for a while after the workspace changed the
-                // displays, so a warning the user raises later stays put.
-                if (elapsed < notice_sweep_until) {
-                    if (const int dismissed = gt::dismiss_taskbar_autohide_notices();
-                        dismissed > 0) {
-                        std::printf("dismissed %d Explorer auto-hide taskbar notice(s)\n",
-                                    dismissed);
-                    }
+                if (watch.glasses_returned.exchange(false)) {
+                    status_heartbeat.start();  // a mode set can take seconds
+                    glasses_rate.reassert();
+                    status_heartbeat.stop();
+                    // Glasses that went away and came back can have brought
+                    // the laptop panel with them.
+                    redetach_watch_until = std::max(redetach_watch_until, elapsed + 15.0);
+                    redetach_failures = 0;
                 }
+                fit_window_to_display(hwnd, render_monitor_id);
             }
             std::error_code time_error;
             const auto write_time =
@@ -1739,13 +2083,16 @@ int wmain(int argc, wchar_t** argv) {
                             }
                             return resized;
                         },
-                        gt::wait_for_virtual_displays,
-                        [](const gt::WorkspacePlan& plan, const std::map<int, std::wstring>& names,
-                           std::vector<gt::ConfiguredDisplay>& displays, std::string& detail) {
-                            return gt::reposition_virtual_displays(
-                                plan.desktops, names, plan.center_driver, 1920, 1080, 120,
-                                displays, detail);
+                        [](const std::vector<int>& indices, int timeout_ms, const char* phase,
+                           std::vector<gt::VirtualDisplayInfo>& displays, std::string& detail) {
+                            // Not for displays a rollback is about to remove.
+                            return std::string_view(phase) == "reload rollback settle"
+                                       ? gt::wait_for_virtual_displays(indices, timeout_ms, phase,
+                                                                       displays, detail)
+                                       : gt::wait_for_added_virtual_displays(
+                                             indices, timeout_ms, phase, displays, detail);
                         },
+                        reposition_desktops,
                         [&](const auto& displays, std::string& detail) {
                             return bind_desktop_captures(renderer, candidate, displays, captures,
                                                          detail, true);
@@ -1754,7 +2101,6 @@ int wmain(int argc, wchar_t** argv) {
                             return bind_desktop_captures(renderer, layout, displays, captures, detail);
                         },
                     };
-                    const size_t screens_before = vdd.display_indices().size();
                     status_heartbeat.start();
                     reload_ok = gt::reload_workspace(layout, candidate, virtual_displays, ops,
                                                      reload_error, rollback_error);
@@ -1767,12 +2113,14 @@ int wmain(int argc, wchar_t** argv) {
                     // A reposition can move the glasses aside (a stacked
                     // screen takes their home slot) or re-base every desktop.
                     fit_window_to_display(hwnd, render_monitor_id);
-                    notice_sweep_until =
-                        std::chrono::duration<double>(SteadyClock::now() - start).count() + 20.0;
+                    const double reloaded_s =
+                        std::chrono::duration<double>(SteadyClock::now() - start).count();
+                    watch.notices_until = reloaded_s + 20.0;
+                    watch.fast_until = reloaded_s + 30.0;
                     // Any add or remove (a rollback included) can re-attach
                     // the laptop panel; a fatal rollback quits below anyway.
-                    if (rollback_error.empty() &&
-                        candidate.screens.size() != screens_before) {
+                    // So can the glasses' rate, set again after any reload.
+                    if (rollback_error.empty()) {
                         // From now, not from the tick: the reload blocks for seconds.
                         redetach_watch_until =
                             std::chrono::duration<double>(SteadyClock::now() - start).count() +
@@ -1789,11 +2137,14 @@ int wmain(int argc, wchar_t** argv) {
                 if (loaded && !time_error) {
                     layout_write_time = write_time;
                     layout_time_error.clear();
+                    watch.layout_time =
+                        static_cast<long long>(write_time.time_since_epoch().count());
                 }
                 if (reload_ok) {
                     layout = std::move(candidate);
+                    rebuild_screen_quads();
                     if (opt.virtual_displays) {
-                        capture_states.assign(captures.size(), CaptureTierState{});
+                        capture_states.assign(captures.size(), gt::CaptureTier{});
                     }
                     if (!opt.fov_explicit) {
                         opt.fov = layout.fov_deg;
@@ -1866,32 +2217,28 @@ int wmain(int argc, wchar_t** argv) {
 
         const float view_yaw_deg = gt::camera_applied_euler(head, signs).yaw_deg;
         const gt::CapturePolicy& capture_policy = layout.capture_policy;
-        const double tier_intervals[3] = {
-            1.0 / static_cast<double>(capture_policy.active_fps),
-            1.0 / static_cast<double>(capture_policy.mid_fps),
-            1.0 / static_cast<double>(capture_policy.idle_fps),
-        };
+        // In view = inside the rendered field of view plus a margin. The frame
+        // is drawn from a newer, smoothed and predicted pose, so the margin
+        // also covers how far the drawn view last was from the raw pose.
+        const float drawn_offset_deg =
+            have_drawn_head
+                ? gt::quat_angle_deg(gt::quat_multiply(gt::quat_conjugate(drawn_head), head))
+                : 0.0f;
+        const gt::ViewCone view_cone =
+            gt::make_view_cone(opt.fov, static_cast<float>(width) / static_cast<float>(height),
+                               4.0f + 2.0f * drawn_offset_deg);
 
         bool frame_capture_failed = false;
         for (size_t screen_index = 0; screen_index < captures.size(); ++screen_index) {
-            CaptureTierState& tier_state = capture_states[screen_index];
             const float yaw_delta = std::fabs(
                 wrap_deg(view_yaw_deg - layout.screens[screen_index].yaw_deg));
-            // Two-threshold hysteresis: inside the leave cone a screen is active,
-            // beyond the enter cone it is idle; the band between keeps the
-            // previous tier so a screen near a boundary does not flip tier (and
-            // re-poll every frame) when the head yaw jitters.
-            if (yaw_delta <= capture_policy.leave_deg) {
-                tier_state.tier = 0;
-            } else if (yaw_delta >= capture_policy.enter_deg) {
-                tier_state.tier = 2;
-            }
-            if (elapsed < tier_state.next_poll_time) {
+            const bool in_view =
+                gt::screen_in_view(screen_quads[screen_index], head, signs, view_cone);
+            if (!gt::capture_due(capture_states[screen_index], capture_policy, in_view, yaw_delta,
+                                 elapsed, frame_period_s)) {
                 continue;
             }
-            tier_state.next_poll_time = elapsed + tier_intervals[tier_state.tier];
 
-            gt::CapturedDesktop captured;
             std::string capture_error;
             const gt::CapturePollResult result =
                 captures[screen_index].duplicator->poll(captured, capture_error);
@@ -1990,9 +2337,8 @@ int wmain(int argc, wchar_t** argv) {
         }
 
         renderer.set_signs(signs);
-        renderer.wait_for_frame();
         // Late pose sample: the pose read above is older by the whole capture
-        // pass plus the swapchain wait (up to a frame). World-locked text
+        // pass (a re-duplication can take milliseconds). World-locked text
         // swims by head speed x that age, so render from the newest pose.
         uint32_t pose_epoch = 0;
         if (!opt.no_imu) {
@@ -2036,9 +2382,25 @@ int wmain(int argc, wchar_t** argv) {
             state.cursor_to_center = false;
             move_cursor_to_center_screen(layout, captures);
         }
+        if (prev_elapsed >= 0.0) {
+            frame_period_s = std::clamp(elapsed - prev_elapsed, 1.0 / 240.0, 1.0 / 30.0);
+        }
         prev_elapsed = elapsed;
-        renderer.render(head, opt.fov, static_cast<float>(elapsed));
-        if (!renderer.present()) {
+        drawn_head = head;
+        have_drawn_head = true;
+        // Most frames of a reading wearer would repeat the picture on the
+        // display. The pose is still checked at every refresh, so the first
+        // movement is drawn as soon as before.
+        ++frames;
+        renderer.set_sharp_text(state.comfort.sharp_text);
+        const bool draw = renderer.needs_render(head, opt.fov) ||
+                          elapsed - last_drawn_s >= kLongestUndrawnS;
+        if (draw) {
+            last_drawn_s = elapsed;
+            ++drawn_frames;
+            renderer.render(head, opt.fov, static_cast<float>(elapsed));
+        }
+        if (draw && !renderer.present()) {
             std::printf("present failed, exiting\n");
             engine_failed = true;
             fatal_detail = "present failed";
@@ -2047,9 +2409,8 @@ int wmain(int argc, wchar_t** argv) {
             publish_status(g_status);
             break;
         }
-        ++frames;
 
-        if (diagnostics.is_open()) {
+        if (housekeeper.log_open()) {
             const gt::Euler le = gt::camera_applied_euler(head, signs);
             const gt::Vec3 g = imu.last_gyro_degs();
             const gt::Vec3 b = imu.gyro_bias_degs();
@@ -2061,10 +2422,7 @@ int wmain(int argc, wchar_t** argv) {
                           imu.adapt_state(), imu.corrected_rate_degs(), imu.stillness_degs(),
                           imu.accel_dev_mps2(),
                           static_cast<unsigned>(imu.escape_rollbacks()));
-            diagnostics << row;
-            if (++log_rows % 120 == 0) {
-                diagnostics.flush();
-            }
+            housekeeper.append_log(row);
         }
 
         // Startup phase: published on every change, and every 0.25 s while
@@ -2081,7 +2439,7 @@ int wmain(int argc, wchar_t** argv) {
                 g_status.phase = phase;
                 g_status.phase_progress = imu.start_progress();
                 g_status.elapsed_s = elapsed;
-                publish_status(g_status);
+                publish_status_async(housekeeper, g_status);
                 next_phase_publish = elapsed + 0.25;
             }
         }
@@ -2116,23 +2474,27 @@ int wmain(int argc, wchar_t** argv) {
                 if (imu.mag_lock_active()) {
                     const int ms = imu.mag_state();
                     std::printf("  mag_heading: state=%s err=%+.2fdeg int=%+.3fdeg/s |B|=%.1f/%.1fuT "
-                                "dip=%.1f/%.1fdeg corr_total=%+.2fdeg reacq=%u hard_iron_moved=%.2fuT temp=%.1fC\n",
+                                "dip=%.1f/%.1fdeg corr_total=%+.2fdeg reacq=%u returned=%u hard_iron_moved=%.2fuT temp=%.1fC\n",
                                 gt::mag_state_name(static_cast<gt::MagHeadingLock::State>(ms)), imu.mag_error_deg(),
                                 imu.mag_integral_degs(), imu.mag_field_ut(), imu.mag_reference_field_ut(),
                                 imu.mag_dip_deg(), imu.mag_reference_dip_deg(), imu.mag_total_correction_deg(),
-                                static_cast<unsigned>(imu.mag_reacquisitions()), imu.mag_hard_iron_offset_ut(),
+                                static_cast<unsigned>(imu.mag_reacquisitions()),
+                                static_cast<unsigned>(imu.mag_home_returns()), imu.mag_hard_iron_offset_ut(),
                                 imu.temperature_c());
                 }
                 if (late_samples > 0) {
-                    std::printf("  view: stabilise=%s late-pose gain %.1f ms, %.3f deg/frame\n",
+                    std::printf("  view: stabilise=%s late-pose gain %.1f ms, %.3f deg/frame drawn=%llu\n",
                                 opt.smoothing ? gt::reading_hold_name(state.comfort.stabilise_level) : "raw",
-                                late_gap_ms_sum / late_samples, late_diff_deg_sum / late_samples);
+                                late_gap_ms_sum / late_samples, late_diff_deg_sum / late_samples,
+                                static_cast<unsigned long long>(drawn_frames - drawn_at_stat));
                     late_gap_ms_sum = 0.0;
                     late_diff_deg_sum = 0.0;
                     late_samples = 0;
                 }
             }
             frames_at_stat = frames;
+            drawn_at_stat = drawn_frames;
+            renderer.refresh_output();
             g_status.fps = fps;
             g_status.elapsed_s = elapsed;
             if (!opt.no_imu && imu.mag_lock_active()) {
@@ -2148,10 +2510,14 @@ int wmain(int argc, wchar_t** argv) {
             if (!opt.no_imu) {
                 g_status.phase_progress = imu.start_progress();
             }
-            publish_status(g_status);
+            publish_status_async(housekeeper, g_status);
             next_stat += 1.0;
         }
     }
+    // The display restore below is long, ordered work: back to normal
+    // priority, and nothing polls the displays while it runs.
+    gt::set_deadline_thread(false);
+    housekeeper.stop();
 
     std::printf("shutting down\n");
     captures.clear();
@@ -2188,6 +2554,7 @@ int wmain(int argc, wchar_t** argv) {
         }
         topology_guard.disarm();
     }
+    glasses_rate.restore();
     if (engine_failed) {
         g_status.state = gt::kStatusFailed;
         g_status.error = gt::engine_status_sanitize(fatal_detail);
@@ -2203,9 +2570,6 @@ int wmain(int argc, wchar_t** argv) {
     UnregisterHotKey(hwnd, kHotkeyCursorToCenter);
     UnregisterHotKey(hwnd, kHotkeyQuit);
     UnregisterHotKey(hwnd, kHotkeyExitWorkspace);
-    if (diagnostics.is_open()) {
-        diagnostics.close();
-    }
     if (!opt.no_imu) {
         imu.stop();
     }

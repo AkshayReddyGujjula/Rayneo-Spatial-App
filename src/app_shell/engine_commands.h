@@ -88,4 +88,13 @@ HeadingLockState heading_lock_from_status(const EngineStatusFile& status);
 
 bool engine_status_is_fresh(const EngineStatusFile& status, uint64_t now_unix, uint64_t max_age_s);
 
+// The taskbar state to hand back after the session, given the one kept so far
+// and the live one (ABM_GETSTATE bits; 1 is auto-hide). Explorer drops auto-hide
+// by itself when the takeover changes the displays, so a cleared bit is not
+// taken for the user's change; a set one is.
+inline int taskbar_state_to_restore(int kept, int live) {
+    constexpr int kAutoHide = 1;
+    return (kept & kAutoHide) != 0 && (live & kAutoHide) == 0 ? kept : live;
+}
+
 }  // namespace gt

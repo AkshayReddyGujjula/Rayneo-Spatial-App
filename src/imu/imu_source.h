@@ -103,6 +103,7 @@ public:
     float mag_integral_degs() const { return mag_integral_degs_.load(std::memory_order_relaxed); }
     float mag_total_correction_deg() const { return mag_total_deg_.load(std::memory_order_relaxed); }
     uint32_t mag_reacquisitions() const { return mag_reacq_.load(std::memory_order_relaxed); }
+    uint32_t mag_home_returns() const { return mag_home_returns_.load(std::memory_order_relaxed); }
     // |tracked hard-iron offset - stored calibration| (uT); 0 when tracking is off.
     float mag_hard_iron_offset_ut() const { return mag_hi_offset_ut_.load(std::memory_order_relaxed); }
     float temperature_c() const { return temp_c_.load(std::memory_order_relaxed); }
@@ -153,6 +154,7 @@ private:
     std::atomic<float> mag_integral_degs_{0.0f};
     std::atomic<float> mag_total_deg_{0.0f};
     std::atomic<uint32_t> mag_reacq_{0};
+    std::atomic<uint32_t> mag_home_returns_{0};
     std::atomic<float> mag_hi_offset_ut_{0.0f};
     bool mag_track_hard_iron_ = false;
     std::atomic<float> temp_c_{0.0f};

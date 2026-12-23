@@ -1,11 +1,14 @@
+#include "imu/pose_smoother.h"
 #include "render/renderer.h"
 #include "render/screen_geometry.h"
+#include "render/screen_overlap.h"
 
 #include <DirectXMath.h>
 #include <d3dcompiler.h>
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -19,11 +22,9 @@ namespace {
 
 constexpr float kPi = 3.14159265358979323846f;
 
-struct Vertex {
-    float x, y, z;
-    float r, g, b, a;
-    float u, v;
-};
+// Position and texture coordinate, exactly as the vertex buffers hold them.
+using Vertex = ScreenGeometryVertex;
+static_assert(sizeof(Vertex) == 20);
 
 const char* kShaderSource = R"(
 cbuffer Transform : register(b0) {
@@ -46,15 +47,18 @@ cbuffer ScreenColor : register(b2) {
     float4 g_surface_v;
 };
 
+// Planes of neighbouring screens that this one crosses: (normal, distance).
+cbuffer SeamPlanes : register(b3) {
+    float4 g_seams[4];
+};
+
 struct VSInput {
     float3 pos : POSITION;
-    float4 color : COLOR;
     float2 uv : TEXCOORD;
 };
 
 struct PSInput {
     float4 pos : SV_POSITION;
-    float4 color : COLOR;
     float2 uv : TEXCOORD;
 };
 
@@ -70,13 +74,54 @@ float2 surface_uv(float2 uv) {
 PSInput vs_main(VSInput input) {
     PSInput output;
     output.pos = mul(float4(input.pos, 1.0f), g_view_proj);
-    output.color = input.color;
     output.uv = input.uv;
     return output;
 }
 
+// Upright surfaces (everything but a rotated DXGI output) skip the transform.
 float4 ps_main(PSInput input) : SV_TARGET {
-    float4 texel = g_texture.Sample(g_sampler, surface_uv(input.uv)) * input.color;
+    float4 texel = g_texture.Sample(g_sampler, input.uv);
+    return float4(texel.rgb * g_screen_color.rgb, texel.a);
+}
+
+float4 ps_rotated(PSInput input) : SV_TARGET {
+    float4 texel = g_texture.Sample(g_sampler, surface_uv(input.uv));
+    return float4(texel.rgb * g_screen_color.rgb, texel.a);
+}
+
+// Catmull-Rom filter in five bilinear reads (the four corner texels, which weigh
+// next to nothing, are left out). Bilinear averages neighbouring texels
+// whenever the head is between two pixel positions, which softens small text.
+float4 sample_sharp(float2 uv) {
+    float2 size;
+    g_texture.GetDimensions(size.x, size.y);
+    float2 position = uv * size;
+    float2 centre = floor(position - 0.5f) + 0.5f;
+    float2 f = position - centre;
+    float2 w0 = f * (-0.5f + f * (1.0f - 0.5f * f));
+    float2 w1 = 1.0f + f * f * (-2.5f + 1.5f * f);
+    float2 w2 = f * (0.5f + f * (2.0f - 1.5f * f));
+    float2 w3 = f * f * (-0.5f + 0.5f * f);
+    float2 w12 = w1 + w2;
+    float2 at0 = (centre - 1.0f) / size;
+    float2 at3 = (centre + 2.0f) / size;
+    float2 at12 = (centre + w2 / w12) / size;
+    float4 sum = g_texture.SampleLevel(g_sampler, float2(at12.x, at0.y), 0) * (w12.x * w0.y) +
+                 g_texture.SampleLevel(g_sampler, float2(at0.x, at12.y), 0) * (w0.x * w12.y) +
+                 g_texture.SampleLevel(g_sampler, at12, 0) * (w12.x * w12.y) +
+                 g_texture.SampleLevel(g_sampler, float2(at3.x, at12.y), 0) * (w3.x * w12.y) +
+                 g_texture.SampleLevel(g_sampler, float2(at12.x, at3.y), 0) * (w12.x * w3.y);
+    float weight = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+    return saturate(sum / weight);
+}
+
+float4 ps_sharp(PSInput input) : SV_TARGET {
+    float4 texel = sample_sharp(input.uv);
+    return float4(texel.rgb * g_screen_color.rgb, texel.a);
+}
+
+float4 ps_rotated_sharp(PSInput input) : SV_TARGET {
+    float4 texel = sample_sharp(surface_uv(input.uv));
     return float4(texel.rgb * g_screen_color.rgb, texel.a);
 }
 
@@ -106,26 +151,44 @@ float4 ps_cursor(PSInput input) : SV_TARGET {
     float4 c = ps_cursor_raw(input);
     return float4(c.rgb * g_screen_color.rgb, c.a);
 }
-)";
 
-// Mirrors cbuffer ScreenColor (b2).
-struct ScreenConstants {
-    float color[4];
-    float surface_u[4];
-    float surface_v[4];
+// Seam variants: drop what lies behind a neighbour's plane. The camera is at
+// the origin, so "behind the plane" is what a depth test would reject.
+struct SeamInput {
+    PSInput base;
+    float3 world : TEXCOORD1;
 };
-static_assert(sizeof(ScreenConstants) == 48);
 
-ScreenConstants make_screen_constants(const float color[4], DesktopRotation rotation) {
-    const SurfaceUvTransform t = surface_uv_transform(rotation);
-    ScreenConstants constants{};
-    for (int i = 0; i < 4; ++i) constants.color[i] = color[i];
-    for (int i = 0; i < 3; ++i) {
-        constants.surface_u[i] = t.row0[i];
-        constants.surface_v[i] = t.row1[i];
-    }
-    return constants;
+SeamInput vs_seam(VSInput input) {
+    SeamInput output;
+    output.base = vs_main(input);
+    output.world = input.pos;
+    return output;
 }
+
+void clip_seams(float3 world) {
+    float4 front = float4(g_seams[0].w - dot(g_seams[0].xyz, world),
+                          g_seams[1].w - dot(g_seams[1].xyz, world),
+                          g_seams[2].w - dot(g_seams[2].xyz, world),
+                          g_seams[3].w - dot(g_seams[3].xyz, world));
+    if (any(front < 0.0f)) discard;
+}
+
+float4 ps_seam(SeamInput input) : SV_TARGET {
+    clip_seams(input.world);
+    return ps_rotated(input.base);
+}
+
+float4 ps_seam_sharp(SeamInput input) : SV_TARGET {
+    clip_seams(input.world);
+    return ps_rotated_sharp(input.base);
+}
+
+float4 ps_cursor_seam(SeamInput input) : SV_TARGET {
+    clip_seams(input.world);
+    return ps_cursor(input.base);
+}
+)";
 
 struct CursorConstants {
     float u;
@@ -135,6 +198,97 @@ struct CursorConstants {
     uint32_t mode;
     float padding[3];
 };
+
+// The compiler DLL is needed for a few milliseconds at start-up, so it is not
+// kept loaded for the session. Blobs live inside the DLL: release them before
+// this object.
+class ShaderCompiler {
+public:
+    ShaderCompiler() : module_(LoadLibraryW(D3DCOMPILER_DLL_W)) {
+        if (module_ != nullptr) {
+            compile_ = reinterpret_cast<pD3DCompile>(
+                reinterpret_cast<void*>(GetProcAddress(module_, "D3DCompile")));
+        }
+    }
+    ~ShaderCompiler() {
+        if (module_ != nullptr) FreeLibrary(module_);
+    }
+    ShaderCompiler(const ShaderCompiler&) = delete;
+    ShaderCompiler& operator=(const ShaderCompiler&) = delete;
+
+    bool compile(const char* entry, const char* target, ComPtr<ID3DBlob>& code,
+                 std::string& error) const {
+        if (compile_ == nullptr) {
+            error = "the shader compiler (d3dcompiler_47.dll) is not available";
+            return false;
+        }
+        ComPtr<ID3DBlob> messages;
+        if (FAILED(compile_(kShaderSource, std::strlen(kShaderSource), "scene.hlsl", nullptr,
+                            nullptr, entry, target, 0, 0, &code, &messages))) {
+            error = messages ? static_cast<const char*>(messages->GetBufferPointer())
+                             : std::string("shader compile failed: ") + entry;
+            return false;
+        }
+        return true;
+    }
+
+private:
+    HMODULE module_ = nullptr;
+    pD3DCompile compile_ = nullptr;
+};
+
+// True when all four corners are beyond the same side of the view frustum, so
+// the screen cannot produce a pixel. matrix is the row-vector view-projection.
+// The margin keeps this conservative against the vertex shader's rounding.
+bool outside_view(const ScreenQuad& quad, const DirectX::XMFLOAT4X4& matrix) {
+    constexpr float kMargin = 1e-3f;
+    constexpr size_t kCorners[4] = {0, 1, 2, 5};
+    int left = 0, right = 0, below = 0, above = 0, behind = 0;
+    for (const size_t corner : kCorners) {
+        const ScreenGeometryVertex& p = quad[corner];
+        const auto column = [&](int c) {
+            return p.x * matrix.m[0][c] + p.y * matrix.m[1][c] + p.z * matrix.m[2][c] +
+                   matrix.m[3][c];
+        };
+        const float x = column(0);
+        const float y = column(1);
+        const float w = column(3) + kMargin;
+        left += x < -w;
+        right += x > w;
+        below += y < -w;
+        above += y > w;
+        behind += w < 0.0f;
+    }
+    return left == 4 || right == 4 || below == 4 || above == 4 || behind == 4;
+}
+
+// Mirrors cbuffer SeamPlanes (b3). Unused planes have no normal and a positive
+// distance: everything is in front of them.
+struct SeamConstants {
+    float planes[ScreenOcclusion::kMaxSeams][4];
+};
+static_assert(sizeof(SeamConstants) == 64);
+
+bool create_seam_planes(ID3D11Device* device, const std::vector<ScreenQuad>& quads,
+                        const std::vector<size_t>& neighbours, ComPtr<ID3D11Buffer>& buffer) {
+    buffer.Reset();
+    if (neighbours.empty()) return true;
+    SeamConstants constants{};
+    for (auto& plane : constants.planes) plane[3] = 1.0f;
+    for (size_t i = 0; i < neighbours.size(); ++i) {
+        const ScreenPlane p = screen_plane(quads[neighbours[i]]);
+        constants.planes[i][0] = static_cast<float>(p.x);
+        constants.planes[i][1] = static_cast<float>(p.y);
+        constants.planes[i][2] = static_cast<float>(p.z);
+        constants.planes[i][3] = static_cast<float>(p.distance);
+    }
+    D3D11_BUFFER_DESC desc{};
+    desc.ByteWidth = sizeof(constants);
+    desc.Usage = D3D11_USAGE_IMMUTABLE;
+    desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    D3D11_SUBRESOURCE_DATA data{&constants, 0, 0};
+    return SUCCEEDED(device->CreateBuffer(&desc, &data, &buffer));
+}
 
 std::wstring widen(const std::string& text) {
     if (text.empty()) {
@@ -313,25 +467,36 @@ Vertex interpolate_cursor_vertex(const std::array<ScreenGeometryVertex, 6>& quad
         return (top * top_weight + bottom * bottom_weight) * 0.9995f;
     };
     return Vertex{component(&ScreenGeometryVertex::x), component(&ScreenGeometryVertex::y),
-                  component(&ScreenGeometryVertex::z), 1.0f, 1.0f, 1.0f, 1.0f, cursor_u,
-                  cursor_v};
+                  component(&ScreenGeometryVertex::z), cursor_u, cursor_v};
 }
 
 }  // namespace
 
+bool Renderer::create_device(bool allow_warp, std::string& error) {
+    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+    D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
+    for (const D3D_DRIVER_TYPE type : {D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP}) {
+        if (type == D3D_DRIVER_TYPE_WARP && !allow_warp) break;
+        // The driver's own worker threads pay off for heavy scenes. A frame
+        // here is a handful of draw calls, and handing those over cost more
+        // than drawing: half of the engine's CPU time on an Intel Arc 140V.
+        for (const UINT threading :
+             {static_cast<UINT>(D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS), 0u}) {
+            if (SUCCEEDED(D3D11CreateDevice(nullptr, type, nullptr,
+                                            D3D11_CREATE_DEVICE_BGRA_SUPPORT | threading, levels, 2,
+                                            D3D11_SDK_VERSION, &device_, &level, &context_))) {
+                return true;
+            }
+        }
+    }
+    error = "D3D11CreateDevice failed";
+    return false;
+}
+
 bool Renderer::init(HWND hwnd, uint32_t width, uint32_t height, std::string& error) {
     width_ = width;
     height_ = height;
-
-    UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
-    D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
-    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, levels, 2,
-                                   D3D11_SDK_VERSION, &device_, &level, &context_);
-    if (FAILED(hr)) {
-        error = "D3D11CreateDevice failed";
-        return false;
-    }
+    if (!create_device(false, error)) return false;
 
     DXGI_SWAP_CHAIN_DESC1 desc{};
     desc.Width = width;
@@ -346,7 +511,7 @@ bool Renderer::init(HWND hwnd, uint32_t width, uint32_t height, std::string& err
     ComPtr<IDXGIDevice> dxgi_device;
     ComPtr<IDXGIAdapter> adapter;
     ComPtr<IDXGIFactory2> factory;
-    hr = device_.As(&dxgi_device);
+    HRESULT hr = device_.As(&dxgi_device);
     if (SUCCEEDED(hr)) hr = dxgi_device->GetAdapter(&adapter);
     if (SUCCEEDED(hr)) hr = adapter->GetParent(IID_PPV_ARGS(&factory));
     ComPtr<IDXGISwapChain1> swapchain1;
@@ -371,62 +536,102 @@ bool Renderer::init(HWND hwnd, uint32_t width, uint32_t height, std::string& err
         error = "render target creation failed";
         return false;
     }
+    return create_pipeline(error);
+}
 
+bool Renderer::init_offscreen(uint32_t width, uint32_t height, std::string& error,
+                              bool bind_unused_depth) {
+    width_ = width;
+    height_ = height;
+    bind_unused_depth_ = bind_unused_depth;
+    if (!create_device(true, error)) return false;
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = width;
+    desc.Height = height;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+    if (FAILED(device_->CreateTexture2D(&desc, nullptr, &offscreen_)) ||
+        FAILED(device_->CreateRenderTargetView(offscreen_.Get(), nullptr, &render_target_))) {
+        error = "offscreen target creation failed";
+        return false;
+    }
+    return create_pipeline(error);
+}
+
+bool Renderer::create_depth_buffer(std::string& error) {
     D3D11_TEXTURE2D_DESC depth_desc{};
-    depth_desc.Width = width;
-    depth_desc.Height = height;
+    depth_desc.Width = width_;
+    depth_desc.Height = height_;
     depth_desc.MipLevels = 1;
     depth_desc.ArraySize = 1;
     depth_desc.Format = DXGI_FORMAT_D32_FLOAT;
     depth_desc.SampleDesc.Count = 1;
     depth_desc.Usage = D3D11_USAGE_DEFAULT;
     depth_desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
-    if (FAILED(device_->CreateTexture2D(&depth_desc, nullptr, &depth_texture_)) ||
-        FAILED(device_->CreateDepthStencilView(depth_texture_.Get(), nullptr, &depth_view_))) {
+    ComPtr<ID3D11Texture2D> texture;
+    if (FAILED(device_->CreateTexture2D(&depth_desc, nullptr, &texture)) ||
+        FAILED(device_->CreateDepthStencilView(texture.Get(), nullptr, &depth_view_))) {
         error = "depth buffer creation failed";
         return false;
     }
+    return true;
+}
 
+bool Renderer::create_pipeline(std::string& error) {
+    const ShaderCompiler compiler;
     ComPtr<ID3DBlob> vs_blob;
     ComPtr<ID3DBlob> ps_blob;
+    ComPtr<ID3DBlob> rotated_ps_blob;
     ComPtr<ID3DBlob> cursor_ps_blob;
-    ComPtr<ID3DBlob> errors;
-    hr = D3DCompile(kShaderSource, std::strlen(kShaderSource), "scene.hlsl", nullptr, nullptr, "vs_main",
-                    "vs_5_0", 0, 0, &vs_blob, &errors);
-    if (FAILED(hr)) {
-        error = errors ? static_cast<const char*>(errors->GetBufferPointer()) : "vertex shader compile failed";
+    ComPtr<ID3DBlob> seam_vs_blob;
+    ComPtr<ID3DBlob> seam_ps_blob;
+    ComPtr<ID3DBlob> seam_cursor_ps_blob;
+    ComPtr<ID3DBlob> sharp_ps_blob;
+    ComPtr<ID3DBlob> sharp_rotated_ps_blob;
+    ComPtr<ID3DBlob> sharp_seam_ps_blob;
+    if (!compiler.compile("vs_main", "vs_5_0", vs_blob, error) ||
+        !compiler.compile("ps_main", "ps_5_0", ps_blob, error) ||
+        !compiler.compile("ps_rotated", "ps_5_0", rotated_ps_blob, error) ||
+        !compiler.compile("ps_cursor", "ps_5_0", cursor_ps_blob, error) ||
+        !compiler.compile("vs_seam", "vs_5_0", seam_vs_blob, error) ||
+        !compiler.compile("ps_seam", "ps_5_0", seam_ps_blob, error) ||
+        !compiler.compile("ps_cursor_seam", "ps_5_0", seam_cursor_ps_blob, error) ||
+        !compiler.compile("ps_sharp", "ps_5_0", sharp_ps_blob, error) ||
+        !compiler.compile("ps_rotated_sharp", "ps_5_0", sharp_rotated_ps_blob, error) ||
+        !compiler.compile("ps_seam_sharp", "ps_5_0", sharp_seam_ps_blob, error)) {
         return false;
     }
-    hr = D3DCompile(kShaderSource, std::strlen(kShaderSource), "scene.hlsl", nullptr, nullptr, "ps_main",
-                    "ps_5_0", 0, 0, &ps_blob, &errors);
-    if (FAILED(hr)) {
-        error = errors ? static_cast<const char*>(errors->GetBufferPointer()) : "pixel shader compile failed";
-        return false;
-    }
-    hr = D3DCompile(kShaderSource, std::strlen(kShaderSource), "scene.hlsl", nullptr, nullptr,
-                    "ps_cursor", "ps_5_0", 0, 0, &cursor_ps_blob, &errors);
-    if (FAILED(hr)) {
-        error = errors ? static_cast<const char*>(errors->GetBufferPointer())
-                       : "cursor shader compile failed";
-        return false;
-    }
-    if (FAILED(device_->CreateVertexShader(vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), nullptr,
-                                           &vertex_shader_)) ||
-        FAILED(device_->CreatePixelShader(ps_blob->GetBufferPointer(), ps_blob->GetBufferSize(), nullptr,
-                                          &pixel_shader_)) ||
-        FAILED(device_->CreatePixelShader(cursor_ps_blob->GetBufferPointer(),
-                                          cursor_ps_blob->GetBufferSize(), nullptr,
-                                          &cursor_pixel_shader_))) {
+    const auto create_vertex_shader = [&](ID3DBlob* blob, ComPtr<ID3D11VertexShader>& shader) {
+        return SUCCEEDED(device_->CreateVertexShader(
+            blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &shader));
+    };
+    const auto create_pixel_shader = [&](ID3DBlob* blob, ComPtr<ID3D11PixelShader>& shader) {
+        return SUCCEEDED(device_->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(),
+                                                    nullptr, &shader));
+    };
+    if (!create_vertex_shader(vs_blob.Get(), vertex_shader_) ||
+        !create_vertex_shader(seam_vs_blob.Get(), seam_vertex_shader_) ||
+        !create_pixel_shader(seam_ps_blob.Get(), seam_pixel_shader_) ||
+        !create_pixel_shader(seam_cursor_ps_blob.Get(), seam_cursor_pixel_shader_) ||
+        !create_pixel_shader(ps_blob.Get(), pixel_shader_) ||
+        !create_pixel_shader(rotated_ps_blob.Get(), rotated_pixel_shader_) ||
+        !create_pixel_shader(cursor_ps_blob.Get(), cursor_pixel_shader_) ||
+        !create_pixel_shader(sharp_ps_blob.Get(), sharp_pixel_shader_) ||
+        !create_pixel_shader(sharp_rotated_ps_blob.Get(), sharp_rotated_pixel_shader_) ||
+        !create_pixel_shader(sharp_seam_ps_blob.Get(), sharp_seam_pixel_shader_)) {
         error = "shader creation failed";
         return false;
     }
 
     const D3D11_INPUT_ELEMENT_DESC elements[] = {
         {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
-        {"COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0},
-        {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 28, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0},
     };
-    if (FAILED(device_->CreateInputLayout(elements, 3, vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(),
+    if (FAILED(device_->CreateInputLayout(elements, 2, vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(),
                                           &input_layout_))) {
         error = "input layout creation failed";
         return false;
@@ -467,16 +672,6 @@ bool Renderer::init(HWND hwnd, uint32_t width, uint32_t height, std::string& err
         error = "constant buffer creation failed";
         return false;
     }
-    cb_desc.ByteWidth = sizeof(CursorConstants);
-    if (FAILED(device_->CreateBuffer(&cb_desc, nullptr, &cursor_constant_buffer_))) {
-        error = "cursor constant buffer creation failed";
-        return false;
-    }
-    cb_desc.ByteWidth = sizeof(ScreenConstants);
-    if (FAILED(device_->CreateBuffer(&cb_desc, nullptr, &screen_color_buffer_))) {
-        error = "screen colour constant buffer creation failed";
-        return false;
-    }
 
     D3D11_RASTERIZER_DESC rast{};
     rast.FillMode = D3D11_FILL_SOLID;
@@ -501,6 +696,11 @@ bool Renderer::init(HWND hwnd, uint32_t width, uint32_t height, std::string& err
     depth_desc_state.DepthFunc = D3D11_COMPARISON_LESS_EQUAL;
     if (FAILED(device_->CreateDepthStencilState(&depth_desc_state, &cursor_depth_state_))) {
         error = "cursor depth state creation failed";
+        return false;
+    }
+    depth_desc_state.DepthEnable = FALSE;
+    if (FAILED(device_->CreateDepthStencilState(&depth_desc_state, &no_depth_state_))) {
+        error = "flat depth state creation failed";
         return false;
     }
 
@@ -535,6 +735,11 @@ bool Renderer::set_layout(const Layout& layout, std::string& error,
 
     std::vector<ScreenDraw> new_draws;
     new_draws.reserve(layout.screens.size());
+    std::vector<ScreenQuad> quads;
+    quads.reserve(layout.screens.size());
+    D3D11_BUFFER_DESC constants_desc{};
+    constants_desc.Usage = D3D11_USAGE_DEFAULT;
+    constants_desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     for (size_t i = 0; i < layout.screens.size(); ++i) {
         const ScreenLayout& screen = layout.screens[i];
         ScreenDraw draw;
@@ -550,15 +755,44 @@ bool Renderer::set_layout(const Layout& layout, std::string& error,
             error = "failed to create label texture for screen '" + screen.id + "'";
             return false;
         }
+        constants_desc.ByteWidth = sizeof(ScreenConstants);
+        if (!draw.constants &&
+            FAILED(device_->CreateBuffer(&constants_desc, nullptr, &draw.constants))) {
+            error = "screen colour constant buffer creation failed";
+            return false;
+        }
+        constants_desc.ByteWidth = sizeof(CursorConstants);
+        if (!draw.cursor_constants &&
+            FAILED(device_->CreateBuffer(&constants_desc, nullptr, &draw.cursor_constants))) {
+            error = "cursor constant buffer creation failed";
+            return false;
+        }
         const auto geometry = make_screen_quad(screen);
         draw.geometry = geometry;
-        for (const ScreenGeometryVertex& point : geometry) {
-            vertices.push_back(Vertex{point.x, point.y, point.z, 1.0f, 1.0f, 1.0f, 1.0f,
-                                      point.u, point.v});
-        }
+        vertices.insert(vertices.end(), geometry.begin(), geometry.end());
+        quads.push_back(geometry);
         new_draws.push_back(std::move(draw));
     }
-
+    const ScreenOcclusion occlusion = plan_screen_occlusion(quads);
+    std::vector<size_t> drawn;
+    for (const size_t index : occlusion.order) {
+        const std::vector<size_t>& neighbours = occlusion.seams[index];
+        std::vector<size_t> earlier;
+        for (const size_t n : neighbours) {
+            if (std::find(drawn.begin(), drawn.end(), n) != drawn.end()) earlier.push_back(n);
+        }
+        drawn.push_back(index);
+        if (!create_seam_planes(device_.Get(), quads, earlier, new_draws[index].seam_planes) ||
+            !create_seam_planes(device_.Get(), quads, neighbours,
+                                new_draws[index].cursor_seam_planes)) {
+            error = "seam constant buffer creation failed";
+            return false;
+        }
+    }
+    const bool keep_depth_buffer = occlusion.needs_depth || bind_unused_depth_;
+    if (keep_depth_buffer && !depth_view_ && !create_depth_buffer(error)) {
+        return false;
+    }
 
     D3D11_MAPPED_SUBRESOURCE mapped{};
     if (FAILED(context_->Map(vertex_buffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
@@ -568,7 +802,17 @@ bool Renderer::set_layout(const Layout& layout, std::string& error,
     std::memcpy(mapped.pData, vertices.data(), vertices.size() * sizeof(Vertex));
     context_->Unmap(vertex_buffer_.Get(), 0);
 
+    picture_changed_ = true;
     screen_draws_ = std::move(new_draws);
+    cursor_batch_dirty_ = true;
+    draw_order_ = occlusion.order;
+    depth_test_ = occlusion.needs_depth;
+    seams_ = occlusion.has_seams();
+    if (!keep_depth_buffer && depth_view_) {
+        ID3D11RenderTargetView* targets[] = {render_target_.Get()};
+        context_->OMSetRenderTargets(1, targets, nullptr);  // drops the context's reference
+        depth_view_.Reset();
+    }
     return true;
 }
 
@@ -578,9 +822,12 @@ bool Renderer::set_screen_texture(size_t screen_index, ID3D11ShaderResourceView*
         error = "screen texture index is out of range";
         return false;
     }
-    screen_draws_[screen_index].live_texture = texture;
-    screen_draws_[screen_index].live_rotation =
-        texture != nullptr ? rotation : DesktopRotation::Identity;
+    ScreenDraw& screen = screen_draws_[screen_index];
+    // The cursor is drawn only over a live desktop.
+    if ((screen.live_texture.Get() != nullptr) != (texture != nullptr)) cursor_batch_dirty_ = true;
+    picture_changed_ = true;  // the caller copied a new desktop image into it
+    screen.live_texture = texture;
+    screen.live_rotation = texture != nullptr ? rotation : DesktopRotation::Identity;
     return true;
 }
 
@@ -591,6 +838,10 @@ bool Renderer::update_screen_cursor(size_t screen_index, const CursorUpdate& upd
         return false;
     }
     ScreenDraw& screen = screen_draws_[screen_index];
+    if (update.position_updated || update.shape_updated) {
+        cursor_batch_dirty_ = true;
+        picture_changed_ = true;
+    }
     if (update.position_updated) {
         if (update.desktop_width == 0 || update.desktop_height == 0) {
             error = "cursor position update requires non-zero desktop dimensions";
@@ -619,92 +870,66 @@ void Renderer::shutdown() {
     if (context_) {
         context_->ClearState();
     }
+    if (frame_latency_waitable_ != nullptr) CloseHandle(frame_latency_waitable_);
     frame_latency_waitable_ = nullptr;
+    frame_slot_free_ = false;
+    picture_changed_ = true;
+    output_.Reset();
     swapchain_.Reset();
+    offscreen_.Reset();
     render_target_.Reset();
     depth_view_.Reset();
-    depth_texture_.Reset();
+    sharp_pixel_shader_.Reset();
+    sharp_rotated_pixel_shader_.Reset();
+    sharp_seam_pixel_shader_.Reset();
     vertex_shader_.Reset();
+    seam_vertex_shader_.Reset();
+    seam_pixel_shader_.Reset();
+    seam_cursor_pixel_shader_.Reset();
     pixel_shader_.Reset();
+    rotated_pixel_shader_.Reset();
     cursor_pixel_shader_.Reset();
     input_layout_.Reset();
     vertex_buffer_.Reset();
     cursor_vertex_buffer_.Reset();
     constant_buffer_.Reset();
-    cursor_constant_buffer_.Reset();
-    screen_color_buffer_.Reset();
     rasterizer_.Reset();
     depth_state_.Reset();
     cursor_depth_state_.Reset();
+    no_depth_state_.Reset();
     cursor_blend_state_.Reset();
     sampler_.Reset();
     screen_draws_.clear();
+    cursor_count_ = 0;
+    cursor_batch_dirty_ = true;
     context_.Reset();
     device_.Reset();
 }
 
-void Renderer::render(const Quat& head, float fov_horizontal_deg, float time_s) {
-    (void)time_s;
-    const float clear_color[4] = {0.02f, 0.02f, 0.03f, 1.0f};
-    context_->ClearRenderTargetView(render_target_.Get(), clear_color);
-    context_->ClearDepthStencilView(depth_view_.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
-
-    ID3D11RenderTargetView* targets[] = {render_target_.Get()};
-    context_->OMSetRenderTargets(1, targets, depth_view_.Get());
-    context_->OMSetDepthStencilState(depth_state_.Get(), 0);
-
-    D3D11_VIEWPORT viewport{};
-    viewport.Width = static_cast<float>(width_);
-    viewport.Height = static_cast<float>(height_);
-    viewport.MaxDepth = 1.0f;
-    context_->RSSetViewports(1, &viewport);
-    context_->RSSetState(rasterizer_.Get());
-
-    const UINT stride = sizeof(Vertex);
-    const UINT offset = 0;
-    ID3D11Buffer* buffers[] = {vertex_buffer_.Get()};
-    context_->IASetVertexBuffers(0, 1, buffers, &stride, &offset);
-    context_->IASetInputLayout(input_layout_.Get());
-    context_->VSSetShader(vertex_shader_.Get(), nullptr, 0);
-    context_->PSSetShader(pixel_shader_.Get(), nullptr, 0);
-    ID3D11SamplerState* samplers[] = {sampler_.Get()};
-    context_->PSSetSamplers(0, 1, samplers);
-    ID3D11Buffer* cb_buffers[] = {constant_buffer_.Get()};
-    context_->VSSetConstantBuffers(0, 1, cb_buffers);
-    context_->PSSetConstantBuffers(0, 1, cb_buffers);
-
-    const float aspect = static_cast<float>(width_) / static_cast<float>(height_);
-    const float fov_y =
-        2.0f * std::atan(std::tan(fov_horizontal_deg * kPi / 360.0f) / aspect);
-    const DirectX::XMMATRIX projection =
-        DirectX::XMMatrixPerspectiveFovLH(fov_y, aspect, 0.05f, 200.0f);
-
-    const DirectX::XMMATRIX view = camera_view_matrix(head, signs_);
-
-    DirectX::XMFLOAT4X4 matrix;
-    DirectX::XMStoreFloat4x4(&matrix, DirectX::XMMatrixTranspose(view * projection));
-    context_->UpdateSubresource(constant_buffer_.Get(), 0, nullptr, &matrix, 0, 0);
-
-    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    ID3D11Buffer* color_buffers[] = {screen_color_buffer_.Get()};
-    context_->PSSetConstantBuffers(2, 1, color_buffers);
-    for (const ScreenDraw& screen : screen_draws_) {
-        ID3D11ShaderResourceView* texture[] = {
-            screen.live_texture ? screen.live_texture.Get() : screen.label_texture.Get()};
-        context_->PSSetShaderResources(0, 1, texture);
-        // The label texture is drawn upright; only a live capture is rotated.
-        const ScreenConstants constants = make_screen_constants(
-            screen.color,
-            screen.live_texture ? screen.live_rotation : DesktopRotation::Identity);
-        context_->UpdateSubresource(screen_color_buffer_.Get(), 0, nullptr, &constants, 0, 0);
-        context_->Draw(6, screen.vertex_start);
+void Renderer::upload_screen_constants(ScreenDraw& screen) {
+    // The label texture is drawn upright; only a live capture is rotated (its
+    // rotation is Identity whenever there is no live texture).
+    const SurfaceUvTransform t = surface_uv_transform(screen.live_rotation);
+    ScreenConstants constants{};
+    for (int i = 0; i < 4; ++i) constants.color[i] = screen.color[i];
+    for (int i = 0; i < 3; ++i) {
+        constants.surface_u[i] = t.row0[i];
+        constants.surface_v[i] = t.row1[i];
     }
+    if (screen.uploaded_constants &&
+        std::memcmp(&*screen.uploaded_constants, &constants, sizeof(constants)) == 0) {
+        return;
+    }
+    context_->UpdateSubresource(screen.constants.Get(), 0, nullptr, &constants, 0, 0);
+    screen.uploaded_constants = constants;
+}
 
+bool Renderer::update_cursor_batch() {
+    if (!cursor_batch_dirty_) return true;
     // validate_layout limits the workspace to eight screens. Keep the cursor
-    // batch on the stack so a visible pointer does not allocate every frame.
+    // batch on the stack so a moving pointer does not allocate every frame.
     std::array<Vertex, 8 * 6> cursor_vertices;
-    std::array<size_t, 8> cursor_screens;
-    size_t cursor_count = 0;
+    cursor_count_ = 0;
     for (size_t index = 0; index < screen_draws_.size(); ++index) {
         const ScreenDraw& screen = screen_draws_[index];
         if (!screen.cursor_visible || !screen.cursor_view || !screen.live_texture ||
@@ -737,67 +962,181 @@ void Renderer::render(const Quat& head, float fov_horizontal_deg, float time_s) 
             screen.geometry, clipped_right, clipped_bottom, cursor_u1, cursor_v1);
         const Vertex bottom_left = interpolate_cursor_vertex(screen.geometry, clipped_left, clipped_bottom,
                                                               cursor_u0, cursor_v1);
-        const size_t vertex_start = cursor_count * 6;
+        const size_t vertex_start = cursor_count_ * 6;
         cursor_vertices[vertex_start + 0] = bottom_left;
         cursor_vertices[vertex_start + 1] = bottom_right;
         cursor_vertices[vertex_start + 2] = top_right;
         cursor_vertices[vertex_start + 3] = bottom_left;
         cursor_vertices[vertex_start + 4] = top_right;
         cursor_vertices[vertex_start + 5] = top_left;
-        cursor_screens[cursor_count++] = index;
+        cursor_screens_[cursor_count_++] = index;
+
+        CursorConstants constants{};
+        constants.u = static_cast<float>(screen.cursor_x) / screen.desktop_width;
+        constants.v = static_cast<float>(screen.cursor_y) / screen.desktop_height;
+        constants.width = static_cast<float>(screen.cursor_width) / screen.desktop_width;
+        constants.height = static_cast<float>(screen.cursor_height) / screen.desktop_height;
+        constants.mode = static_cast<uint32_t>(screen.cursor_mode);
+        context_->UpdateSubresource(screen.cursor_constants.Get(), 0, nullptr, &constants, 0, 0);
     }
-    if (cursor_count != 0) {
-        D3D11_MAPPED_SUBRESOURCE cursor_mapped{};
-        if (SUCCEEDED(context_->Map(cursor_vertex_buffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0,
-                                    &cursor_mapped))) {
-            std::memcpy(cursor_mapped.pData, cursor_vertices.data(),
-                        cursor_count * 6 * sizeof(Vertex));
-            context_->Unmap(cursor_vertex_buffer_.Get(), 0);
-            ID3D11Buffer* cursor_buffers[] = {cursor_vertex_buffer_.Get()};
-            context_->IASetVertexBuffers(0, 1, cursor_buffers, &stride, &offset);
-            context_->PSSetShader(cursor_pixel_shader_.Get(), nullptr, 0);
-            context_->OMSetDepthStencilState(cursor_depth_state_.Get(), 0);
-            const float blend_factor[4] = {};
-            context_->OMSetBlendState(cursor_blend_state_.Get(), blend_factor, 0xFFFFFFFFu);
-            ID3D11Buffer* cursor_constants[] = {cursor_constant_buffer_.Get()};
-            context_->PSSetConstantBuffers(1, 1, cursor_constants);
-            for (size_t cursor_index = 0; cursor_index < cursor_count; ++cursor_index) {
-                const ScreenDraw& screen = screen_draws_[cursor_screens[cursor_index]];
-                CursorConstants constants{};
-                constants.u = static_cast<float>(screen.cursor_x) / screen.desktop_width;
-                constants.v = static_cast<float>(screen.cursor_y) / screen.desktop_height;
-                constants.width = static_cast<float>(screen.cursor_width) / screen.desktop_width;
-                constants.height = static_cast<float>(screen.cursor_height) / screen.desktop_height;
-                constants.mode = static_cast<uint32_t>(screen.cursor_mode);
-                context_->UpdateSubresource(cursor_constant_buffer_.Get(), 0, nullptr, &constants,
-                                            0, 0);
-                const ScreenConstants screen_constants =
-                    make_screen_constants(screen.color, screen.live_rotation);
-                context_->UpdateSubresource(screen_color_buffer_.Get(), 0, nullptr,
-                                            &screen_constants, 0, 0);
-                ID3D11ShaderResourceView* textures[] = {screen.cursor_view.Get(),
-                                                        screen.live_texture.Get()};
-                context_->PSSetShaderResources(0, 2, textures);
-                context_->Draw(6, static_cast<UINT>(cursor_index * 6));
-            }
-            ID3D11ShaderResourceView* unbound[] = {nullptr, nullptr};
-            context_->PSSetShaderResources(0, 2, unbound);
-            context_->OMSetBlendState(nullptr, blend_factor, 0xFFFFFFFFu);
+    if (cursor_count_ != 0) {
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(context_->Map(cursor_vertex_buffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0,
+                                 &mapped))) {
+            return false;  // still dirty: no cursor this frame, retried on the next
         }
+        std::memcpy(mapped.pData, cursor_vertices.data(), cursor_count_ * 6 * sizeof(Vertex));
+        context_->Unmap(cursor_vertex_buffer_.Get(), 0);
+    }
+    cursor_batch_dirty_ = false;
+    return true;
+}
+
+void Renderer::render(const Quat& head, float fov_horizontal_deg, float time_s) {
+    (void)time_s;
+    picture_changed_ = false;
+    drawn_head_ = head;
+    drawn_fov_ = fov_horizontal_deg;
+    const float clear_color[4] = {0.02f, 0.02f, 0.03f, 1.0f};
+    context_->ClearRenderTargetView(render_target_.Get(), clear_color);
+    if (depth_test_) {
+        context_->ClearDepthStencilView(depth_view_.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
     }
 
+    ID3D11RenderTargetView* targets[] = {render_target_.Get()};
+    context_->OMSetRenderTargets(1, targets, depth_view_.Get());
+    context_->OMSetDepthStencilState(depth_test_ ? depth_state_.Get() : no_depth_state_.Get(), 0);
+
+    D3D11_VIEWPORT viewport{};
+    viewport.Width = static_cast<float>(width_);
+    viewport.Height = static_cast<float>(height_);
+    viewport.MaxDepth = 1.0f;
+    context_->RSSetViewports(1, &viewport);
+    context_->RSSetState(rasterizer_.Get());
+
+    const UINT stride = sizeof(Vertex);
+    const UINT offset = 0;
+    ID3D11Buffer* buffers[] = {vertex_buffer_.Get()};
+    context_->IASetVertexBuffers(0, 1, buffers, &stride, &offset);
+    context_->IASetInputLayout(input_layout_.Get());
+    ID3D11SamplerState* samplers[] = {sampler_.Get()};
+    context_->PSSetSamplers(0, 1, samplers);
+    ID3D11Buffer* cb_buffers[] = {constant_buffer_.Get()};
+    context_->VSSetConstantBuffers(0, 1, cb_buffers);
+
+    const float aspect = static_cast<float>(width_) / static_cast<float>(height_);
+    const float fov_y =
+        2.0f * std::atan(std::tan(fov_horizontal_deg * kPi / 360.0f) / aspect);
+    const DirectX::XMMATRIX projection =
+        DirectX::XMMatrixPerspectiveFovLH(fov_y, aspect, 0.05f, 200.0f);
+
+    const DirectX::XMMATRIX view = camera_view_matrix(head, signs_);
+
+    const DirectX::XMMATRIX view_projection = view * projection;
+    DirectX::XMFLOAT4X4 matrix;
+    DirectX::XMStoreFloat4x4(&matrix, DirectX::XMMatrixTranspose(view_projection));
+    context_->UpdateSubresource(constant_buffer_.Get(), 0, nullptr, &matrix, 0, 0);
+    DirectX::XMStoreFloat4x4(&matrix, view_projection);
+
+    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D11PixelShader* bound_shader = nullptr;
+    for (const size_t index : draw_order_) {
+        ScreenDraw& screen = screen_draws_[index];
+        screen.in_view = !outside_view(screen.geometry, matrix);
+        if (!screen.in_view) continue;
+        upload_screen_constants(screen);
+        const auto& seam_shader = sharp_text_ ? sharp_seam_pixel_shader_ : seam_pixel_shader_;
+        const auto& upright_shader = sharp_text_ ? sharp_pixel_shader_ : pixel_shader_;
+        const auto& rotated_shader = sharp_text_ ? sharp_rotated_pixel_shader_ : rotated_pixel_shader_;
+        ID3D11PixelShader* shader =
+            screen.seam_planes                                  ? seam_shader.Get()
+            : screen.live_rotation == DesktopRotation::Identity ? upright_shader.Get()
+                                                                : rotated_shader.Get();
+        if (shader != bound_shader) {
+            context_->VSSetShader(
+                screen.seam_planes ? seam_vertex_shader_.Get() : vertex_shader_.Get(), nullptr, 0);
+            context_->PSSetShader(shader, nullptr, 0);
+            bound_shader = shader;
+        }
+        ID3D11ShaderResourceView* texture[] = {
+            screen.live_texture ? screen.live_texture.Get() : screen.label_texture.Get()};
+        context_->PSSetShaderResources(0, 1, texture);
+        ID3D11Buffer* constants[] = {screen.constants.Get(), screen.seam_planes.Get()};
+        context_->PSSetConstantBuffers(2, 2, constants);
+        context_->Draw(6, screen.vertex_start);
+    }
+
+    if (!update_cursor_batch()) {
+        picture_changed_ = true;  // the cursor is missing: draw again
+        return;
+    }
+    if (cursor_count_ == 0) return;
+    ID3D11Buffer* cursor_buffers[] = {cursor_vertex_buffer_.Get()};
+    context_->IASetVertexBuffers(0, 1, cursor_buffers, &stride, &offset);
+    if (depth_test_) context_->OMSetDepthStencilState(cursor_depth_state_.Get(), 0);
+    const float blend_factor[4] = {};
+    context_->OMSetBlendState(cursor_blend_state_.Get(), blend_factor, 0xFFFFFFFFu);
+    for (size_t cursor_index = 0; cursor_index < cursor_count_; ++cursor_index) {
+        const ScreenDraw& screen = screen_draws_[cursor_screens_[cursor_index]];
+        if (!screen.in_view) continue;
+        // The screen's own draw above uploaded its colour and rotation.
+        const bool seam = screen.cursor_seam_planes.Get() != nullptr;
+        context_->VSSetShader(seam ? seam_vertex_shader_.Get() : vertex_shader_.Get(), nullptr, 0);
+        context_->PSSetShader(
+            seam ? seam_cursor_pixel_shader_.Get() : cursor_pixel_shader_.Get(), nullptr, 0);
+        ID3D11Buffer* constants[] = {screen.cursor_constants.Get(), screen.constants.Get(),
+                                     screen.cursor_seam_planes.Get()};
+        context_->PSSetConstantBuffers(1, 3, constants);
+        ID3D11ShaderResourceView* textures[] = {screen.cursor_view.Get(),
+                                                screen.live_texture.Get()};
+        context_->PSSetShaderResources(0, 2, textures);
+        context_->Draw(6, static_cast<UINT>(cursor_index * 6));
+    }
+    ID3D11ShaderResourceView* unbound[] = {nullptr, nullptr};
+    context_->PSSetShaderResources(0, 2, unbound);
+    context_->OMSetBlendState(nullptr, blend_factor, 0xFFFFFFFFu);
 }
 
 void Renderer::wait_for_frame() {
-    if (frame_latency_waitable_ != nullptr) {
-        WaitForSingleObjectEx(frame_latency_waitable_, 1000, FALSE);
+    if (!frame_slot_free_) {
+        if (frame_latency_waitable_ != nullptr) {
+            frame_slot_free_ =
+                WaitForSingleObjectEx(frame_latency_waitable_, 1000, FALSE) == WAIT_OBJECT_0;
+        } else {
+            frame_slot_free_ = true;
+        }
+        return;
     }
+    const auto before = std::chrono::steady_clock::now();
+    if (output_ && SUCCEEDED(output_->WaitForVBlank())) {
+        // A display that is switched off can return at once: draw every frame
+        // again rather than spin.
+        const bool early =
+            std::chrono::steady_clock::now() - before < std::chrono::microseconds(300);
+        early_vblanks_ = early ? early_vblanks_ + 1 : 0;
+        if (early_vblanks_ < 8) return;
+    }
+    output_.Reset();
+    early_vblanks_ = 0;
+}
+
+void Renderer::refresh_output() {
+    output_.Reset();
+    if (swapchain_ && FAILED(swapchain_->GetContainingOutput(&output_))) output_.Reset();
+}
+
+bool Renderer::picture_changes(const Quat& head, float fov_horizontal_deg) const {
+    if (picture_changed_ || fov_horizontal_deg != drawn_fov_ || width_ == 0) return true;
+    constexpr float kInvisiblePixels = 0.1f;
+    const float moved_deg = quat_angle_deg(quat_multiply(quat_conjugate(drawn_head_), head));
+    return !(moved_deg < kInvisiblePixels * fov_horizontal_deg / static_cast<float>(width_));
 }
 
 bool Renderer::present() {
     if (!swapchain_) {
         return false;
     }
+    frame_slot_free_ = false;
     return SUCCEEDED(swapchain_->Present(1, 0));
 }
 

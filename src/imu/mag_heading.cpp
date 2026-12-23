@@ -10,6 +10,8 @@ namespace {
 constexpr float kPi = 3.14159265358979323846f;
 constexpr float kDegPerRad = 180.0f / kPi;
 constexpr float kRadPerDeg = kPi / 180.0f;
+// Averages the magnetometer's noise out of the error a recenter absorbs.
+constexpr float kErrorMeanTauS = 1.0f;
 
 float wrap_pi(float a) {
     while (a > kPi) {
@@ -821,7 +823,11 @@ void MagHeadingLock::reset() {
     ref_dip_deg_ = 0.0f;
     rejected_s_ = 0.0f;
     rej_stable_ = false;
+    have_home_ = false;
+    home_match_s_ = 0.0f;
+    home_returns_ = 0;
     error_deg_ = 0.0f;
+    error_mean_deg_ = 0.0f;
     have_error_ = false;
     integral_degs_ = 0.0f;
     field_ut_ = 0.0f;
@@ -843,6 +849,34 @@ void MagHeadingLock::begin_acquire() {
     have_error_ = false;
 }
 
+void MagHeadingLock::note_recenter() {
+    have_home_ = false;
+    home_match_s_ = 0.0f;
+    if (cfg_.observe_only || state_ == State::acquiring) {
+        return;
+    }
+    if (state_ == State::disturbed) {
+        // The error since the last good sample is unknown, and returning to the
+        // old reference would pull the view off its new centre by all of it.
+        // Straight ahead is what it is now: take a new reference.
+        state_ = State::acquiring;
+        begin_acquire();
+        rejected_s_ = 0.0f;
+        integral_degs_ = 0.0f;
+        error_deg_ = 0.0f;
+        error_mean_deg_ = 0.0f;
+        return;
+    }
+    // An integral wound up by a large error belongs to that error; a small
+    // one is a learned rate and stays.
+    if (std::fabs(error_mean_deg_) > 1.0f) {
+        integral_degs_ = 0.0f;
+    }
+    ref_heading_rad_ = wrap_pi(ref_heading_rad_ + error_mean_deg_ * kRadPerDeg);
+    error_deg_ -= error_mean_deg_;
+    error_mean_deg_ = 0.0f;
+}
+
 float MagHeadingLock::update(const Vec3& b, bool fresh, float head_rate_degs, float dt) {
     since_fresh_s_ += dt;
     if (fresh) {
@@ -854,6 +888,28 @@ float MagHeadingLock::update(const Vec3& b, bool fresh, float head_rate_degs, fl
         since_fresh_s_ = 0.0f;
         const bool usable = horizontal >= cfg_.min_horizontal_ut && field_ut_ > 1.0f &&
                             head_rate_degs <= cfg_.max_turn_rate_degs;
+        // The remembered reference explains this field and heading.
+        const auto matches_home = [&](float field, float dip, float at_heading) {
+            return have_home_ && cfg_.home_return_s > 0.0f &&
+                   std::fabs(field - home_field_ut_) <= cfg_.field_tolerance * home_field_ut_ &&
+                   std::fabs(dip - home_dip_deg_) <= cfg_.dip_tolerance_deg &&
+                   std::fabs(wrap_pi(at_heading - home_heading_rad_)) * kDegPerRad <=
+                       cfg_.max_plausible_error_deg;
+        };
+        const auto return_home = [&] {
+            ref_heading_rad_ = home_heading_rad_;
+            ref_field_ut_ = home_field_ut_;
+            ref_dip_deg_ = home_dip_deg_;
+            have_home_ = false;
+            home_match_s_ = 0.0f;
+            rejected_s_ = 0.0f;
+            integral_degs_ = 0.0f;
+            state_ = State::locked;
+            error_deg_ = wrap_pi(heading - ref_heading_rad_) * kDegPerRad;
+            error_mean_deg_ = error_deg_;
+            have_error_ = usable;
+            ++home_returns_;
+        };
 
         if (state_ == State::acquiring) {
             if (usable) {
@@ -870,6 +926,10 @@ float MagHeadingLock::update(const Vec3& b, bool fresh, float head_rate_degs, fl
                     state_ = State::locked;
                     rejected_s_ = 0.0f;
                     integral_degs_ = 0.0f;
+                    error_mean_deg_ = 0.0f;
+                    if (matches_home(ref_field_ut_, ref_dip_deg_, ref_heading_rad_)) {
+                        return_home();
+                    }
                 }
             }
         } else {
@@ -878,9 +938,14 @@ float MagHeadingLock::update(const Vec3& b, bool fresh, float head_rate_degs, fl
                 std::fabs(dip_deg_ - ref_dip_deg_) <= cfg_.dip_tolerance_deg;
             const float err = wrap_pi(heading - ref_heading_rad_) * kDegPerRad;
             if (usable && field_ok && std::fabs(err) <= cfg_.max_plausible_error_deg) {
+                // Back from a disturbance the old mean says nothing.
+                const float blend =
+                    state_ == State::locked ? std::min(1.0f, sample_dt / kErrorMeanTauS) : 1.0f;
                 state_ = State::locked;
                 rejected_s_ = 0.0f;
+                home_match_s_ = 0.0f;
                 error_deg_ = err;
+                error_mean_deg_ += (err - error_mean_deg_) * blend;
                 have_error_ = true;
                 const float k = std::min(1.0f, sample_dt / cfg_.reference_tau_s);
                 ref_field_ut_ += (field_ut_ - ref_field_ut_) * k;
@@ -892,6 +957,9 @@ float MagHeadingLock::update(const Vec3& b, bool fresh, float head_rate_degs, fl
                 state_ = State::disturbed;
                 have_error_ = false;
                 const float head_now = heading;
+                home_match_s_ = matches_home(field_ut_, dip_deg_, heading)
+                                    ? home_match_s_ + std::min(sample_dt, 0.1f)
+                                    : 0.0f;
                 if (rejected_s_ <= 0.0f) {
                     rej_field_ = field_ut_;
                     rej_dip_ = dip_deg_;
@@ -908,8 +976,20 @@ float MagHeadingLock::update(const Vec3& b, bool fresh, float head_rate_degs, fl
                     rejected_s_ = 0.0f;
                 }
                 rejected_s_ += sample_dt;
-                if (rejected_s_ >= cfg_.reacquire_s) {
+                if (home_match_s_ > 0.0f && home_match_s_ >= cfg_.home_return_s) {
+                    return_home();
+                } else if (rejected_s_ >= cfg_.reacquire_s) {
                     ++reacquisitions_;
+                    // Only a foreign field makes the old reference worth
+                    // keeping: with a matching field and an implausible
+                    // heading it is the reference itself that is stale.
+                    if (!have_home_ && !field_ok) {
+                        have_home_ = true;
+                        home_heading_rad_ = ref_heading_rad_;
+                        home_field_ut_ = ref_field_ut_;
+                        home_dip_deg_ = ref_dip_deg_;
+                    }
+                    home_match_s_ = 0.0f;
                     state_ = State::acquiring;
                     begin_acquire();
                     rejected_s_ = 0.0f;
@@ -917,6 +997,7 @@ float MagHeadingLock::update(const Vec3& b, bool fresh, float head_rate_degs, fl
             } else {
                 // Fast rotation or weak horizontal field: skip, keep state.
                 have_error_ = false;
+                home_match_s_ = 0.0f;
             }
         }
     }
@@ -938,6 +1019,7 @@ float MagHeadingLock::update(const Vec3& b, bool fresh, float head_rate_degs, fl
     // sample re-measures it, but between samples the loop must not keep
     // pushing against an error it has already partly removed.
     error_deg_ += step_deg;
+    error_mean_deg_ += step_deg;
     total_correction_deg_ += step_deg;
     return step_deg * kRadPerDeg;
 }

@@ -97,7 +97,7 @@ void test_engine_protocol() {
         gt::kEngineMessageTogglePitch, gt::kEngineMessageReloadLayout,
         gt::kEngineMessageSetStabilise, gt::kEngineMessageSetDimMode,
         gt::kEngineMessageSetScreenBrightness, gt::kEngineMessageSetNightTint,
-        gt::kEngineMessageCursorToCenter,
+        gt::kEngineMessageCursorToCenter, gt::kEngineMessageSetSharpText,
     };
     std::set<unsigned> seen;
     bool all_private = true;
@@ -382,6 +382,75 @@ void test_engine_commands() {
     check(gt::display_scale_choice_index(0) == 0 && gt::display_scale_choice_index(100) == 1 &&
               gt::display_scale_choice_index(175) == 4 && gt::display_scale_choice_index(200) == -1,
           "screen scaling choices map to segment indices; 200% is not offered");
+
+    // Refresh rate (--refresh-hz): only when it differs from the engine default.
+    check(gt::build_engine_launch_command(engine, working, layout, calibration, status, engine_log, telemetry,
+                                          gt::LaunchMode::Workspace, true, -1, 0.0f, command, error) &&
+              !has_flag(command.arguments, gt::kEngineArgRefreshHz),
+          "120 Hz is the engine default and passes no --refresh-hz");
+    gt::EngineOptions refresh_options;
+    refresh_options.refresh_hz = 60;
+    for (const gt::LaunchMode mode : {gt::LaunchMode::Workspace, gt::LaunchMode::Preview}) {
+        check(gt::build_engine_launch_command(engine, working, layout, calibration, status, engine_log, telemetry,
+                                              mode, true, -1, 0.0f, command, error, gt::ViewComfort{},
+                                              refresh_options) &&
+                  value_after(command.arguments, gt::kEngineArgRefreshHz) == "60",
+              "battery saver passes --refresh-hz 60 to workspace and preview");
+    }
+    check(refresh_options != gt::EngineOptions{}, "a refresh rate change is a preference change");
+    for (const int bad : {0, 90, 144}) {
+        refresh_options.refresh_hz = bad;
+        check(!gt::build_engine_launch_command(engine, working, layout, calibration, status, engine_log,
+                                               telemetry, gt::LaunchMode::Workspace, true, -1, 0.0f, command,
+                                               error, gt::ViewComfort{}, refresh_options) &&
+                  error.find("refresh rate") != std::string::npos,
+              "a refresh rate outside 120/60 is rejected");
+    }
+    int parsed_hz = 7;
+    check(gt::parse_engine_refresh_hz("120", parsed_hz) && parsed_hz == 120 &&
+              gt::parse_engine_refresh_hz("60", parsed_hz) && parsed_hz == 60,
+          "the engine reads the refresh rates the controller sends");
+    for (const char* bad : {"", "fast", "120hz", "29", "241", "-120", "99999999999999999999"}) {
+        check(!gt::parse_engine_refresh_hz(bad, parsed_hz) && parsed_hz == 60,
+              "the engine refuses a malformed or out-of-range --refresh-hz");
+    }
+
+    // The "Exact 120 Hz" row: never offers an action that cannot work.
+    {
+        using Tone = gt::ExactRefreshView::Tone;
+        gt::ExactRefreshState exact;
+        gt::ExactRefreshView view = gt::exact_refresh_view(exact);
+        check(view.action.empty() && view.badge == L"Off" && !view.enabled,
+              "exact 120 Hz: without the driver there is nothing to press");
+        exact.driver_ready = true;
+        view = gt::exact_refresh_view(exact);
+        check(view.enabled && !view.removes && view.action == L"Enable exact 120 Hz" &&
+                  view.detail.find(L"administrator") != std::wstring::npos,
+              "exact 120 Hz: off offers the button and names the permission prompt");
+        exact.engine_busy = true;
+        view = gt::exact_refresh_view(exact);
+        check(!view.enabled && view.detail.find(L"Stop the engine") != std::wstring::npos,
+              "exact 120 Hz: refused while the engine runs, with the reason");
+        exact.engine_busy = false;
+        exact.working = true;
+        check(!gt::exact_refresh_view(exact).enabled, "exact 120 Hz: no second helper while one runs");
+        exact.working = false;
+        exact.registered = true;
+        view = gt::exact_refresh_view(exact);
+        check(view.tone == Tone::Ok && view.badge == L"On" && view.action.empty(),
+              "exact 120 Hz: a mode registered by other software is on, with no undo offered");
+        exact.ours = true;
+        view = gt::exact_refresh_view(exact);
+        check(view.removes && view.enabled && view.action == L"Turn off", "exact 120 Hz: our own mode can be undone");
+        exact.restart_needed = true;
+        view = gt::exact_refresh_view(exact);
+        check(view.tone == Tone::Warning && view.badge == L"Restart Windows" && !view.removes &&
+                  view.action == L"Try again",
+              "exact 120 Hz: a pending restart is not shown as on");
+        exact.registered = false;
+        view = gt::exact_refresh_view(exact);
+        check(view.tone == Tone::Warning && view.action.empty(), "exact 120 Hz: a pending undo only waits for Windows");
+    }
 
     // Heading-lock status keys -> Tracking page badge state.
     const auto lock_of = [&](const std::string& text) {
@@ -1093,6 +1162,115 @@ void test_session_logs(const std::filesystem::path& directory) {
           "byte formatting is human readable");
 }
 
+// What the two tail readers did before they stopped copying every line; the
+// current ones must give the same answer on any text.
+std::vector<std::string> all_lines(const std::string& text) {
+    std::vector<std::string> lines;
+    std::string current;
+    for (const char character : text) {
+        if (character == '\n') {
+            lines.push_back(current);
+            current.clear();
+        } else if (character != '\r') {
+            current.push_back(character);
+        }
+    }
+    if (!current.empty()) {
+        lines.push_back(current);
+    }
+    return lines;
+}
+
+std::string reference_last_lines(const std::string& text, size_t count) {
+    const std::vector<std::string> lines = all_lines(text);
+    std::string joined;
+    for (size_t i = lines.size() > count ? lines.size() - count : 0; i < lines.size(); ++i) {
+        if (!joined.empty()) {
+            joined += '\n';
+        }
+        joined += lines[i];
+    }
+    return joined;
+}
+
+// Newest row that parses on its own under the first header of the text.
+bool reference_telemetry(const std::string& text, gt::TelemetrySample& sample) {
+    const std::vector<std::string> lines = all_lines(text);
+    std::string header;
+    for (const std::string& line : lines) {
+        if (line.find("elapsed_s") != std::string::npos) {
+            header = line + "\n";
+            break;
+        }
+    }
+    std::string ignored;
+    for (auto line = lines.rbegin(); line != lines.rend(); ++line) {
+        if (!line->empty() && line->find("elapsed_s") == std::string::npos &&
+            gt::parse_telemetry_tail(header + *line + "\n", sample, ignored)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void check_tail_readers() {
+    uint32_t seed = 88172645u;
+    const auto next = [&seed](uint32_t range) {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        return seed % range;
+    };
+    const std::string header =
+        "elapsed_s,tick_100us,gx_raw,gy_raw,gz_raw,bias_x,bias_y,bias_z,view_yaw_deg,view_pitch_deg,"
+        "view_roll_deg,still,rest,adapt_state,corrected_rate_degs,stillness_degs,accel_dev_mps2,escape_rollbacks";
+    int different_lines = 0;
+    int different_rows = 0;
+    int parsed_rows = 0;
+    for (int round = 0; round < 4000; ++round) {
+        std::string text;
+        const uint32_t pieces = next(14);
+        for (uint32_t i = 0; i < pieces; ++i) {
+            switch (next(7)) {
+                case 0:
+                    text += header;
+                    break;
+                case 1:
+                    break;  // an empty line
+                case 2:
+                    text += "1.5,garbage";
+                    break;
+                case 3:
+                    text += "\r";
+                    break;
+                default:
+                    text += std::to_string(next(9000)) + ".25,7,0.1,0.2,0.3,0,0,0," + std::to_string(next(90)) +
+                            ".5,1,2,1,0,1,0.1,0.2,0.3,0";
+                    break;
+            }
+            if (i + 1 < pieces || next(3) != 0) {
+                text += next(2) == 0 ? "\n" : "\r\n";
+            }
+        }
+        for (const size_t count : {size_t{1}, size_t{3}, size_t{8}}) {
+            different_lines += gt::last_lines(text, count) != reference_last_lines(text, count) ? 1 : 0;
+        }
+        gt::TelemetrySample expected;
+        gt::TelemetrySample actual;
+        std::string ignored;
+        const bool expected_ok = reference_telemetry(text, expected);
+        const bool actual_ok = gt::parse_telemetry_tail(text, actual, ignored);
+        parsed_rows += actual_ok ? 1 : 0;
+        if (expected_ok != actual_ok ||
+            (actual_ok && (expected.elapsed_s != actual.elapsed_s || expected.yaw_deg != actual.yaw_deg))) {
+            ++different_rows;
+        }
+    }
+    check(different_lines == 0, "last_lines equals splitting the whole text (12000 random cases)");
+    check(different_rows == 0 && parsed_rows > 1000,
+          "the telemetry tail finds the same newest row as splitting the whole text (4000 random texts)");
+}
+
 void test_telemetry() {
     std::printf("app_selftest: telemetry tail reader\n");
     gt::TelemetrySample sample;
@@ -1122,6 +1300,7 @@ void test_telemetry() {
               std::fabs(sample.yaw_deg - 10.0f) < 1e-4f &&
               std::fabs(sample.elapsed_s - 5.5) < 1e-6,
           "columns are mapped by header name when they move");
+    check_tail_readers();
     check(!gt::parse_telemetry_tail("", sample, error), "an empty file reports no rows");
     check(!gt::parse_telemetry_tail(header + "\n", sample, error),
           "a header without rows reports no rows");
@@ -1321,11 +1500,16 @@ void test_orbit() {
 void test_view_comfort(const std::filesystem::path& directory) {
     std::printf("app_selftest: view comfort (stabilisation, dimming, night tint)\n");
     std::string error;
+    // Explorer drops auto-hide during the takeover: the controller must not
+    // hand that back as the user's choice.
+    check(gt::taskbar_state_to_restore(1, 0) == 1 && gt::taskbar_state_to_restore(0, 1) == 1 &&
+              gt::taskbar_state_to_restore(0, 0) == 0 && gt::taskbar_state_to_restore(1, 1) == 1,
+          "taskbar auto-hide dropped by the takeover is still restored");
     const gt::ViewComfort defaults;
     check(gt::validate_view_comfort(defaults, error), "default view comfort validates");
     check(defaults.stabilise_level == 2 && defaults.dim_mode == gt::DimMode::Off &&
-              !defaults.night_tint,
-          "defaults: medium stabilisation, dimming and night tint off");
+              !defaults.night_tint && !defaults.sharp_text,
+          "defaults: medium stabilisation, dimming, night tint and sharper text off");
     std::vector<std::string> args;
     gt::append_view_comfort_args(defaults, args);
     check(args.empty(), "default comfort adds no engine switches (historical command line)");
@@ -1369,6 +1553,7 @@ void test_view_comfort(const std::filesystem::path& directory) {
     manual.screen_brightness_pct = {60, 100, 35, 100, 100, 100, 100, 10};
     manual.night_tint = true;
     manual.night_tint_pct = 70;
+    manual.sharp_text = true;
     gt::ViewComfort parsed;
     check(round_trip(manual, parsed) && parsed == manual,
           "ultra + manual dimming + night tint round-trip through the engine switches");
@@ -1388,6 +1573,13 @@ void test_view_comfort(const std::filesystem::path& directory) {
         gt::ViewComfort target;
         check(!gt::parse_view_comfort_arg(2, argv, index, target, handled, error) && handled,
               "malformed brightness list is rejected");
+        char sharp[] = "--sharp-text";
+        char maybe[] = "maybe";
+        char* bad_argv[] = {sharp, maybe};
+        index = 0;
+        check(!gt::parse_view_comfort_arg(2, bad_argv, index, target, handled, error) && handled &&
+                  !target.sharp_text,
+              "sharper text accepts only on and off");
     }
 
     // Maths the renderer uses.
@@ -1517,13 +1709,15 @@ void test_ui_model(const std::filesystem::path& directory) {
     custom.engine.predict_ms = 20;
     custom.engine.mag_track_hard_iron = true;
     custom.engine.display_scale_pct = 125;
+    custom.engine.refresh_hz = 60;
     std::string error;
     gt::AppConfig loaded;
     check(gt::save_app_config(directory / "ui-prefs.json", custom, error) &&
               gt::load_app_config(directory / "ui-prefs.json", loaded, error) &&
               loaded.onboarding_complete && loaded.theme == gt::ThemeMode::System &&
               loaded.last_page == gt::AppPage::Diagnostics && loaded.engine.predict_ms == 20 &&
-              loaded.engine.mag_track_hard_iron && loaded.engine.display_scale_pct == 125,
+              loaded.engine.mag_track_hard_iron && loaded.engine.display_scale_pct == 125 &&
+              loaded.engine.refresh_hz == 60,
           "guide completion, theme, last page and engine options round-trip through app.json");
     check(defaults.engine.display_scale_pct == 0, "screen scaling defaults to 0 (Windows default)");
     write_text(directory / "ui-legacy.json", "{\"version\": 1, \"close_to_tray\": false}\n");
@@ -1561,6 +1755,17 @@ void test_ui_model(const std::filesystem::path& directory) {
           "a non-integer prediction horizon is rejected");
     check(gt::load_app_config(directory / "ui-legacy.json", loaded, error) && loaded.engine.display_scale_pct == 0,
           "an app.json without display_scale_pct loads with Windows default scaling");
+    check(defaults.engine.refresh_hz == 120 && loaded.engine.refresh_hz == 120,
+          "the refresh rate defaults to 120 Hz, also for an app.json without the key");
+    for (const char* bad : {"144", "0", "\"60\"", "60.5", "null"}) {
+        write_text(directory / "ui-refresh-bad.json",
+                   std::string("{\"version\": 1, \"engine_options\": {\"predict_ms\": 20, \"refresh_hz\": ") + bad +
+                       "}}\n");
+        loaded = gt::AppConfig{};
+        check(gt::load_app_config(directory / "ui-refresh-bad.json", loaded, error) &&
+                  loaded.engine.refresh_hz == 120 && loaded.engine.predict_ms == 20,
+              "an unusable refresh_hz falls back to 120 and the other preferences load");
+    }
     for (const char* bad : {"200", "130", "-125", "50"}) {
         write_text(directory / "ui-scale-bad.json",
                    std::string("{\"version\": 1, \"engine_options\": {\"display_scale_pct\": ") + bad + "}}\n");
@@ -2053,17 +2258,48 @@ void test_animation() {
           "a hidden or minimized window runs no animation timer, even with a stale frame request");
     demand.wants_frames = false;
     demand.starting = true;
-    demand.toast = true;
     demand.animating = true;
     demand.transition = true;
     demand.fade_pending = true;
     check(!gt::anim::animation_timer_wanted(demand), "nothing keeps the timer alive while the window cannot paint");
     demand.window_paints = true;
-    demand.toast = false;
     demand.animating = false;
     demand.transition = false;
     demand.fade_pending = false;
     check(gt::anim::animation_timer_wanted(demand), "an engine start still animates while the window is shown");
+}
+
+// Status collection: nothing for a hidden window, and only what a page draws.
+void check_health_plan() {
+    gt::HealthInputs inputs;
+    inputs.files_due = true;
+    inputs.devices_due = true;
+    inputs.engine_busy = true;
+    inputs.window_shown = false;
+    for (int page = 0; page < gt::kAppPageCount; ++page) {
+        inputs.page = static_cast<gt::AppPage>(page);
+        const gt::HealthPlan plan = gt::health_plan(inputs);
+        check(!plan.displays_and_files && !plan.devices && !plan.telemetry && !plan.engine_log,
+              "a hidden window collects no status, whatever is due");
+    }
+    inputs.window_shown = true;
+    inputs.page = gt::AppPage::Diagnostics;
+    gt::HealthPlan plan = gt::health_plan(inputs);
+    check(plan.displays_and_files && plan.devices && plan.telemetry && plan.engine_log,
+          "the Diagnostics page collects everything that is due");
+    inputs.engine_busy = false;
+    plan = gt::health_plan(inputs);
+    check(plan.telemetry && plan.engine_log, "Diagnostics shows the last run's files after the engine stopped");
+    inputs.page = gt::AppPage::Home;
+    plan = gt::health_plan(inputs);
+    check(!plan.telemetry && !plan.engine_log && plan.displays_and_files,
+          "Home without an engine reads neither telemetry nor the log");
+    inputs.engine_busy = true;
+    check(gt::health_plan(inputs).telemetry, "Home shows live head angles while the engine runs");
+    inputs.files_due = false;
+    inputs.devices_due = false;
+    plan = gt::health_plan(inputs);
+    check(!plan.displays_and_files && !plan.devices, "checks that are not due wait");
 }
 
 // Stand-in for the AppState members the pointer helpers touch.
@@ -2589,6 +2825,7 @@ int main() {
     test_calibration_guide();
     test_onboarding(directory);
     test_animation();
+    check_health_plan();
     test_ui_input();
 
     std::filesystem::remove_all(directory, directory_error);

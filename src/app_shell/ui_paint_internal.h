@@ -55,6 +55,9 @@ enum EngineHelpRow : int {
     kRowHeadingLock = 23,
     kRowMagTrack = 24,
     kRowDisplayScale = 25,
+    kRowRefreshHz = 26,
+    kRowExactRefresh = 27,
+    kRowSharpText = 28,
 };
 
 // Fixed rows inside kHelpTools.
@@ -192,6 +195,8 @@ void paint_comfort(Ui& ui, const RECT& content);
 void paint_tracking(Ui& ui, const RECT& content);
 void paint_diagnostics(Ui& ui, const RECT& content);
 void paint_settings(Ui& ui, const RECT& content);
+// Settings page card in its own file (ui_page_refresh.cpp); returns its bottom.
+int settings_card_refresh(Ui& ui, int left, int top, int width);
 // Header actions for the pages that have them (right-aligned at right).
 // title_right: where the page title ends; the "Unsaved changes" badge is
 // dropped rather than drawn over it in a narrow window (Revert still shows).

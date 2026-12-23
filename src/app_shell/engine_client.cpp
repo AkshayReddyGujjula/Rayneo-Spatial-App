@@ -1,5 +1,7 @@
 #include "app_shell/engine_client.h"
 
+#include "app_shell/process_power.h"
+
 #include "app/engine_protocol.h"
 #include "app_shell/clock.h"
 #include "app_shell/paths.h"
@@ -210,6 +212,7 @@ bool EngineClient::launch(const EngineLaunchCommand& command, std::string& error
     PROCESS_INFORMATION process_info{};
     std::wstring command_line = widen_utf8(command.command_line);
     std::wstring working_directory = widen_utf8(command.working_directory);
+    const EcoPause full_speed;
     const BOOL created = CreateProcessW(
         nullptr, command_line.data(), nullptr, nullptr, log_handle != INVALID_HANDLE_VALUE,
         CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, nullptr,
@@ -506,6 +509,7 @@ bool EngineClient::launch_tool(const std::filesystem::path& tool,
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
     PROCESS_INFORMATION process_info{};
+    const EcoPause full_speed;
     if (!CreateProcessW(nullptr, wide_command.data(), nullptr, nullptr, FALSE,
                         CREATE_NEW_CONSOLE | CREATE_UNICODE_ENVIRONMENT, nullptr,
                         working_directory.empty() ? nullptr : working_directory.c_str(), &startup,

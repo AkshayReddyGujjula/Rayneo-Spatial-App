@@ -310,6 +310,14 @@ public:
         // rejected forever.
         float reacquire_s = 8.0f;
         float reacquire_stability_deg = 2.0f;
+        // The reference that a re-acquisition replaces is remembered. When its
+        // field (|B| and dip) is back for this long, it is used again, so the
+        // heading returns to exactly where it was. Without it, putting the
+        // glasses down for a few minutes cost the absolute heading: the lock
+        // learned the desk's field, then rejected the worn one for over a
+        // minute and finally re-learned it several degrees off (worn session
+        // 2026-12-14, bug 46). 0 disables.
+        float home_return_s = 1.0f;
         // Slow tracking of the reference magnitude/dip while locked.
         float reference_tau_s = 120.0f;
         // An error this large while the field passes every gate means the
@@ -327,6 +335,14 @@ public:
 
     void configure(const Config& cfg);
     void reset();
+
+    // The wearer declared the current view to be the centre. What the lock
+    // would still have corrected must not move that new centre afterwards, so
+    // the remaining (averaged) error goes into the reference, and a remembered
+    // earlier reference, which belongs to the old centre, is forgotten.
+    void note_recenter();
+    // Times the lock went back to the remembered reference.
+    uint32_t home_returns() const { return home_returns_; }
 
     // Feeds the online hard-iron tracker with one raw sample and returns the
     // hard-iron offset to use for it (the stored calibration when tracking is
@@ -383,7 +399,16 @@ private:
     float rej_heading_ = 0.0f;
     bool rej_stable_ = false;
 
+    // The reference in use before the last re-acquisition(s).
+    bool have_home_ = false;
+    float home_heading_rad_ = 0.0f;
+    float home_field_ut_ = 0.0f;
+    float home_dip_deg_ = 0.0f;
+    float home_match_s_ = 0.0f;
+    uint32_t home_returns_ = 0;
+
     float error_deg_ = 0.0f;
+    float error_mean_deg_ = 0.0f;  // error_deg_ averaged over about a second
     bool have_error_ = false;
     float integral_degs_ = 0.0f;
     float field_ut_ = 0.0f;

@@ -26,13 +26,15 @@ target_include_directories(rayneo_layout PUBLIC src)
 target_link_libraries(rayneo_layout PUBLIC nlohmann_json::nlohmann_json)
 
 add_library(rayneo_vdd STATIC
+  src/vdd/custom_mode.cpp
   src/vdd/display_config.cpp
   src/vdd/display_scale.cpp
+  src/vdd/refresh_rate.cpp
   src/vdd/vdd_client.cpp
   src/vdd/workspace_reload.cpp
 )
 target_include_directories(rayneo_vdd PUBLIC src)
-target_link_libraries(rayneo_vdd PUBLIC setupapi cfgmgr32)
+target_link_libraries(rayneo_vdd PUBLIC setupapi cfgmgr32 advapi32)
 
 add_library(rayneo_capture STATIC
   src/capture/desktop_duplication.cpp
@@ -42,6 +44,7 @@ target_link_libraries(rayneo_capture PUBLIC d3d11 dxgi)
 
 add_library(rayneo_core STATIC
   src/imu/gt_protocol.cpp
+  src/imu/raw_log.cpp
   src/imu/gt_hid.cpp
   src/imu/fusion.cpp
   src/imu/orientation_calibration.cpp
@@ -56,18 +59,34 @@ target_link_libraries(rayneo_core PUBLIC hidapi::hidapi)
 add_executable(imu_replay src/tools/imu_replay.cpp)
 target_link_libraries(imu_replay PRIVATE rayneo_core)
 
+# Cost of the IMU worker per sample against a fake hidapi defined in the
+# bench itself: no device, no hidapi link. A measurement, not a test.
+add_executable(imu_bench
+  src/tools/imu_bench.cpp
+  src/imu/imu_source.cpp
+  src/imu/gt_protocol.cpp
+  src/imu/raw_log.cpp
+  src/imu/gt_hid.cpp
+  src/imu/fusion.cpp
+  src/imu/pose_estimator.cpp
+  src/imu/mag_heading.cpp
+)
+target_include_directories(imu_bench PRIVATE src $<TARGET_PROPERTY:hidapi::hidapi,INTERFACE_INCLUDE_DIRECTORIES>)
+
 add_executable(gt_imu_probe src/tools/gt_imu_probe.cpp)
 target_link_libraries(gt_imu_probe PRIVATE rayneo_core)
 
 add_executable(spatial_desk
   src/app/spatial_desk.cpp
   src/app/engine_protocol.cpp
+  src/app/housekeeping.cpp
   src/app/view_comfort.cpp
   src/imu/imu_source.cpp
   src/render/camera.cpp
   src/render/renderer.cpp
+  src/render/screen_visibility.cpp
 )
-target_link_libraries(spatial_desk PRIVATE rayneo_core rayneo_layout rayneo_vdd rayneo_capture d3d11 dxgi d3dcompiler user32 gdi32)
+target_link_libraries(spatial_desk PRIVATE rayneo_core rayneo_layout rayneo_vdd rayneo_capture d3d11 dxgi user32 gdi32)
 
 # Controller application model: no windows, covered by app_selftest.
 # It owns the preference file, the layout editing rules, the engine command
@@ -100,11 +119,15 @@ add_library(rayneo_app_ui STATIC
   src/app_shell/diagnostics.cpp
   src/app_shell/engine_client.cpp
   src/app_shell/paths.cpp
+  src/app_shell/process_power.cpp
+  src/app_shell/refresh_setup.cpp
   src/app_shell/tray_icon.cpp
   src/app_shell/ui_onboarding.cpp
   src/app_shell/ui_page_layout.cpp
+  src/app_shell/ui_page_refresh.cpp
   src/app_shell/ui_pages.cpp
   src/app_shell/ui_paint.cpp
+  src/app_shell/ui_retained.cpp
   src/app_shell/ui_theme.cpp
   src/app_shell/ui_widgets.cpp
 )
@@ -117,6 +140,16 @@ target_compile_definitions(rayneo_app_ui PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
 add_executable(ui_snapshot src/tools/ui_snapshot.cpp)
 target_link_libraries(ui_snapshot PRIVATE rayneo_app_ui)
 add_test(NAME ui_snapshot COMMAND ui_snapshot)
+
+# Cost of the controller's periodic status collectors (informational).
+add_executable(shell_bench src/tools/shell_bench.cpp)
+target_link_libraries(shell_bench PRIVATE rayneo_app_ui)
+
+# CPU and memory of a running controller, shown and hidden (informational).
+add_executable(controller_probe src/tools/controller_probe.cpp)
+target_include_directories(controller_probe PRIVATE src)
+target_compile_definitions(controller_probe PRIVATE NOMINMAX)
+target_link_libraries(controller_probe PRIVATE user32 shell32 psapi)
 
 # The controller is a GUI application; spatial_desk.exe stays the renderer engine.
 # The resource script is compiled only when a resource compiler is available
@@ -185,11 +218,17 @@ target_link_libraries(vdd_selftest PRIVATE rayneo_vdd)
 add_test(NAME vdd_selftest COMMAND vdd_selftest)
 
 add_executable(capture_smoketest src/tools/capture_smoketest.cpp)
-target_link_libraries(capture_smoketest PRIVATE rayneo_capture)
+target_link_libraries(capture_smoketest PRIVATE rayneo_capture dwmapi)
+
+# Informational timing of the engine's background jobs (no pass/fail).
+add_executable(loop_bench src/tools/loop_bench.cpp src/app/housekeeping.cpp)
+target_link_libraries(loop_bench PRIVATE rayneo_vdd)
 
 add_executable(view_selftest
   src/tools/view_selftest.cpp
+  src/app/housekeeping.cpp
   src/render/camera.cpp
+  src/render/screen_visibility.cpp
 )
 target_link_libraries(view_selftest PRIVATE rayneo_core rayneo_layout)
 add_test(NAME view_selftest COMMAND view_selftest "${CMAKE_SOURCE_DIR}/scratch")
@@ -197,3 +236,22 @@ add_test(NAME view_selftest COMMAND view_selftest "${CMAKE_SOURCE_DIR}/scratch")
 add_executable(app_selftest src/tools/app_selftest.cpp)
 target_link_libraries(app_selftest PRIVATE rayneo_app_model)
 add_test(NAME app_selftest COMMAND app_selftest)
+
+# The original capture and draw code, kept as the reference for pixel
+# comparisons (gpu_selftest) and before/after timing (perf_bench --legacy).
+add_library(rayneo_gpu_test STATIC
+  src/render/camera.cpp
+  src/render/renderer.cpp
+  src/tools/legacy/legacy_desktop_duplication.cpp
+  src/tools/legacy/legacy_renderer.cpp
+)
+target_link_libraries(rayneo_gpu_test PUBLIC
+  rayneo_core rayneo_layout rayneo_capture d3d11 dxgi user32 gdi32)
+
+add_executable(gpu_selftest src/tools/gpu_selftest.cpp)
+target_link_libraries(gpu_selftest PRIVATE rayneo_gpu_test)
+add_test(NAME gpu_selftest COMMAND gpu_selftest)
+
+# Informational before/after timing of the capture and draw path (no pass/fail).
+add_executable(perf_bench src/tools/perf_bench.cpp)
+target_link_libraries(perf_bench PRIVATE rayneo_gpu_test)

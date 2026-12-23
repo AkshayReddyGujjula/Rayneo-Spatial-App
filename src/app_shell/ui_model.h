@@ -30,6 +30,26 @@ const wchar_t* app_page_label(AppPage page);
 const wchar_t* app_page_title(AppPage page);
 const wchar_t* app_page_subtitle(AppPage page);
 
+// Which status checks one health tick runs. The engine itself is polled on
+// every tick; this is only about what the window shows.
+struct HealthInputs {
+    bool window_shown = true;  // visible and not minimized
+    bool engine_busy = false;
+    AppPage page = AppPage::Home;
+    bool files_due = false;    // the 2 s cadence
+    bool devices_due = false;  // Windows reported a device change, or the slow backstop
+};
+struct HealthPlan {
+    bool displays_and_files = false;  // monitors, calibration and layout file
+    bool devices = false;             // sensor (HID) and display driver
+    bool telemetry = false;
+    bool engine_log = false;
+};
+// Nothing is collected for a window nobody sees; everything is refreshed
+// before it is shown again. Telemetry and the log are read only for the pages
+// that draw them.
+HealthPlan health_plan(const HealthInputs& inputs);
+
 enum class ThemeMode : int {
     Dark = 0,
     Light,
@@ -64,6 +84,34 @@ inline constexpr int kDisplayScaleChoiceCount = 5;
 inline constexpr int kDisplayScaleChoices[kDisplayScaleChoiceCount] = {0, 100, 125, 150, 175};
 // Index of value in kDisplayScaleChoices, or -1 when it is not offered.
 int display_scale_choice_index(int display_scale_pct);
+// Refresh rate choices (engine --refresh-hz): full rate or battery saver.
+inline constexpr int kRefreshHzDefault = 120;  // the engine's own default
+inline constexpr int kRefreshHzChoiceCount = 2;
+inline constexpr int kRefreshHzChoices[kRefreshHzChoiceCount] = {120, 60};
+// Index of value in kRefreshHzChoices, or -1 when it is not offered.
+int refresh_hz_choice_index(int refresh_hz);
+
+// The Settings page's "Exact 120 Hz virtual screens" row: whether the
+// virtual-display driver has a registered 1920x1080 @ 120 Hz mode, and what
+// the one-time administrator helper would do next.
+struct ExactRefreshState {
+    bool registered = false;
+    bool ours = false;            // written by this app, so it can be turned off
+    bool restart_needed = false;  // changed, but the driver has not re-read it
+    bool working = false;         // the helper is running
+    bool driver_ready = false;
+    bool engine_busy = false;
+};
+struct ExactRefreshView {
+    enum class Tone { Neutral, Ok, Warning };
+    Tone tone = Tone::Neutral;
+    std::wstring badge;
+    std::wstring detail;
+    std::wstring action;   // button label; empty = no button
+    bool removes = false;  // the button is the undo
+    bool enabled = false;
+};
+ExactRefreshView exact_refresh_view(const ExactRefreshState& state);
 
 struct EngineOptions {
     // Motion-to-photon prediction horizon during fast head turns, passed as
@@ -75,10 +123,13 @@ struct EngineOptions {
     // Windows display scale on the virtual screens while the workspace runs
     // (--display-scale, restored on exit). 0 = Windows default (untouched).
     int display_scale_pct = 0;
+    // Target refresh rate of the glasses and the virtual screens while the
+    // engine runs (--refresh-hz).
+    int refresh_hz = kRefreshHzDefault;
 
     bool operator==(const EngineOptions& other) const {
         return predict_ms == other.predict_ms && mag_track_hard_iron == other.mag_track_hard_iron &&
-               display_scale_pct == other.display_scale_pct;
+               display_scale_pct == other.display_scale_pct && refresh_hz == other.refresh_hz;
     }
     bool operator!=(const EngineOptions& other) const { return !(*this == other); }
 };
