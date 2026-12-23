@@ -935,7 +935,8 @@ float MagHeadingLock::update(const Vec3& b, bool fresh, float head_rate_degs, fl
                 acq_hy_ += b.y / horizontal;
                 acq_field_ += field_ut_;
                 acq_dip_ += dip_deg_;
-                acq_time_s_ += sample_dt;
+                // A silence before this reading is not time spent measuring.
+                acq_time_s_ += std::min(sample_dt, 0.1f);
                 ++acq_n_;
                 if (acq_time_s_ >= cfg_.acquire_s && acq_n_ > 0) {
                     ref_heading_rad_ = std::atan2(acq_hy_, acq_hx_);

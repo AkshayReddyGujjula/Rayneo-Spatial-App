@@ -316,10 +316,13 @@ struct ArrangementRepairOps {
     std::function<void()> stop_rate_requests;       // before the last attempt
     // Optional: sleeps. While Windows is still rearranging, a virtual display
     // can be off and list no modes for seconds, which looks as if it were gone.
-    // With it each attempt asks for up to kReattachPatienceMs.
+    // With both set the attempts together ask for up to kReattachPatienceMs, on
+    // the clock, because asking takes time too. A normal start takes about 13 s
+    // and the controller gives up after 30.
     std::function<void(int ms)> pause;
+    std::function<double()> now_ms;
 };
-inline constexpr int kReattachPatienceMs = 4000;
+inline constexpr int kReattachPatienceMs = 6000;
 enum class ArrangementResult { Held, Repaired, Failed };
 ArrangementResult hold_workspace_arrangement(const ArrangementRepairOps& ops, int attempts,
                                              std::string& error);

@@ -1528,6 +1528,7 @@ ArrangementResult hold_workspace_arrangement(const ArrangementRepairOps& ops, in
     if (ops.holds()) {
         return ArrangementResult::Held;
     }
+    double patience_ms = kReattachPatienceMs;
     for (int attempt = 1; attempt <= attempts; ++attempt) {
         std::printf("Windows replaced the workspace arrangement; setting it again "
                     "(attempt %d of %d)\n",
@@ -1539,14 +1540,17 @@ ArrangementResult hold_workspace_arrangement(const ArrangementRepairOps& ops, in
         // the re-pin gives the desktop another one.
         std::string detail;
         bool attached = ops.reattach(detail);
-        constexpr int kStepMs = 250;
-        for (int waited = 0; !attached && ops.pause && waited < kReattachPatienceMs; waited += kStepMs) {
-            ops.pause(kStepMs);
-            detail.clear();
-            attached = ops.reattach(detail);
-            if (attached) {
-                std::printf("  the virtual displays were back after %d ms\n", waited + kStepMs);
+        if (!attached && ops.pause && ops.now_ms) {
+            const double from = ops.now_ms();
+            const double until = from + patience_ms;
+            while (!attached && ops.now_ms() < until) {
+                ops.pause(250);
+                detail.clear();
+                attached = ops.reattach(detail);
             }
+            const double waited = ops.now_ms() - from;
+            patience_ms -= waited;
+            std::printf("  the virtual displays %s after %.0f ms\n", attached ? "were back" : "are still gone", waited);
         }
         const bool ok = attached && ops.reposition(detail) && ops.redetach(detail);
         if (ops.holds()) {

@@ -549,6 +549,10 @@ int main() {
         const float implied_later = std::fabs(lock.implied_rate_error_degs());
         yaw_error = 10.0f;
         lock.note_recenter();
+        // The first reading afterwards must not become the reference alone.
+        lock.update(earth_field(10.0f * kPi / 180.0f, 51.5f), true, 0.0f, 1.0f / 476.0f);
+        check(lock.state() == MagHeadingLock::State::acquiring, "one reading after a silence is not yet a reference",
+              static_cast<float>(lock.state()), 1.0f);
         run_loop(lock, yaw_error, 0.0f, 30.0f);
         std::printf("  %s: moved %.3f deg, implied bias error %.3f then %.3f deg/s\n",
                     repeats ? "repeated reading" : "weak field", std::fabs(yaw_error - 10.0f), implied, implied_later);

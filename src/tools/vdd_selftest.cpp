@@ -707,6 +707,8 @@ struct FakeArrangement {
     std::string reattach_error;
     int ready_after_ms = 0;       // until then Windows lists no adapter to attach
     int paused_ms = 0;
+    int asking_ms = 0;            // what one reattach takes
+    double clock_ms = 0.0;
 
     void blink() { dropped = panel_attached = panel_primary = true; }
     gt::ArrangementRepairOps ops() {
@@ -714,6 +716,7 @@ struct FakeArrangement {
         made.holds = [this] { return !dropped && !panel_attached; };
         made.reattach = [this](std::string& error) {
             ++reattaches;
+            clock_ms += asking_ms;
             error = paused_ms < ready_after_ms ? "no adapter to attach" : reattach_error;
             if (error.empty()) dropped = false;
             return error.empty();
@@ -778,15 +781,20 @@ void test_arrangement_repair() {
         fake.blink();
         fake.ready_after_ms = ready_after_ms;
         auto ops = fake.ops();
-        ops.pause = [&fake](int ms) { fake.paused_ms += ms; };
+        fake.asking_ms = 250;
+        ops.pause = [&fake](int ms) {
+            fake.paused_ms += ms;
+            fake.clock_ms += ms;
+        };
+        ops.now_ms = [&fake] { return fake.clock_ms; };
         const auto result = gt::hold_workspace_arrangement(ops, 3, error);
         if (ready_after_ms == 1500) {
             check(result == gt::ArrangementResult::Repaired && fake.paused_ms == 1500 && fake.rate_requests,
                   "displays that Windows brings back late are waited for");
         } else {
-            check(result == gt::ArrangementResult::Failed && fake.paused_ms == 3 * gt::kReattachPatienceMs &&
-                      error == "no adapter to attach",
-                  "displays that never come back end the start after 12 s");
+            check(result == gt::ArrangementResult::Failed && fake.clock_ms <= gt::kReattachPatienceMs + 1000.0 &&
+                      fake.clock_ms >= gt::kReattachPatienceMs && error == "no adapter to attach",
+                  "displays that never come back end the start after 6 s, asking included");
         }
     }
     {

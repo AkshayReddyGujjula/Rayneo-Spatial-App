@@ -105,6 +105,9 @@ public:
         screens_.fill(State::Unknown);
         until_s_ = now_s + kLongestHiddenS;
     }
+    // The two seconds start here: a layout change or the PC's sleep can lie
+    // between the last dark turn and this one. What the captures said stays.
+    void awake(double now_s) { until_s_ = now_s + kLongestHiddenS; }
     void updated(std::size_t screen) { set(screen, State::Current); }
     void unchanged(std::size_t screen) {
         if (screen < screens_.size() && screens_[screen] == State::Unknown) set(screen, State::Current);

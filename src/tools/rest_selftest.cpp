@@ -253,6 +253,10 @@ void test_policy() {
         check(!old.hidden(2, 100.03), "a restart in normal use hides nothing");
         old.darken(200.0);
         old.capture_restarted(0);
+        old.awake(230.0);
+        check(old.hidden(0, 231.9) && !old.hidden(0, 232.0),
+              "a long layout change in between does not use up the two seconds, or forget the restart");
+        old.awake(200.0);
         check(old.hidden(0, 201.9) && !old.hidden(0, 202.0), "a capture that never delivers hides it for 2 s at most");
     }
     {
