@@ -691,12 +691,15 @@ struct RenderRig {
         if (current.uses_seams()) {
             // Where two screens are equally near, the original's choice was
             // depth-buffer rounding. Such pixels are counted, not compared.
+            // 2e-5 of the distance is 0.04 mm at 2 m, or the crossing line
+            // within about 1/25 pixel of the pixel's centre. Measured on
+            // Windows' software rasteriser (WARP): ties up to 1.06e-5.
             for (size_t i = 0; i < b.size(); ++i) {
                 if (b[i] == c[i]) continue;
                 const double gap = nearest_gap(layout, head, fov, static_cast<int>(i % width),
                                                static_cast<int>(i / width), static_cast<int>(width),
                                                static_cast<int>(height));
-                if (gap < 1e-5) {
+                if (gap < 2e-5) {
                     ++equally_near;
                     c[i] = b[i];
                 } else {
