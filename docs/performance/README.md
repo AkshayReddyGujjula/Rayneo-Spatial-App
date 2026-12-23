@@ -16,6 +16,6 @@ written before that, without glasses or GPU: their numbers come from tests and c
 | [rest.md](rest.md) | Picture off while the glasses lie on a table: detector, rules, estimate |
 | [heading-drift.md](heading-drift.md) | Why the centre screen drifted while worn, and what the compass owns now |
 
-`.github/workflows/perf-ci.yml` runs every suite and benchmark on real Windows for each push to
-`performance-optimizations`. A commit message that contains `[compare]` also builds the original commit
+`.github/workflows/perf-ci.yml` runs every suite and benchmark on real Windows for each pull request
+into `main` and each push to `performance-optimizations`. A commit message that contains `[compare]` also builds the original commit
 (bc995b9) and measures both on one machine (`.github/scripts/compare.ps1`).
