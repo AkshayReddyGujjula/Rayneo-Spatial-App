@@ -242,7 +242,7 @@ void publish_status(const StatusReport& report) {
 }
 
 // The render loop's variant: creating, writing and renaming a file can take
-// longer than a 120 Hz frame, so it happens on the housekeeping thread.
+// a large part of a 120 Hz frame, so the housekeeping thread does it.
 void publish_status_async(gt::Housekeeper& housekeeper, const StatusReport& report) {
     housekeeper.post([report, sequence = ++g_status_sequence] {
         publish_status_as(report, sequence);
