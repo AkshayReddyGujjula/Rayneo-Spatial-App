@@ -1,4 +1,5 @@
 #include "app/arrangement_watch.h"
+#include "app/display_check.h"
 #include "vdd/custom_mode.h"
 #include "vdd/display_config.h"
 #include "vdd/display_scale.h"
@@ -856,6 +857,45 @@ void test_arrangement_repair() {
         leave = true;
         looking.join();
         check(true, "a new layout does not wait for a look");
+    }
+    // The cheap look that decides whether Windows is asked in depth.
+    {
+        gt::DisplayCheck check_displays;
+        std::wstring world = L"glasses 120";
+        bool in_order = true;
+        int asked = 0;
+        const auto turn = [&](double now_s) {
+            const int before = asked;
+            check_displays.run(now_s, world, 10.0, [&] { return ++asked, in_order; });
+            return asked != before;
+        };
+        check(turn(0.0) && !turn(0.5) && !turn(9.5), "displays: nothing changed, no full check");
+        check(turn(10.0) && !turn(10.5), "displays: a full check now and then anyway");
+        world = L"glasses 120, laptop panel";
+        in_order = false;
+        check(turn(11.0), "displays: a change is checked on the next turn");
+        check(turn(11.5) && turn(12.0), "displays: checked every turn while something is wrong");
+        in_order = true;
+        check(turn(12.5) && !turn(13.0), "displays: quiet again once it is in order");
+        check_displays.reset();
+        check(turn(13.5) && !turn(14.0), "displays: Windows' own message forces a full check");
+        // A change in the middle of a check belongs to the next turn.
+        world = L"a";
+        check_displays.run(14.5, world, 10.0, [&] { world = L"b"; return true; });
+        check(turn(15.0), "displays: a change during a check is not missed");
+
+        // On this machine, reading only: same answer twice, one line per display.
+        const std::wstring signature = gt::active_display_signature();
+        int attached = 0;
+        std::vector<gt::DisplayModeSnapshot> live;
+        std::string live_error;
+        if (gt::snapshot_attached_displays(live, live_error)) {
+            for (const auto& display : live) {
+                attached += signature.find(L" " + display.device_name + L" ") != std::wstring::npos ? 1 : 0;
+            }
+        }
+        check(attached == static_cast<int>(live.size()) && signature == gt::active_display_signature(),
+              "displays: the signature names every active display and is stable");
     }
     std::vector<gt::ConfiguredDisplay> ghost(1);
     ghost[0].device_name = L"\\\\.\\DISPLAY9999";

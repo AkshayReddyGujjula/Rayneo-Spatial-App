@@ -468,6 +468,10 @@ bool restore_pinned_layout(const std::vector<DisplayModeSnapshot>& snapshots, Vd
 // Live (GDI name, monitor id) pairs for every display device Windows
 // enumerates, attached or not (a detached display keeps both).
 std::vector<std::pair<std::wstring, std::wstring>> live_device_identities();
+// The active displays as text: name, place, refresh rate. It differs when a
+// display comes, goes, moves, is renamed or changes its rate. Much cheaper than
+// live_device_identities(); see app/display_check.h.
+std::wstring active_display_signature();
 // Resolves a snapshot to its live GDI name by stable monitor id (pure,
 // unit-tested): the first id match wins (attached entries sort first);
 // empty or unmatched ids fall back to the snapshot name.

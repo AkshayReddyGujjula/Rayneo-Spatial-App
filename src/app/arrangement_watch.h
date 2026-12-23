@@ -22,6 +22,11 @@ public:
         until_s_ = until_s;
     }
 
+    bool active(double now_s) {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        return now_s < until_s_;
+    }
+
     // Housekeeping thread: true when something is wrong. Windows is asked
     // outside the lock, so expect() never waits for it.
     //   panel_attached()          the detached laptop panel is on again
