@@ -699,6 +699,11 @@ struct RenderRig {
                 if (gap < 1e-5) {
                     ++equally_near;
                     c[i] = b[i];
+                } else {
+                    std::printf("    frame %d pixel (%d,%d): nearest screens %.2e apart, "
+                                "reference %08X, current %08X\n",
+                                frames, static_cast<int>(i % width), static_cast<int>(i / width),
+                                gap, b[i], c[i]);
                 }
             }
         }
