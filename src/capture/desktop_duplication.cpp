@@ -40,6 +40,7 @@ bool DesktopDuplicator::initialize(ID3D11Device* device, ID3D11DeviceContext* co
     reset();
     frames_captured_ = 0;
     access_lost_count_ = 0;
+    bytes_copied_ = 0;
     if (device == nullptr || context == nullptr || output_name.empty()) {
         error = "desktop capture requires a D3D11 device, context, and output name";
         return false;
@@ -51,11 +52,43 @@ bool DesktopDuplicator::initialize(ID3D11Device* device, ID3D11DeviceContext* co
     return create_duplication(error);
 }
 
+bool DesktopDuplicator::initialize_for_test(ID3D11Device* device, ID3D11DeviceContext* context,
+                                            DuplicationSource source, std::string& error) {
+    reset();
+    frames_captured_ = 0;
+    access_lost_count_ = 0;
+    bytes_copied_ = 0;
+    device_ = device;
+    context_ = context;
+    output_name_ = L"test";
+    force_gdi_fallback_ = false;
+    test_source_ = std::move(source);
+    return create_duplication(error);
+}
+
+HRESULT DesktopDuplicator::release_held_frame() {
+    if (!frame_held_) return S_OK;
+    frame_held_ = false;
+    return duplication_ ? duplication_->ReleaseFrame() : S_OK;
+}
+
 bool DesktopDuplicator::create_duplication(std::string& error) {
+    release_held_frame();
     duplication_.Reset();
     // A new duplication may carry a new rotation and surface: its first frame
     // must publish texture and rotation together, even if pointer-only.
     published_ = PublishedDesktop{};
+    copy_current_ = false;
+    protected_content_masked_ = false;
+    if (test_source_) {
+        const HRESULT created = test_source_(&duplication_);
+        if (FAILED(created)) {
+            error = hresult_text("creating the test duplication", created);
+            return false;
+        }
+        read_duplication_geometry();
+        return true;
+    }
     ComPtr<IDXGIDevice> dxgi_device;
     ComPtr<IDXGIAdapter> adapter;
     HRESULT result = device_.As(&dxgi_device);
@@ -147,6 +180,11 @@ bool DesktopDuplicator::create_duplication(std::string& error) {
         backend_ = CaptureBackend::GdiFallback;
         return ensure_gdi_texture(width_, height_, error);
     }
+    read_duplication_geometry();
+    return true;
+}
+
+void DesktopDuplicator::read_duplication_geometry() {
     // Re-read on every (re)creation: a rotation change is a mode change, which
     // invalidates the duplication (AcquireNextFrame returns
     // DXGI_ERROR_ACCESS_LOST, per the AcquireNextFrame docs), and poll() lands
@@ -175,7 +213,6 @@ bool DesktopDuplicator::create_duplication(std::string& error) {
         logged_rotation_ = static_cast<int>(rotation_);
     }
     backend_ = CaptureBackend::DesktopDuplication;
-    return true;
 }
 
 bool DesktopDuplicator::ensure_gdi_texture(uint32_t width, uint32_t height,
@@ -413,6 +450,7 @@ bool DesktopDuplicator::ensure_copy_texture(ID3D11Texture2D* source, std::string
     // The renderer's cached view is the old texture: the next frame must copy
     // into the new one and publish it, even if it is pointer-only.
     published_ = PublishedDesktop{};
+    copy_current_ = false;
     D3D11_TEXTURE2D_DESC copy = source_description;
     copy.MipLevels = 1;
     copy.ArraySize = 1;
@@ -461,8 +499,77 @@ void DesktopDuplicator::update_desktop_size(uint32_t surface_width, uint32_t sur
     }
 }
 
+void DesktopDuplicator::plan_changed_rects(const DXGI_OUTDUPL_FRAME_INFO& info,
+                                           FrameCopyPlan& plan) {
+    // An updated image without metadata, or with an absurd amount of it (a
+    // desktop update has a handful of rects), is copied whole.
+    constexpr UINT kMaximumMetadataBytes = 64 * 1024;
+    const UINT total = info.TotalMetadataBufferSize;
+    if (total == 0 || total > kMaximumMetadataBytes) {
+        plan.require_full_copy();
+        return;
+    }
+    if (metadata_.size() < total) metadata_.resize(total);
+
+    // Moves: the new surface already shows the moved pixels at their
+    // destination, so copying the destination replaces replaying the move.
+    UINT move_bytes = 0;
+    HRESULT result = duplication_->GetFrameMoveRects(
+        total, reinterpret_cast<DXGI_OUTDUPL_MOVE_RECT*>(metadata_.data()), &move_bytes);
+    if (FAILED(result) || move_bytes > total) {
+        plan.require_full_copy();
+        return;
+    }
+    const auto* moves = reinterpret_cast<const DXGI_OUTDUPL_MOVE_RECT*>(metadata_.data());
+    for (size_t i = 0; i < move_bytes / sizeof(DXGI_OUTDUPL_MOVE_RECT); ++i) {
+        const RECT& r = moves[i].DestinationRect;
+        plan.add({r.left, r.top, r.right, r.bottom});
+    }
+
+    UINT dirty_bytes = 0;
+    result = duplication_->GetFrameDirtyRects(total, reinterpret_cast<RECT*>(metadata_.data()),
+                                              &dirty_bytes);
+    if (FAILED(result) || dirty_bytes > total || move_bytes + dirty_bytes == 0) {
+        plan.require_full_copy();
+        return;
+    }
+    const auto* dirty = reinterpret_cast<const RECT*>(metadata_.data());
+    for (size_t i = 0; i < dirty_bytes / sizeof(RECT); ++i) {
+        plan.add({dirty[i].left, dirty[i].top, dirty[i].right, dirty[i].bottom});
+    }
+}
+
+void DesktopDuplicator::copy_surface(ID3D11Texture2D* source, const DXGI_OUTDUPL_FRAME_INFO& info,
+                                     bool allow_partial) {
+    FrameCopyPlan plan(surface_width_, surface_height_);
+    if (allow_partial) {
+        plan_changed_rects(info, plan);
+    } else {
+        plan.require_full_copy();
+    }
+    ID3D11ShaderResourceView* unbound[] = {nullptr, nullptr};
+    context_->PSSetShaderResources(0, 2, unbound);
+    if (plan.full_copy()) {
+        context_->CopyResource(copy_texture_.Get(), source);
+        bytes_copied_ += static_cast<uint64_t>(surface_width_) * surface_height_ * 4;
+        return;
+    }
+    // Rects are in the unrotated surface space, like the copy texture.
+    for (size_t i = 0; i < plan.size(); ++i) {
+        const CaptureRect& r = plan[i];
+        const D3D11_BOX box{static_cast<UINT>(r.left),  static_cast<UINT>(r.top),    0,
+                            static_cast<UINT>(r.right), static_cast<UINT>(r.bottom), 1};
+        context_->CopySubresourceRegion(copy_texture_.Get(), 0, box.left, box.top, 0, source, 0,
+                                        &box);
+    }
+    bytes_copied_ += static_cast<uint64_t>(plan.pixels()) * 4;
+}
+
 CapturePollResult DesktopDuplicator::poll(CapturedDesktop& frame, std::string& error) {
+    std::vector<uint8_t> pointer_pixels = std::move(frame.pointer.pixels);
+    pointer_pixels.clear();
     frame = CapturedDesktop{};
+    frame.pointer.pixels = std::move(pointer_pixels);
     if (backend_ == CaptureBackend::GdiFallback) {
         return poll_gdi(frame, error);
     }
@@ -473,7 +580,12 @@ CapturePollResult DesktopDuplicator::poll(CapturedDesktop& frame, std::string& e
 
     DXGI_OUTDUPL_FRAME_INFO info{};
     ComPtr<IDXGIResource> resource;
-    HRESULT result = duplication_->AcquireNextFrame(0, &info, &resource);
+    const char* operation = "ReleaseFrame";
+    HRESULT result = release_held_frame();
+    if (SUCCEEDED(result)) {
+        operation = "AcquireNextFrame";
+        result = duplication_->AcquireNextFrame(0, &info, &resource);
+    }
     if (result == DXGI_ERROR_WAIT_TIMEOUT) return CapturePollResult::NoFrame;
     if (result == DXGI_ERROR_ACCESS_LOST) {
         ++access_lost_count_;
@@ -482,9 +594,14 @@ CapturePollResult DesktopDuplicator::poll(CapturedDesktop& frame, std::string& e
         return CapturePollResult::Reinitialized;
     }
     if (FAILED(result)) {
-        error = hresult_text("AcquireNextFrame", result);
+        error = hresult_text(operation, result);
         return CapturePollResult::Failed;
     }
+
+    // This frame's changes are gone from the next frame's dirty rects: until
+    // they are in the copy, only a full copy can bring it up to date.
+    const bool previous_copy_current = copy_current_;
+    copy_current_ = false;
 
     ComPtr<ID3D11Texture2D> source;
     result = resource.As(&source);
@@ -512,13 +629,23 @@ CapturePollResult DesktopDuplicator::poll(CapturedDesktop& frame, std::string& e
         desktop_publish_required(info.LastPresentTime.QuadPart != 0, published_, rotation_,
                                  surface_width_, surface_height_);
     frame.protected_content_masked = info.ProtectedContentMaskedOut != FALSE;
+    // Masking blacks out protected pixels in the surface handed to us; do not
+    // rely on that showing up in the dirty rects.
+    const bool masking = frame.protected_content_masked || protected_content_masked_;
+    protected_content_masked_ = frame.protected_content_masked;
     if (frame.desktop_updated) {
-        ID3D11ShaderResourceView* unbound[] = {nullptr, nullptr};
-        context_->PSSetShaderResources(0, 2, unbound);
-        context_->CopyResource(copy_texture_.Get(), source.Get());
+        copy_surface(source.Get(), info,
+                     previous_copy_current && !masking && !full_copies_ &&
+                         info.LastPresentTime.QuadPart != 0);
+        copy_current_ = true;
         // published_ is committed only when the frame is returned below: a
         // later Failed return never reaches set_screen_texture, so the next
         // frame must publish again.
+    } else {
+        // Pointer-only: the image did not change, unless DXGI reports update
+        // regions after all or masking came or went.
+        copy_current_ =
+            previous_copy_current && !masking && info.TotalMetadataBufferSize == 0;
     }
     if (info.LastMouseUpdateTime.QuadPart != 0) {
         frame.pointer.position_updated = true;
@@ -552,7 +679,8 @@ CapturePollResult DesktopDuplicator::poll(CapturedDesktop& frame, std::string& e
         frame.pointer.shape_updated = true;
     }
 
-    result = duplication_->ReleaseFrame();
+    frame_held_ = true;
+    result = hold_frames_ ? S_OK : release_held_frame();
     if (FAILED(result)) {
         error = hresult_text("ReleaseFrame", result);
         return CapturePollResult::Failed;
@@ -569,6 +697,7 @@ CapturePollResult DesktopDuplicator::poll(CapturedDesktop& frame, std::string& e
 
 void DesktopDuplicator::reset() {
     destroy_gdi_surface();
+    release_held_frame();
     duplication_.Reset();
     copy_view_.Reset();
     copy_texture_.Reset();
@@ -584,6 +713,8 @@ void DesktopDuplicator::reset() {
     logged_size_mismatch_ = false;
     gdi_next_rect_check_ms_ = 0;
     published_ = PublishedDesktop{};
+    copy_current_ = false;
+    test_source_ = nullptr;
 }
 
 }  // namespace gt
