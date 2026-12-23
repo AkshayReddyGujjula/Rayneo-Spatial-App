@@ -11,6 +11,7 @@
 #include <string>
 #include <cstdio>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #ifndef NOMINMAX
@@ -1441,6 +1442,32 @@ void test_display_scale_backup() {
     }
 }
 
+// The engine sweeps from its housekeeping thread while the render thread may be
+// blocked: in a reload, or joining that very thread at the end of the session.
+void test_notice_sweep_needs_no_message_pump() {
+    std::printf("vdd_selftest: notice sweep beside a blocked window thread\n");
+    const HWND window = CreateWindowExW(WS_EX_NOACTIVATE, L"STATIC", L"RayNeo sweep test",
+                                        WS_POPUP | WS_VISIBLE, 0, 0, 16, 16, nullptr, nullptr,
+                                        GetModuleHandleW(nullptr), nullptr);
+    check(window != nullptr, "a visible window of this process exists");
+    const HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    std::thread sweep([done] {
+        gt::dismiss_taskbar_autohide_notices();
+        SetEvent(done);
+    });
+    // Deliberately no message loop here.
+    const bool finished = WaitForSingleObject(done, 5000) == WAIT_OBJECT_0;
+    check(finished, "the sweep finishes without waiting for this process's window thread");
+    while (!finished &&
+           MsgWaitForMultipleObjects(1, &done, FALSE, INFINITE, QS_ALLINPUT) != WAIT_OBJECT_0) {
+        MSG message;
+        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&message);
+    }
+    sweep.join();
+    CloseHandle(done);
+    DestroyWindow(window);
+}
+
 int main() {
     std::printf("vdd_selftest: protocol serialization\n");
     const auto remove = gt::vdd_remove_payload(7);
@@ -1496,6 +1523,7 @@ int main() {
                                               LR"(C:\Windows\explorer.exe)", notice),
               "a differently titled window is left alone");
     }
+    test_notice_sweep_needs_no_message_pump();
 
     std::printf("vdd_selftest: glasses display matching\n");
     check(gt::is_glasses_display(L"Generic PnP Monitor",

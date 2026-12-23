@@ -2742,13 +2742,17 @@ BOOL CALLBACK find_autohide_notice(HWND hwnd, LPARAM param) {
     if (!IsWindowVisible(hwnd)) {
         return TRUE;
     }
+    // The class comes first: it is a cheap filter, and unlike GetWindowTextW it
+    // never sends a message. The sweep runs on the housekeeping thread, and
+    // reading the title of the engine's own render window would wait for the
+    // render thread, which waits for this one while the engine stops.
     wchar_t title[64]{};
     wchar_t window_class[64]{};
-    GetWindowTextW(hwnd, title, 64);
     GetClassNameW(hwnd, window_class, 64);
     if (std::wcscmp(window_class, L"#32770") != 0) {
-        return TRUE;  // cheap pre-filter before the process and text reads
+        return TRUE;
     }
+    GetWindowTextW(hwnd, title, 64);
     NoticeTextScan scan;
     EnumChildWindows(hwnd, collect_child_text, reinterpret_cast<LPARAM>(&scan));
     if (is_taskbar_autohide_notice(title, window_class, process_image_of(hwnd), scan.texts)) {
