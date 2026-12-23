@@ -313,7 +313,10 @@ EngineView engine_view(const AppState& state, const Theme& theme) {
                             : engine.mode == LaunchMode::Workspace
                                 ? L"Your workspace is running"
                                 : L"The engine is running";
-            if (state.engine_status.parsed) {
+            if (state.engine_status.parsed && state.engine_status.resting) {
+                view.headline = L"Resting while the glasses lie still";
+                view.detail = L"The picture is off to save power. Pick up the glasses and it is back at once.";
+            } else if (state.engine_status.parsed) {
                 view.detail = wide_from_utf8(engine_status_display_summary(state.engine_status));
             } else {
                 view.detail = L"Put the glasses on and look around. Recenter whenever the centre "

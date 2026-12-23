@@ -911,7 +911,8 @@ void Renderer::upload_screen_constants(ScreenDraw& screen) {
     // rotation is Identity whenever there is no live texture).
     const SurfaceUvTransform t = surface_uv_transform(screen.live_rotation);
     ScreenConstants constants{};
-    for (int i = 0; i < 4; ++i) constants.color[i] = screen.color[i];
+    for (int i = 0; i < 3; ++i) constants.color[i] = screen.color[i] * output_level_;
+    constants.color[3] = screen.color[3];
     for (int i = 0; i < 3; ++i) {
         constants.surface_u[i] = t.row0[i];
         constants.surface_v[i] = t.row1[i];
@@ -997,8 +998,10 @@ void Renderer::render(const Quat& head, float fov_horizontal_deg, float time_s) 
     picture_changed_ = false;
     drawn_head_ = head;
     drawn_fov_ = fov_horizontal_deg;
-    const float clear_color[4] = {0.02f, 0.02f, 0.03f, 1.0f};
+    const float clear_color[4] = {0.02f * output_level_, 0.02f * output_level_,
+                                  0.03f * output_level_, 1.0f};
     context_->ClearRenderTargetView(render_target_.Get(), clear_color);
+    if (output_level_ <= 0.0f) return;
     if (depth_test_) {
         context_->ClearDepthStencilView(depth_view_.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
     }

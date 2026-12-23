@@ -1004,10 +1004,70 @@ void test_unchanged_frames() {
     redraws("a cursor move", [&] { rig.set_cursor(0, u); });
     redraws("a brightness change", [&] { r.set_screen_color(1, 0.5f, 0.5f, 0.5f); });
     redraws("the sharper filter", [&] { r.set_sharp_text(true); });
+    redraws("a changed output level", [&] { r.set_output_level(0.5f); });
+    redraws("the way back to full brightness", [&] { r.set_output_level(1.0f); });
     drawn(shown);
     r.set_screen_color(1, 0.5f, 0.5f, 0.5f);
     r.set_sharp_text(true);
     check(!r.picture_changes(shown, 46.0f), "unchanged frames: setting the same values again is not");
+}
+
+// Resting glasses (app/rest_mode.h): level 0 is black everywhere, even under a
+// cursor that inverts what is below it, and level 1 is the picture as before.
+void test_output_level() {
+    Rng rng(31);
+    for (const auto mode : {gt::CursorShapeMode::Color, gt::CursorShapeMode::MaskedColor,
+                            gt::CursorShapeMode::Monochrome}) {
+        gt::Renderer r;
+        std::string error;
+        if (!r.init_offscreen(1280, 720, error)) {
+            check(false, "output level: offscreen start: " + error);
+            return;
+        }
+        const gt::Layout layout = gt::default_layout();
+        r.set_layout(layout, error);
+        DesktopImage white;
+        white.width = 480;
+        white.height = 270;
+        white.pixels.assign(480 * 270, 0xFFFFFFFFu);
+        const auto view = upload(r.device(), white);
+        CursorShape shape = make_cursor(rng, mode);
+        gt::CursorUpdate u = shape.update;
+        u.shape_pixels = shape.pixels.data();
+        u.shape_bytes = shape.pixels.size();
+        u.position_updated = true;
+        u.visible = true;
+        u.x = 230;
+        u.y = 130;
+        u.desktop_width = 480;
+        u.desktop_height = 270;
+        for (size_t s = 0; s < layout.screens.size(); ++s) {
+            r.set_screen_texture(s, view.Get(), error);
+            r.update_screen_cursor(s, u, error);
+        }
+        const auto shot = [&](float level) {
+            std::vector<uint32_t> pixels;
+            UINT w = 0;
+            UINT h = 0;
+            r.set_output_level(level);
+            r.render(head_pose(4.0f, 2.0f, 0.0f), 46.0f, 0.0f);
+            read_texture(r.device(), r.context(), r.target(), pixels, w, h);
+            return pixels;
+        };
+        const auto brightest = [](const std::vector<uint32_t>& p) {
+            uint32_t top = 0;
+            for (const uint32_t c : p) top = std::max({top, c & 255u, (c >> 8) & 255u, (c >> 16) & 255u});
+            return top;
+        };
+        const auto before = shot(1.0f);
+        const auto half = shot(0.5f);
+        const auto dark = shot(0.0f);
+        const auto after = shot(1.0f);
+        const std::string name = " (cursor kind " + std::to_string(static_cast<int>(mode)) + ")";
+        check(brightest(before) == 255u && brightest(dark) == 0u, "output level: 0 is black everywhere" + name);
+        check(brightest(half) > 120u && brightest(half) < 136u, "output level: half is half as bright" + name);
+        check(before == after, "output level: 1 gives the same picture back" + name);
+    }
 }
 
 // The sharper filter: flat areas stay exact, edges get more contrast, and
@@ -1260,6 +1320,7 @@ int main() {
     test_capture_new_size(device.Get(), context.Get());
     test_capture_placeholder(device.Get(), context.Get());
     test_unchanged_frames();
+    test_output_level();
     test_sharp_text();
     test_renderer();
     std::printf("gpu_selftest: %s (%d failures)\n", g_failures == 0 ? "PASS" : "FAIL", g_failures);

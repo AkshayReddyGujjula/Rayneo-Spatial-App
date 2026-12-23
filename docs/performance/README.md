@@ -11,6 +11,7 @@ written before that, without glasses or GPU: their numbers come from tests and c
 | [refresh.md](refresh.md) | Virtual monitors and glasses at 120 Hz |
 | [stutter-report.md](stutter-report.md) | Late-frame counter, and who was busy on the graphics chip |
 | [controller-imu.md](controller-imu.md) | Controller painting and sleep, IMU thread |
+| [rest.md](rest.md) | Picture off while the glasses lie on a table: detector, rules, estimate |
 
 `.github/workflows/perf-ci.yml` runs every suite and benchmark on real Windows for each push to
 `performance-optimizations`. A commit message that contains `[compare]` also builds the original commit

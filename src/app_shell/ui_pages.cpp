@@ -228,7 +228,8 @@ int paint_hero(Ui& ui, int left, int top, int width) {
                                                     : static_cast<int>(s.layout.screens.size());
         metric_tile(ui, tiles_left, block_top, tile_w, L"Screens", std::to_wstring(screens));
         metric_tile(ui, tiles_left + tile_w + ui.px(space::sm), block_top, tile_w, L"Frame rate",
-                    s.engine_status.parsed && s.engine_status.fps > 0.0
+                    s.engine_status.parsed && s.engine_status.resting ? std::wstring(L"Resting")
+                    : s.engine_status.parsed && s.engine_status.fps > 0.0
                         ? format_wide(L"%.0f fps", s.engine_status.fps)
                         : std::wstring(L"--"));
         metric_tile(ui, tiles_left + (tile_w + ui.px(space::sm)) * 2, block_top, tile_w, L"Uptime",
@@ -462,6 +463,23 @@ int comfort_card_sharp(Ui& ui, int left, int top, int width) {
     switch_row(ui, kUiSharpText, left + pad, top + pad, inner_w, L"Sharper text", description,
                ui.s.config.comfort.sharp_text, true, kHelpEngine, kRowSharpText,
                HelpTopic::ComfortSharpText);
+    return frame.bottom;
+}
+
+int comfort_card_rest(Ui& ui, int left, int top, int width) {
+    const int pad = ui.px(space::xl);
+    const std::wstring description =
+        L"Turns the picture off to save power while the glasses lie still on a table. Pick them up and it "
+        L"is back at once.";
+    const int inner_w = width - pad * 2;
+    // Measure the row with the same text width switch_row uses.
+    const int text_w = inner_w - ui.px(size::switch_w) - help_mark_width(ui.dpi) - ui.px(space::lg) * 2;
+    const int row_h = std::max(ui.px(44), ui.px(24) + wrapped_text_height(ui.c.dc(), ui.f.small, text_w, description));
+    RECT frame = rect_of(left, top, width, pad * 2 + row_h);
+    card(ui, frame);
+    switch_row(ui, kUiRestOnTable, left + pad, top + pad, inner_w, L"Rest when put down", description,
+               ui.s.config.comfort.rest_on_table, true, kHelpEngine, kRowRestOnTable,
+               HelpTopic::ComfortRestOnTable);
     return frame.bottom;
 }
 
@@ -1271,6 +1289,7 @@ void paint_comfort(Ui& ui, const RECT& body) {
         y = comfort_card_sharp(ui, left, y, column_w) + gap;
         y = comfort_card_dimming(ui, left, y, column_w) + gap;
         y = comfort_card_tint(ui, left, y, column_w) + gap;
+        y = comfort_card_rest(ui, left, y, column_w) + gap;
         return comfort_card_cursor(ui, left, y, column_w);
     });
 }

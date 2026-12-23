@@ -28,6 +28,8 @@ const char* engine_message_name(unsigned message) {
             return "set-night-tint";
         case kEngineMessageSetSharpText:
             return "set-sharp-text";
+        case kEngineMessageSetRestOnTable:
+            return "set-rest-on-table";
         case kEngineMessageCursorToCenter:
             return "cursor-to-center";
         default:

@@ -100,6 +100,7 @@ void test_engine_protocol() {
         gt::kEngineMessageSetStabilise, gt::kEngineMessageSetDimMode,
         gt::kEngineMessageSetScreenBrightness, gt::kEngineMessageSetNightTint,
         gt::kEngineMessageCursorToCenter, gt::kEngineMessageSetSharpText,
+        gt::kEngineMessageSetRestOnTable,
     };
     std::set<unsigned> seen;
     bool all_private = true;
@@ -469,6 +470,14 @@ void test_engine_commands() {
               mag_status.mag == "locked" && std::fabs(mag_status.mag_error_deg - 0.62) < 1e-9 &&
               std::fabs(mag_status.mag_offset_ut - 1.25) < 1e-9,
           "mag, mag_error_deg and mag_offset_ut are read back");
+    gt::EngineStatusFile resting;
+    check(gt::parse_engine_status("state=ready\nmode=workspace\nscreens=3\nfps=4\nresting=1\n", resting, error) &&
+              resting.resting &&
+              gt::engine_status_display_summary(resting).find("resting") != std::string::npos &&
+              gt::engine_status_display_summary(resting).find("fps") == std::string::npos,
+          "a resting engine is shown as resting, not as 4 fps");
+    check(gt::parse_engine_status("state=ready\nfps=60\n", resting, error) && !resting.resting,
+          "an engine that does not report resting is not resting");
     check(lock_of("state=ready\nimu=1\nmag=off\n") == gt::HeadingLockState::Off &&
               lock_of("state=ready\nimu=1\nmag=acquiring\n") == gt::HeadingLockState::Acquiring &&
               lock_of("state=ready\nimu=1\nmag=locked\n") == gt::HeadingLockState::Locked &&
@@ -1736,6 +1745,7 @@ void test_view_comfort(const std::filesystem::path& directory) {
     manual.night_tint = true;
     manual.night_tint_pct = 70;
     manual.sharp_text = true;
+    manual.rest_on_table = false;
     gt::ViewComfort parsed;
     check(round_trip(manual, parsed) && parsed == manual,
           "ultra + manual dimming + night tint round-trip through the engine switches");
@@ -1762,6 +1772,12 @@ void test_view_comfort(const std::filesystem::path& directory) {
         check(!gt::parse_view_comfort_arg(2, bad_argv, index, target, handled, error) && handled &&
                   !target.sharp_text,
               "sharper text accepts only on and off");
+        char rest_name[] = "--rest";
+        char* rest_argv[] = {rest_name, maybe};
+        index = 0;
+        check(!gt::parse_view_comfort_arg(2, rest_argv, index, target, handled, error) && handled &&
+                  target.rest_on_table,
+              "rest on the table accepts only on and off");
     }
 
     // Maths the renderer uses.
@@ -1812,6 +1828,13 @@ void test_view_comfort(const std::filesystem::path& directory) {
     check(gt::load_app_config(directory / "comfort-legacy.json", loaded, error) &&
               loaded.comfort == gt::ViewComfort{},
           "an app.json written before view comfort loads the defaults");
+    {
+        std::ofstream older(directory / "comfort-older.json");
+        older << "{\"version\": 1, \"view_comfort\": {\"sharp_text\": true}}\n";
+    }
+    check(gt::load_app_config(directory / "comfort-older.json", loaded, error) &&
+              loaded.comfort.sharp_text && loaded.comfort.rest_on_table,
+          "an app.json written before the rest switch loads with it on");
     {
         std::ofstream broken(directory / "comfort-broken.json");
         broken << "{\"version\": 1, \"view_comfort\": {\"stabilise\": \"max\"}}\n";

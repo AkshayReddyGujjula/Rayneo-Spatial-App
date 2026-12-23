@@ -37,6 +37,7 @@ struct ViewComfort {
     bool night_tint = false;
     int night_tint_pct = 50;  // warmth strength, 0..100
     bool sharp_text = false;  // sharper filter for the desktop images
+    bool rest_on_table = true;  // picture off while the glasses lie still (app/rest_mode.h)
 };
 
 bool operator==(const ViewComfort& a, const ViewComfort& b);

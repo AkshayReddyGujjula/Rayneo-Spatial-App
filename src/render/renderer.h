@@ -92,6 +92,12 @@ public:
         if (sharp_text_ != on) picture_changed_ = true;
         sharp_text_ = on;
     }
+    // Brightness of the whole picture, background included: 1 = normal, 0 =
+    // every pixel black (nothing is drawn, not even a cursor that inverts).
+    void set_output_level(float level) {
+        if (output_level_ != level) picture_changed_ = true;
+        output_level_ = level;
+    }
     // Looks up the display the window is on (it can move between displays and
     // modes). Cheap; call it about once a second.
     void refresh_output();
@@ -210,6 +216,7 @@ private:
     // What the frame on the display was drawn from.
     bool picture_changed_ = true;
     bool sharp_text_ = false;
+    float output_level_ = 1.0f;
     Quat drawn_head_;
     float drawn_fov_ = 0.0f;
     CameraSigns signs_;

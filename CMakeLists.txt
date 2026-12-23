@@ -52,6 +52,7 @@ add_library(rayneo_core STATIC
   src/imu/pose_estimator.cpp
   src/imu/pose_smoother.cpp
   src/imu/mag_heading.cpp
+  src/imu/table_detector.cpp
 )
 target_include_directories(rayneo_core PUBLIC src)
 target_link_libraries(rayneo_core PUBLIC hidapi::hidapi)
@@ -64,6 +65,7 @@ target_link_libraries(imu_replay PRIVATE rayneo_core)
 add_executable(imu_bench
   src/tools/imu_bench.cpp
   src/imu/imu_source.cpp
+  src/imu/table_detector.cpp
   src/imu/gt_protocol.cpp
   src/imu/raw_log.cpp
   src/imu/gt_hid.cpp
@@ -205,6 +207,10 @@ add_test(NAME mag_heading_selftest COMMAND mag_heading_selftest)
 add_executable(pose_scenarios src/tools/pose_scenarios.cpp)
 target_link_libraries(pose_scenarios PRIVATE rayneo_core)
 add_test(NAME pose_scenarios COMMAND pose_scenarios)
+
+add_executable(rest_selftest src/tools/rest_selftest.cpp)
+target_link_libraries(rest_selftest PRIVATE rayneo_core)
+add_test(NAME rest_selftest COMMAND rest_selftest)
 
 add_executable(orientation_calibration_selftest src/tools/orientation_calibration_selftest.cpp)
 target_link_libraries(orientation_calibration_selftest PRIVATE rayneo_core)
