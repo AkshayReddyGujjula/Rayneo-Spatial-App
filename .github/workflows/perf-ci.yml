@@ -87,3 +87,43 @@ jobs:
           name: test-log
           path: ctest.log
           retention-days: 7
+
+  # Original against optimised on the same machine, for the numbers in
+  # docs/performance. Only when the pushed commit's message asks for it.
+  compare:
+    if: contains(github.event.head_commit.message, '[compare]')
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: new
+      - uses: actions/checkout@v4
+        with:
+          path: old
+          ref: bc995b97c0b6bd85c8ea1406e7c547ad5c7d0533
+      - name: Cache vcpkg packages
+        uses: actions/cache@v4
+        with:
+          path: C:\vcpkg-cache
+          key: vcpkg-${{ hashFiles('new/vcpkg.json') }}
+      - name: Give the original the IMU benchmark
+        shell: bash
+        run: |
+          cp new/src/tools/imu_bench.cpp old/src/tools/
+          sed -n '/^add_executable(imu_bench/,/^target_include_directories(imu_bench/p' new/CMakeLists.txt | grep -v raw_log.cpp >> old/CMakeLists.txt
+          tail -15 old/CMakeLists.txt
+      - name: Build both
+        shell: cmd
+        run: |
+          if not exist C:\vcpkg-cache mkdir C:\vcpkg-cache
+          set VCPKG_DEFAULT_BINARY_CACHE=C:\vcpkg-cache
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do set VSROOT=%%i
+          call "%VSROOT%\VC\Auxiliary\Build\vcvars64.bat"
+          for %%s in (old new) do (
+            cmake -S %%s -B %%s\build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_TOOLCHAIN_FILE=%VCPKG_INSTALLATION_ROOT%/scripts/buildsystems/vcpkg.cmake || exit /b 1
+            cmake --build %%s\build || exit /b 1
+          )
+      - name: Compare
+        shell: powershell
+        run: new\.github\scripts\compare.ps1

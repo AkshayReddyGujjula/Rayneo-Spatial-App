@@ -15,6 +15,7 @@
 #include "vdd/refresh_rate.h"
 #include "vdd/vdd_client.h"
 #include "vdd/workspace_reload.h"
+#include "util/deadline_thread.h"
 #include "util/utf8_path.h"
 
 #include <windows.h>
@@ -1829,7 +1830,7 @@ int wmain(int argc, wchar_t** argv) {
     double frame_period_s = 1.0 / 60.0;
     // This thread and the IMU thread sleep almost all the time but have a
     // deadline every frame; under load they must run before batch work.
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    gt::set_deadline_thread(true);
     while (!state.quit) {
         // Wait for the swapchain first: everything after this line (messages,
         // desktop capture, head pose) is then as fresh as it can be when the
@@ -2324,7 +2325,7 @@ int wmain(int argc, wchar_t** argv) {
     }
     // The display restore below is long, ordered work: back to normal
     // priority, and nothing polls the displays while it runs.
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+    gt::set_deadline_thread(false);
     housekeeper.stop();
 
     std::printf("shutting down\n");

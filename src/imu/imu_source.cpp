@@ -5,16 +5,10 @@
 #include "imu/gt_hid.h"
 #include "imu/gt_protocol.h"
 #include "imu/raw_log.h"
+#include "util/deadline_thread.h"
 #include "util/utf8_path.h"
 
 #include <hidapi.h>
-
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#endif
 
 #include <chrono>
 #include <filesystem>
@@ -35,24 +29,6 @@ void sleep_checked(const std::atomic<bool>& running, int milliseconds) {
 // stdio's default 4 KB buffer meant about 11 file writes per second. 32 KB is
 // 0.7 s of samples, so a crash still loses less than a second of the log.
 constexpr size_t kRawLogBufferBytes = 32u << 10;
-
-// The worker sleeps in the HID read almost all the time and needs well under
-// 1 % of a core, but a sample it picks up late is head-pose latency. Windows
-// may also run the threads of a window that is not in focus at a lower power
-// level; the pose must not depend on that. Best effort: both calls only
-// affect scheduling, never the numbers.
-void raise_worker_priority() {
-#ifdef _WIN32
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-#ifdef THREAD_POWER_THROTTLING_CURRENT_VERSION  // missing from the MinGW headers
-    THREAD_POWER_THROTTLING_STATE high_qos{};
-    high_qos.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION;
-    high_qos.ControlMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
-    high_qos.StateMask = 0;
-    SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &high_qos, sizeof(high_qos));
-#endif
-#endif
-}
 
 }  // namespace
 
@@ -128,7 +104,7 @@ void ImuSource::run() {
         set_status("hidapi initialization failed");
         return;
     }
-    raise_worker_priority();
+    set_deadline_thread(true);
     bool raw_log_opened = false;
     // Session epoch of the published pose (see orientation(epoch)): each
     // connection's estimator starts from a fresh reference, and so does each
