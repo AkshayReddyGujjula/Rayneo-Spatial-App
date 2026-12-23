@@ -30,6 +30,26 @@ const wchar_t* app_page_label(AppPage page);
 const wchar_t* app_page_title(AppPage page);
 const wchar_t* app_page_subtitle(AppPage page);
 
+// Which status checks one health tick runs. The engine itself is polled on
+// every tick; this is only about what the window shows.
+struct HealthInputs {
+    bool window_shown = true;  // visible and not minimized
+    bool engine_busy = false;
+    AppPage page = AppPage::Home;
+    bool files_due = false;    // the 2 s cadence
+    bool devices_due = false;  // Windows reported a device change, or the slow backstop
+};
+struct HealthPlan {
+    bool displays_and_files = false;  // monitors, calibration and layout file
+    bool devices = false;             // sensor (HID) and display driver
+    bool telemetry = false;
+    bool engine_log = false;
+};
+// Nothing is collected for a window nobody sees; everything is refreshed
+// before it is shown again. Telemetry and the log are read only for the pages
+// that draw them.
+HealthPlan health_plan(const HealthInputs& inputs);
+
 enum class ThemeMode : int {
     Dark = 0,
     Light,

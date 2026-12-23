@@ -44,6 +44,7 @@ target_link_libraries(rayneo_capture PUBLIC d3d11 dxgi)
 
 add_library(rayneo_core STATIC
   src/imu/gt_protocol.cpp
+  src/imu/raw_log.cpp
   src/imu/gt_hid.cpp
   src/imu/fusion.cpp
   src/imu/orientation_calibration.cpp
@@ -57,6 +58,20 @@ target_link_libraries(rayneo_core PUBLIC hidapi::hidapi)
 
 add_executable(imu_replay src/tools/imu_replay.cpp)
 target_link_libraries(imu_replay PRIVATE rayneo_core)
+
+# Cost of the IMU worker per sample against a fake hidapi defined in the
+# bench itself: no device, no hidapi link. A measurement, not a test.
+add_executable(imu_bench
+  src/tools/imu_bench.cpp
+  src/imu/imu_source.cpp
+  src/imu/gt_protocol.cpp
+  src/imu/raw_log.cpp
+  src/imu/gt_hid.cpp
+  src/imu/fusion.cpp
+  src/imu/pose_estimator.cpp
+  src/imu/mag_heading.cpp
+)
+target_include_directories(imu_bench PRIVATE src $<TARGET_PROPERTY:hidapi::hidapi,INTERFACE_INCLUDE_DIRECTORIES>)
 
 add_executable(gt_imu_probe src/tools/gt_imu_probe.cpp)
 target_link_libraries(gt_imu_probe PRIVATE rayneo_core)
@@ -104,6 +119,7 @@ add_library(rayneo_app_ui STATIC
   src/app_shell/diagnostics.cpp
   src/app_shell/engine_client.cpp
   src/app_shell/paths.cpp
+  src/app_shell/process_power.cpp
   src/app_shell/refresh_setup.cpp
   src/app_shell/tray_icon.cpp
   src/app_shell/ui_onboarding.cpp
@@ -111,6 +127,7 @@ add_library(rayneo_app_ui STATIC
   src/app_shell/ui_page_refresh.cpp
   src/app_shell/ui_pages.cpp
   src/app_shell/ui_paint.cpp
+  src/app_shell/ui_retained.cpp
   src/app_shell/ui_theme.cpp
   src/app_shell/ui_widgets.cpp
 )
@@ -123,6 +140,16 @@ target_compile_definitions(rayneo_app_ui PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
 add_executable(ui_snapshot src/tools/ui_snapshot.cpp)
 target_link_libraries(ui_snapshot PRIVATE rayneo_app_ui)
 add_test(NAME ui_snapshot COMMAND ui_snapshot)
+
+# Cost of the controller's periodic status collectors (informational).
+add_executable(shell_bench src/tools/shell_bench.cpp)
+target_link_libraries(shell_bench PRIVATE rayneo_app_ui)
+
+# CPU and memory of a running controller, shown and hidden (informational).
+add_executable(controller_probe src/tools/controller_probe.cpp)
+target_include_directories(controller_probe PRIVATE src)
+target_compile_definitions(controller_probe PRIVATE NOMINMAX)
+target_link_libraries(controller_probe PRIVATE user32 shell32 psapi)
 
 # The controller is a GUI application; spatial_desk.exe stays the renderer engine.
 # The resource script is compiled only when a resource compiler is available

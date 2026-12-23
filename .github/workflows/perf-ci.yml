@@ -59,6 +59,15 @@ jobs:
         shell: cmd
         run: build\loop_bench.exe 300
 
+      - name: Controller and IMU benchmarks (informational)
+        if: always()
+        continue-on-error: true
+        shell: cmd
+        run: |
+          build\imu_bench.exe --samples 1000000 --mag --raw-log imu_bench.csv
+          build\shell_bench.exe
+          build\ui_snapshot.exe --bench 40 --bench-size 2880x1760@168 --only 1280x800
+
       - name: Capture and draw benchmark, original then current (informational)
         if: always()
         continue-on-error: true

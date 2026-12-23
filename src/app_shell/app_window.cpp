@@ -1,5 +1,7 @@
 #include "app_shell/app_window.h"
 
+#include "app_shell/process_power.h"
+
 #include "app/engine_protocol.h"
 #include "app_shell/clock.h"
 #include "app_shell/refresh_setup.h"
@@ -8,6 +10,7 @@
 #include "app_shell/ui_paint.h"
 
 #include <shellapi.h>
+#include <dbt.h>
 #include <windowsx.h>
 
 #include <algorithm>
@@ -280,8 +283,23 @@ LRESULT AppWindow::dispatch(UINT message, WPARAM wparam, LPARAM lparam) {
         case WM_ERASEBKGND:
             return 1;
         case WM_SIZE:
+            if (IsWindowVisible(hwnd_) != FALSE) {
+                set_window_shown(wparam != SIZE_MINIMIZED);
+            }
             on_size();
             return 0;
+        case WM_SHOWWINDOW:
+            // Sent before the window appears, so its first frame is current.
+            set_window_shown(wparam != FALSE && IsIconic(hwnd_) == FALSE);
+            break;
+        case WM_DEVICECHANGE:
+            if (wparam == DBT_DEVNODES_CHANGED) {
+                // Sent to every top-level window, often several times and
+                // before the new device's interfaces are up: look again on
+                // the next few ticks.
+                device_checks_left_ = 3;
+            }
+            return TRUE;
         case WM_DPICHANGED:
             on_dpi_changed(wparam, lparam);
             return 0;
@@ -387,6 +405,7 @@ void AppWindow::on_size() {
 void AppWindow::on_dpi_changed(WPARAM wparam, LPARAM lparam) {
     dpi_ = LOWORD(wparam);
     fonts_.create(dpi_);
+    frame_.invalidate();  // a new font may reuse an old handle value
     const RECT* suggested = reinterpret_cast<const RECT*>(lparam);
     if (suggested != nullptr) {
         SetWindowPos(hwnd_, nullptr, suggested->left, suggested->top,
@@ -461,6 +480,7 @@ void AppWindow::navigate(AppPage page) {
     }
     capture_fade_snapshot();
     state_.page = page;
+    refresh_health(false);  // the new page may show files the old one did not
     state_.editor_fullscreen = false;
     state_.page_transition.begin(state_.now_s, kPageTransitionS);
     state_.scroll[kScrollPage].offset = 0;
@@ -492,7 +512,10 @@ void AppWindow::on_timer(UINT_PTR timer_id) {
     state_.now_s = steady_now_s();
     if (timer_id == kTimerHealth) {
         poll_exact_refresh_helper();
-        refresh_health(state_.now_s >= state_.next_expensive_check_s);
+        // Backstop: Windows does not announce every visibility change.
+        set_window_shown(IsWindowVisible(hwnd_) != FALSE && IsIconic(hwnd_) == FALSE);
+        refresh_health(false);
+        update_power_mode();
         update_tooltip();
         // A cancelled calibration gets a grace period to turn the IMU stream
         // off itself; after that it is terminated.
@@ -509,6 +532,10 @@ void AppWindow::on_timer(UINT_PTR timer_id) {
             refresh_engine_status(state_);
             invalidate();
         }
+    } else if (timer_id == kTimerToast) {
+        KillTimer(hwnd_, kTimerToast);
+        toast_timer_s_ = 0.0;
+        invalidate();
     } else if (timer_id == kTimerAnimation) {
         const double dt = last_animation_s_ > 0.0 ? state_.now_s - last_animation_s_ : 0.016;
         last_animation_s_ = state_.now_s;
@@ -575,6 +602,7 @@ void AppWindow::on_destroy() {
     KillTimer(hwnd_, kTimerHealth);
     KillTimer(hwnd_, kTimerAnimation);
     KillTimer(hwnd_, kTimerStartup);
+    KillTimer(hwnd_, kTimerToast);
     startup_timer_ = false;
     animation_timer_ = false;
     cal_guide_window_.close();
@@ -605,9 +633,45 @@ void AppWindow::capture_placement() {
     }
 }
 
+void AppWindow::set_window_shown(bool shown) {
+    if (shown == window_shown_) {
+        return;
+    }
+    window_shown_ = shown;
+    update_power_mode();
+    if (!shown) {
+        // About 20 MB at 2880x1760, rebuilt by the first paint.
+        release_back_buffer();
+        release_fade_buffer();
+        frame_ = RetainedFrame{};
+        return;
+    }
+    // Nothing was collected while hidden: catch up before the first paint.
+    state_.now_s = steady_now_s();
+    refresh_health(true);
+    update_tooltip();
+    invalidate();
+    update_animation_timer();
+    update_startup_timer();
+}
+
+void AppWindow::update_power_mode() {
+    const EngineProcessState engine = state_.engine.snapshot().state;
+    // Full speed for whatever the wearer waits for or sees on the glasses:
+    // engine start and stop, a calibration and its guide, quitting.
+    const bool eco = !window_shown_ && !state_.quit_requested && !calibration_.active() &&
+                     engine != EngineProcessState::Starting && engine != EngineProcessState::Stopping;
+    if (eco != eco_) {
+        eco_ = eco;
+        set_process_eco(eco);
+    }
+}
+
 void AppWindow::invalidate() {
-    if (hwnd_ != nullptr) {
-        InvalidateRect(hwnd_, nullptr, FALSE);
+    if (hwnd_ != nullptr && window_shown_) {
+        // Asks for a WM_PAINT without marking any pixel: on_paint finds out
+        // what changed, and an unchanged window is neither drawn nor copied.
+        RedrawWindow(hwnd_, nullptr, nullptr, RDW_INTERNALPAINT);
     }
 }
 
@@ -630,6 +694,7 @@ void AppWindow::ensure_back_buffer(int width, int height) {
     back_previous_ = SelectObject(back_dc_, back_bitmap_);
     back_width_ = width;
     back_height_ = height;
+    frame_.invalidate();
 }
 
 void AppWindow::release_back_buffer() {
@@ -650,8 +715,6 @@ void AppWindow::release_back_buffer() {
 }
 
 void AppWindow::on_paint() {
-    PAINTSTRUCT paint{};
-    HDC dc = BeginPaint(hwnd_, &paint);
     RECT client{};
     GetClientRect(hwnd_, &client);
     const int width = client.right - client.left;
@@ -664,8 +727,12 @@ void AppWindow::on_paint() {
         context.fonts = &fonts_;
         context.dpi = dpi_;
         context.client = client;
-        Canvas canvas(back_dc_, client, current_theme(state_), dpi_);
+        const Theme& theme = current_theme(state_);
+        Canvas canvas(back_dc_, client, theme, dpi_, &frame_.begin(client));
         paint_window(canvas, context, hotspots_);
+        for (const RECT& changed : frame_.present(back_dc_, theme, dpi_)) {
+            InvalidateRect(hwnd_, &changed, FALSE);
+        }
         // Page transition: the previous frame fades out over the new page.
         const float progress = state_.page_transition.progress(state_.now_s);
         if (fade_dc_ != nullptr) {
@@ -678,12 +745,23 @@ void AppWindow::on_paint() {
                 if (fade_w > 0) {
                     GdiAlphaBlend(back_dc_, fade_left_, 0, fade_w, height, fade_dc_, fade_left_, 0, fade_w,
                                   height, blend);
+                    // The bitmap is no longer the plain page: draw it all
+                    // again next time.
+                    frame_.invalidate();
+                    InvalidateRect(hwnd_, nullptr, FALSE);
                 }
             } else {
                 release_fade_buffer();
             }
         }
-        BitBlt(dc, 0, 0, width, height, back_dc_, 0, 0, SRCCOPY);
+    }
+    // The update region is now what changed plus what Windows uncovered.
+    PAINTSTRUCT paint{};
+    HDC dc = BeginPaint(hwnd_, &paint);
+    const RECT& update = paint.rcPaint;
+    if (back_dc_ != nullptr && update.right > update.left && update.bottom > update.top) {
+        BitBlt(dc, update.left, update.top, update.right - update.left, update.bottom - update.top, back_dc_,
+               update.left, update.top, SRCCOPY);
     }
     EndPaint(hwnd_, &paint);
     if (state_.repaint_requested) {
@@ -2061,6 +2139,17 @@ void AppWindow::finish_onboarding(bool skipped) {
 }
 
 void AppWindow::handle_tray_command(TrayCommand command) {
+    if (!window_shown_ && command != TrayCommand::None && command != TrayCommand::Show) {
+        // The checks behind these commands (glasses present, driver ready,
+        // calibration valid) were not kept up to date while hidden.
+        state_.now_s = steady_now_s();
+        run_expensive_diagnostics(state_);
+        // Run the command itself at full speed; the next tick decides again.
+        if (eco_) {
+            eco_ = false;
+            set_process_eco(false);
+        }
+    }
     switch (command) {
         case TrayCommand::Show:
             ShowWindow(hwnd_, SW_SHOW);
@@ -2170,19 +2259,47 @@ void AppWindow::poll_exact_refresh_helper() {
             break;
     }
     state_.next_expensive_check_s = 0.0;  // re-read the registration now
+    device_checks_left_ = 3;              // and the driver, which may have restarted
 }
 
-void AppWindow::refresh_health(bool expensive) {
+void AppWindow::read_exact_refresh_registration() {
+    VddModeSlots slots;
+    const int slot = read_vdd_custom_modes(slots) ? find_custom_mode(slots, kExact120Mode) : -1;
+    state_.exact_refresh.registered = slot >= 0;
+    state_.exact_refresh.ours = plan_custom_mode_removal(slots, kExact120Mode) >= 0;
+}
+
+void AppWindow::refresh_health(bool everything) {
     poll_engine(state_);
-    if (expensive) {
-        VddModeSlots slots;
-        const int slot = read_vdd_custom_modes(slots) ? find_custom_mode(slots, kExact120Mode) : -1;
-        state_.exact_refresh.registered = slot >= 0;
-        state_.exact_refresh.ours = plan_custom_mode_removal(slots, kExact120Mode) >= 0;
+    if (everything && window_shown_) {
+        read_exact_refresh_registration();
         run_expensive_diagnostics(state_);
-    } else {
-        collect_display_and_vdd(state_.diagnostics);
+        return;
+    }
+    HealthInputs inputs;
+    inputs.window_shown = window_shown_;
+    inputs.engine_busy = state_.engine.busy();
+    inputs.page = state_.page;
+    inputs.files_due = state_.now_s >= state_.next_expensive_check_s;
+    inputs.devices_due = device_checks_left_ > 0 || state_.now_s >= state_.next_device_check_s;
+    const HealthPlan plan = health_plan(inputs);
+    if (plan.displays_and_files) {
+        read_exact_refresh_registration();
+        collect_displays(state_.diagnostics);
+        collect_calibration(state_.paths, state_.diagnostics);
+        collect_layout_file(state_.paths, state_.diagnostics);
+        state_.next_expensive_check_s = state_.now_s + kFileCheckIntervalS;
+    }
+    if (plan.devices) {
+        collect_vdd_driver(state_.diagnostics);
+        collect_hid(state_.diagnostics);
+        state_.next_device_check_s = state_.now_s + kDeviceCheckIntervalS;
+        device_checks_left_ = std::max(0, device_checks_left_ - 1);
+    }
+    if (plan.telemetry) {
         collect_telemetry(state_.paths, state_.diagnostics);
+    }
+    if (plan.engine_log) {
         collect_engine_log(state_.paths, state_.diagnostics);
     }
 }
@@ -2199,11 +2316,17 @@ void AppWindow::update_animation_timer() {
     anim::AnimationDemand demand;
     demand.window_paints = IsWindowVisible(hwnd_) != FALSE && IsIconic(hwnd_) == FALSE;
     demand.starting = state_.starting;
-    demand.toast = !state_.toast.empty() && state_.now_s < state_.toast_expiry_s;
     demand.animating = state_.anim.animating();
     demand.wants_frames = state_.anim.wants_frames();
     demand.transition = state_.page_transition.active(state_.now_s);
     demand.fade_pending = fade_dc_ != nullptr;
+    // A toast that is just being read needs no frames, only one at its end.
+    const bool toast = demand.window_paints && !state_.toast.empty() && state_.now_s < state_.toast_expiry_s;
+    if (toast && toast_timer_s_ != state_.toast_expiry_s) {
+        toast_timer_s_ = state_.toast_expiry_s;
+        SetTimer(hwnd_, kTimerToast,
+                 static_cast<UINT>(std::ceil((state_.toast_expiry_s - state_.now_s) * 1000.0)) + 1, nullptr);
+    }
     const bool wanted = anim::animation_timer_wanted(demand);
     if (wanted == animation_timer_) {
         return;

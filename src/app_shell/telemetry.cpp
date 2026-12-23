@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace gt {
@@ -101,10 +103,12 @@ ColumnMap canonical_columns() {
     return map;
 }
 
+constexpr const char* kHeaderMark = "elapsed_s";
+
 bool header_looks_like_header(const std::string& line) {
     // A data row never contains a column name, so a substring test is enough and
     // it keeps working when the engine reorders or extends its columns.
-    return line.find("elapsed_s") != std::string::npos;
+    return line.find(kHeaderMark) != std::string::npos;
 }
 
 ColumnMap columns_from_header(const std::string& header) {
@@ -254,41 +258,33 @@ bool parse_telemetry_tail(const std::string& csv_text, TelemetrySample& sample, 
         error = "telemetry file is empty";
         return false;
     }
+    // Called every second on 64 KB: the lines are looked at in place, newest
+    // first, instead of copying all of them.
+    const std::string_view text = csv_text;
     ColumnMap map = canonical_columns();
-    bool have_header = false;
-    std::vector<std::string> lines;
-    std::string current;
-    for (const char character : csv_text) {
-        if (character == '\n') {
-            lines.push_back(current);
-            current.clear();
-        } else {
-            current.push_back(character);
-        }
-    }
-    if (!current.empty()) {
-        lines.push_back(current);
-    }
-    for (const std::string& line : lines) {
-        if (header_looks_like_header(line)) {
-            map = columns_from_header(line);
-            have_header = true;
-            break;
-        }
-    }
-    if (!have_header) {
-        map = canonical_columns();
+    const size_t name = text.find(kHeaderMark);
+    if (name != std::string_view::npos) {
+        const size_t before = text.rfind('\n', name);
+        const size_t begin = before == std::string_view::npos ? 0 : before + 1;
+        map = columns_from_header(std::string(text.substr(begin, text.find('\n', name) - begin)));
     }
     std::string last_error = "telemetry file has no data rows yet";
-    for (auto line = lines.rbegin(); line != lines.rend(); ++line) {
-        if (line->empty() || header_looks_like_header(*line)) {
-            continue;
+    size_t end = text.size();
+    while (true) {
+        const size_t before = end == 0 ? std::string_view::npos : text.rfind('\n', end - 1);
+        const size_t begin = before == std::string_view::npos ? 0 : before + 1;
+        const std::string line(text.substr(begin, end - begin));
+        if (!line.empty() && !header_looks_like_header(line)) {
+            std::string row_error;
+            if (parse_with_columns(line, map, sample, row_error)) {
+                return true;
+            }
+            last_error = row_error;
         }
-        std::string row_error;
-        if (parse_with_columns(*line, map, sample, row_error)) {
-            return true;
+        if (begin == 0) {
+            break;
         }
-        last_error = row_error;
+        end = begin - 1;
     }
     error = last_error;
     return false;
@@ -307,6 +303,38 @@ const wchar_t* adapt_state_label(int adapt_state) {
         default:
             return L"unknown";
     }
+}
+
+std::string last_lines(const std::string& text, size_t count) {
+    // Found from the end, so only the kept lines are copied.
+    std::vector<std::string> kept;  // newest first
+    size_t end = text.size();
+    bool terminated = false;  // text after the last newline counts only if there is any
+    while (end > 0 && kept.size() < count) {
+        const size_t before = text.rfind('\n', end - 1);
+        const size_t begin = before == std::string::npos ? 0 : before + 1;
+        std::string line = text.substr(begin, end - begin);
+        line.erase(std::remove(line.begin(), line.end(), '\r'), line.end());
+        if (terminated || !line.empty()) {
+            kept.push_back(std::move(line));
+        }
+        terminated = true;
+        if (begin == 0) {
+            break;
+        }
+        end = begin - 1;
+        if (end == 0 && kept.size() < count) {
+            kept.emplace_back();  // the text starts with a newline
+        }
+    }
+    std::string joined;
+    for (auto line = kept.rbegin(); line != kept.rend(); ++line) {
+        if (!joined.empty()) {
+            joined += '\n';
+        }
+        joined += *line;
+    }
+    return joined;
 }
 
 }  // namespace gt

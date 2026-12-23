@@ -309,6 +309,10 @@ Run inside the MSVC environment: `call "C:\Program Files (x86)\Microsoft Visual 
 | `gpu_selftest` | Capture and renderer against frozen originals (`src/tools/legacy`) over an in-memory duplication (`fake_duplication.h`): copy-plan and overlap fuzz, 2500 random polls byte-identical, renderer pixel comparison over 8 layouts plus random updates. Skips only without a D3D11 device. `perf_bench [--legacy]` is the matching timing tool (not a test); see `docs/performance/gpu.md` |
 | `ui_snapshot` | Offscreen renders of every controller page, the setup guide and the calibration states at several sizes, DPIs and both themes (PNGs in `scratch/ui`), with hotspot checks (`layout-portrait-*`: a portrait left screen selected in 2D both themes, scrolled to the Portrait switch, narrow 820x640, 3D at 150% and fullscreen 3D); regenerate with `ui_snapshot --out scratch\ui` and look at them after any UI change. Also checks that smooth scrolling glides and settles (bug 41). `--bench N [--bench-size WxH@dpi]` prints ms/frame per shot for paint-performance work |
 
+`ui_snapshot` also checks that the retained painting (`ui_retained.*`: only the draw calls that changed are redrawn) equals a full repaint, byte for byte, while each page goes through hover, focus, engine values, scrolling, page and theme changes. A new `Canvas` operation must be recorded there with bounds that cover every pixel it touches; all drawing goes through `Canvas`, never straight to `canvas.dc()` (that is for measuring text). `protocol_selftest` compares the raw-log formatter with printf over 4.5 million values.
+
+Informational benches (no pass/fail, `@@bench {json}` lines): `imu_bench` (IMU worker ns/sample plus hashes of the published pose; two builds with equal hashes publish equal poses), `shell_bench` (status collectors), `ui_snapshot --bench N`, `controller_probe EXE` (CPU and memory of a running controller, shown and hidden). Numbers and trade-offs: `docs/performance/controller-imu.md`.
+
 Every fix MUST come with a regression test that fails without it. Synthetic IMU scenarios live in
 `pose_scenarios.cpp` (`HeadSim` helpers) and `pose_selftest.cpp` (local helpers).
 
