@@ -239,6 +239,7 @@ These work from anywhere while the engine runs:
 | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>H</kbd> | Move the cursor to the middle of the screen you are looking at |
 | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>X</kbd> | Bring the screen you are looking at closer, or put it back |
 | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Y</kbd> / <kbd>P</kbd> | Toggle yaw / pitch tracking (off holds the view on that axis) |
+| <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> (hold) | Show all these shortcuts in the glasses until you let go |
 | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Q</kbd> or <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>\\</kbd> | Exit the workspace (stops the engine and restores your displays) |
 
 In the controller window: <kbd>Ctrl</kbd>+<kbd>1</kbd> … <kbd>6</kbd> switch pages,

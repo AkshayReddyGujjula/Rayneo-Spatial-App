@@ -4,6 +4,8 @@
 #include "app/engine_protocol.h"
 #include "app/housekeeping.h"
 #include "app/rest_mode.h"
+#include "app/shortcut_overlay.h"
+#include "app/shortcuts.h"
 #include "app/stutter_watch.h"
 #include "app/view_comfort.h"
 #include "capture/desktop_duplication.h"
@@ -117,17 +119,7 @@ struct Options {
     int refresh_hz = gt::kDefaultRefreshHz;  // --refresh-hz: target for the glasses and the desktops
 };
 
-enum HotkeyId : int {
-    kHotkeyRecenter = 1,
-    kHotkeyToggleYaw = 2,
-    kHotkeyTogglePitch = 3,
-    kHotkeyQuit = 4,
-    kHotkeyExitWorkspace = 5,
-    kHotkeyCycleStabilise = 6,
-    kHotkeyCursorToCenter = 7,
-    kHotkeyZoom = 8,
-    kHotkeyCursorToLookedAt = 9,
-};
+using enum gt::HotkeyId;
 
 struct AppState {
     bool quit = false;
@@ -147,6 +139,7 @@ struct AppState {
     const char* wake_reason = nullptr;
     bool cursor_to_looked_at = false;
     bool toggle_zoom = false;
+    gt::ShortcutOverlay shortcut_overlay;
     bool yaw_tracking = true;
     bool pitch_tracking = true;
     bool capture_yaw_hold = false;
@@ -435,6 +428,9 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
                     case kHotkeyCursorToLookedAt:
                         g_app->cursor_to_looked_at = true;
                         break;
+                    case kHotkeyShowShortcuts:
+                        g_app->shortcut_overlay.press();
+                        break;
                     case kHotkeyQuit:
                         g_app->quit = true;
                         break;
@@ -581,6 +577,16 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
     return DefWindowProcW(hwnd, message, wparam, lparam);
 }
 
+void print_global_hotkeys() {
+    std::printf("global hotkeys:");
+    const char* separator = " ";
+    for (const gt::Shortcut& shortcut : gt::kShortcuts) {
+        std::printf("%s%ls %ls", separator, shortcut.keys, shortcut.label);
+        separator = ", ";
+    }
+    std::printf("\n");
+}
+
 void print_usage() {
     std::printf(
         "spatial_desk - head-tracked spatial view on the RayNeo GT\n"
@@ -619,11 +625,8 @@ void print_usage() {
         "  --status FILE  write a key=value engine status file for the controller\n"
         "  workspace mode detaches the laptop panel until exit (its windows move to\n"
         "                the center desktop); Ctrl+Shift+\\ exits the engine\n"
-        "  global hotkeys: Ctrl+Shift+R recenter, Ctrl+Alt+Y yaw tracking, "
-        "Ctrl+Alt+P pitch tracking, Ctrl+Alt+S reading stabilisation, Ctrl+Alt+F cursor to centre, "
-        "Ctrl+Alt+H cursor to the screen you look at, Ctrl+Alt+X zoom that screen, "
-        "Ctrl+Alt+Q quit, "
-        "Ctrl+Shift:\\ exit workspace\n");
+        "  ");
+    print_global_hotkeys();
 }
 
 bool parse_args(int argc, char** argv, Options& opt, bool& show_help) {
@@ -701,31 +704,17 @@ bool parse_args(int argc, char** argv, Options& opt, bool& show_help) {
     return true;
 }
 
-void register_global_hotkeys(HWND hwnd) {
-    struct Binding {
-        int id;
-        UINT modifiers;
-        UINT virtual_key;
-        const wchar_t* label;
-    };
-    const Binding bindings[] = {
-        {kHotkeyRecenter, MOD_CONTROL | MOD_SHIFT, 'R', L"Ctrl+Shift+R (recenter)"},
-        {kHotkeyToggleYaw, MOD_CONTROL | MOD_ALT, 'Y', L"Ctrl+Alt+Y (yaw tracking)"},
-        {kHotkeyTogglePitch, MOD_CONTROL | MOD_ALT, 'P', L"Ctrl+Alt+P (pitch tracking)"},
-        {kHotkeyCycleStabilise, MOD_CONTROL | MOD_ALT, 'S', L"Ctrl+Alt+S (reading stabilisation)"},
-        {kHotkeyCursorToCenter, MOD_CONTROL | MOD_ALT, 'F', L"Ctrl+Alt+F (cursor to centre)"},
-        {kHotkeyCursorToLookedAt, MOD_CONTROL | MOD_ALT, 'H', L"Ctrl+Alt+H (cursor to looked-at screen)"},
-        {kHotkeyZoom, MOD_CONTROL | MOD_ALT, 'X', L"Ctrl+Alt+X (zoom looked-at screen)"},
-        {kHotkeyQuit, MOD_CONTROL | MOD_ALT, 'Q', L"Ctrl+Alt+Q (quit)"},
-        {kHotkeyExitWorkspace, MOD_CONTROL | MOD_SHIFT, VK_OEM_5,
-         L"Ctrl+Shift+\\ (exit workspace)"},
-    };
-    for (const Binding& binding : bindings) {
-        if (!RegisterHotKey(hwnd, binding.id, binding.modifiers | MOD_NOREPEAT,
-                            binding.virtual_key)) {
-            std::printf("  hotkey %ls unavailable (already in use by another app)\n", binding.label);
+// The shortcuts another program already owns.
+gt::ShortcutSet register_global_hotkeys(HWND hwnd) {
+    gt::ShortcutSet refused = 0;
+    for (const gt::Shortcut& shortcut : gt::kShortcuts) {
+        if (!RegisterHotKey(hwnd, shortcut.id, shortcut.modifiers | MOD_NOREPEAT, shortcut.key)) {
+            std::printf("  hotkey %ls (%ls) unavailable (already in use by another app)\n", shortcut.keys,
+                        shortcut.label);
+            refused |= gt::shortcut_bit(shortcut.id);
         }
     }
+    return refused;
 }
 
 void enable_dpi_awareness() {
@@ -1753,12 +1742,8 @@ int wmain(int argc, wchar_t** argv) {
     }
     ShowWindow(hwnd, SW_SHOW);
     SetForegroundWindow(hwnd);
-    std::printf("global hotkeys: Ctrl+Shift+R recenter, Ctrl+Alt+Y yaw tracking, "
-                "Ctrl+Alt+P pitch tracking, Ctrl+Alt+S reading stabilisation, Ctrl+Alt+F cursor to centre, "
-                "Ctrl+Alt+H cursor to the screen you look at, Ctrl+Alt+X zoom that screen, "
-                "Ctrl+Alt+Q quit, "
-                "Ctrl+Shift:\\ exit workspace\n");
-    register_global_hotkeys(hwnd);
+    print_global_hotkeys();
+    const gt::ShortcutSet refused_shortcuts = register_global_hotkeys(hwnd);
 
     gt::Renderer renderer;
     std::string error;
@@ -1815,6 +1800,7 @@ int wmain(int argc, wchar_t** argv) {
     state.screen_count = static_cast<int>(layout.screens.size());
     state.virtual_displays = opt.virtual_displays;
     state.comfort = opt.comfort;
+    state.shortcut_overlay.set_refused(refused_shortcuts);
     if (opt.predict_ms >= 0.0f) {
         state.view_smoother_config.predict_s = opt.predict_ms * 1e-3f;
     }
@@ -2611,6 +2597,10 @@ int wmain(int argc, wchar_t** argv) {
         ++frames;
         renderer.set_output_level(rest.level());
         renderer.set_sharp_text(state.comfort.sharp_text, state.comfort.sharp_text_pct);
+        if (state.shortcut_overlay.active()) {
+            state.shortcut_overlay.update(elapsed, gt::shortcut_keys_down(kHotkeyShowShortcuts),
+                                          gt::comfort_tint(state.comfort), renderer, housekeeper);
+        }
         const bool draw = renderer.needs_render(head, opt.fov) ||
                           elapsed - last_drawn_s >= (rest.dark() ? 1.0 : kLongestUndrawnS);
         if (draw) {
@@ -2789,15 +2779,7 @@ int wmain(int argc, wchar_t** argv) {
     }
     g_status.elapsed_s = 0.0;
     publish_status(g_status);
-    UnregisterHotKey(hwnd, kHotkeyRecenter);
-    UnregisterHotKey(hwnd, kHotkeyToggleYaw);
-    UnregisterHotKey(hwnd, kHotkeyTogglePitch);
-    UnregisterHotKey(hwnd, kHotkeyCycleStabilise);
-    UnregisterHotKey(hwnd, kHotkeyCursorToCenter);
-    UnregisterHotKey(hwnd, kHotkeyCursorToLookedAt);
-    UnregisterHotKey(hwnd, kHotkeyZoom);
-    UnregisterHotKey(hwnd, kHotkeyQuit);
-    UnregisterHotKey(hwnd, kHotkeyExitWorkspace);
+    for (const gt::Shortcut& shortcut : gt::kShortcuts) UnregisterHotKey(hwnd, shortcut.id);
     if (!opt.no_imu) {
         imu.stop();
     }

@@ -4,6 +4,7 @@
 #include "layout/layout.h"
 #include "render/camera.h"
 #include "render/desktop_rotation.h"
+#include "render/overlay_panel.h"
 #include "render/screen_geometry.h"
 #include "render/sharpness.h"
 
@@ -15,6 +16,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <array>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -130,6 +132,22 @@ public:
         }
     }
     size_t screen_count() const { return screen_draws_.size(); }
+    uint32_t width() const { return width_; }
+    uint32_t height() const { return height_; }
+    // A panel over the whole picture (overlay_panel.h) and how it looks now:
+    // opacity (0 = not drawn) and a colour multiplier. The output level
+    // applies to it as well.
+    void set_panel(std::shared_ptr<const OverlayPanel> panel) {
+        if (panel_ == panel) return;
+        if (panel_opacity_ > 0.0f) picture_changed_ = true;
+        panel_ = std::move(panel);
+    }
+    void set_panel_look(float opacity, float r, float g, float b) {
+        const std::array<float, 3> color{r, g, b};
+        if (panel_opacity_ != opacity || (opacity > 0.0f && panel_color_ != color)) picture_changed_ = true;
+        panel_opacity_ = opacity;
+        panel_color_ = color;
+    }
 
 private:
     struct ScreenDraw;
@@ -140,6 +158,7 @@ private:
     bool upload_geometry();
     void upload_screen_constants(ScreenDraw& screen);
     bool update_cursor_batch();
+    void draw_panel();
 
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
@@ -237,6 +256,9 @@ private:
     bool picture_changed_ = true;
     float output_level_ = 1.0f;
     float sharpness_ = 0.0f;  // sharpness_amount(), 0 = plain bilinear
+    std::shared_ptr<const OverlayPanel> panel_;
+    float panel_opacity_ = 0.0f;
+    std::array<float, 3> panel_color_{1.0f, 1.0f, 1.0f};
     int zoom_screen_ = -1;
     float zoom_factor_ = 1.0f;
     bool geometry_dirty_ = false;  // a zoom step is not in the vertex buffer yet

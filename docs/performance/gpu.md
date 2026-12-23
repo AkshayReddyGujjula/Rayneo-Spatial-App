@@ -77,6 +77,15 @@ draw calls are the same as before. Each step of the 200 ms movement marks the pi
 that has arrived does not, so unchanged frames are skipped as usual. The capture rate follows the enlarged quad.
 A layout reload ends the zoom before anything else happens.
 
+## Shortcuts panel
+
+`Ctrl+Shift+Z` held: `app/shortcut_overlay.*` shows a picture (`render/overlay_panel.*`) in the middle of the
+display, drawn last, one texel per pixel, 90% opaque. It is drawn by the renderer because a window on top would take
+the glasses off the fast display path. The picture, its texture and its two small shaders are made on the
+housekeeping thread at the first use (24 ms in `gpu_selftest`, too long for the render thread) and kept: about 2.7 MB
+at 1920x1080. GDI+ is loaded only then. While hidden it costs one check per loop turn and one per drawn frame. The
+fade (0.1 s) marks each step as a change; a steady panel does not, so unchanged frames are skipped as usual.
+
 ## Is the picture the same?
 
 `gpu_selftest` runs the frozen original code (`src/tools/legacy`) next to the new code.

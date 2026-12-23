@@ -7,6 +7,10 @@
 // render the same scenes and the frames are compared pixel by pixel.
 // Runs on any D3D11 device (hardware or WARP), needs no display.
 
+#include "app/housekeeping.h"
+#include "app/shortcut_overlay.h"
+#include "app/shortcut_panel_image.h"
+#include "app/view_comfort.h"
 #include "capture/desktop_duplication.h"
 #include "capture/dirty_rects.h"
 #include "imu/pose_smoother.h"
@@ -19,6 +23,7 @@
 #include "tools/legacy/legacy_renderer.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -27,6 +32,7 @@
 #include <memory>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
@@ -1626,6 +1632,206 @@ void test_zoom() {
     save("zoom_centre_full", head_pose(0.0f, 0.0f, 0.0f));
 }
 
+// The list of shortcuts in the glasses (Ctrl+Shift+Z held).
+void test_shortcut_panel() {
+    std::string error;
+    constexpr int kW = 1920;
+    constexpr int kH = 1080;
+    gt::Renderer r;      // with the panel
+    gt::Renderer plain;  // never sees one
+    if (!r.init_offscreen(kW, kH, error) || !plain.init_offscreen(kW, kH, error)) {
+        check(false, "shortcuts panel: offscreen start: " + error);
+        return;
+    }
+    const gt::Quat pose = head_pose(-9.0f, 2.0f, 3.0f);
+    const auto snap = [&](gt::Renderer& which) {
+        std::vector<uint32_t> pixels;
+        UINT w = 0;
+        UINT h = 0;
+        which.render(pose, 46.0f, 0.0f);
+        read_texture(which.device(), which.context(), which.target(), pixels, w, h);
+        return pixels;
+    };
+    gt::Layout seams = gt::default_layout();
+    for (gt::ScreenLayout& s : seams.screens) {
+        s.width_m = 1.7f;
+        s.height_m = 0.95625f;
+    }
+    gt::Layout stacked = seams;
+    stacked.screens[2].yaw_deg = 20.0f;
+    stacked.screens[2].distance_m = 1.6f;
+    const DesktopImage desktop = text_desktop(1920, 1080, RGB(20, 20, 20), RGB(255, 250, 240));
+    Rng rng(8);
+    const CursorShape shape = make_cursor(rng, gt::CursorShapeMode::Color);
+    const auto prepare = [&](gt::Renderer& which, const gt::Layout& layout) {
+        which.set_layout(layout, error);
+        const auto view = upload(which.device(), desktop);
+        for (size_t s = 0; s < 3; ++s) which.set_screen_texture(s, view.Get(), error);
+        gt::CursorUpdate u = shape.update;
+        u.shape_pixels = shape.pixels.data();
+        u.shape_bytes = shape.pixels.size();
+        u.position_updated = true;
+        u.visible = true;
+        u.x = 900;
+        u.y = 500;
+        u.desktop_width = 1920;
+        u.desktop_height = 1080;
+        which.update_screen_cursor(1, u, error);
+    };
+    prepare(r, seams);
+    prepare(plain, seams);
+
+    // The whole path, with the keys and the clock played by the test. The
+    // worker starts late, so the wait for the picture is covered as well.
+    gt::ShortcutOverlay overlay;
+    gt::Housekeeper keeper;
+    const gt::Rgb white{};
+    double now = 10.0;
+    const auto turn = [&](bool keys, const gt::Rgb& tint) {
+        overlay.update(now += 1.0 / 120.0, keys, tint, r, keeper);
+        const bool draw = r.needs_render(pose, 46.0f) && r.picture_changes(pose, 46.0f);
+        if (draw) r.render(pose, 46.0f, 0.0f);
+        return draw;
+    };
+    overlay.set_refused(gt::shortcut_bit(gt::kHotkeyTogglePitch));
+    const auto before = snap(r);
+    check(before == snap(plain), "shortcuts panel: before the first use the picture is that of a renderer without it");
+    overlay.press();
+    bool drew_early = false;
+    for (int i = 0; i < 20; ++i) drew_early = turn(true, white) || drew_early;
+    check(!drew_early && overlay.active(), "shortcuts panel: nothing is drawn while its picture is being made");
+    keeper.start([] {}, 0.05);
+    int fade_in = 0;
+    for (int i = 0; i < 1000 && fade_in == 0; ++i) {
+        fade_in = turn(true, white) ? 1 : 0;
+        if (fade_in == 0) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    while (fade_in > 0 && fade_in < 100 && turn(true, white)) ++fade_in;
+    bool steady = true;
+    for (int i = 0; i < 50; ++i) steady = !turn(true, white) && steady;
+    std::printf("  shortcuts panel: %d frames of fading in at 120 Hz\n", fade_in);
+    check(fade_in >= 11 && fade_in <= 14, "shortcuts panel: every frame of the fade is drawn");
+    check(steady && overlay.active(), "shortcuts panel: once it is fully shown, unchanged frames are skipped again");
+
+    // Every pixel against the painted picture: 90% panel, 10% of what is behind.
+    gt::ShortcutPanelImage painted;
+    gt::paint_shortcut_panel(kW, kH, gt::shortcut_bit(gt::kHotkeyTogglePitch), painted, error);
+    const int left = (kW - painted.image.width) / 2;
+    const int top = (kH - painted.image.height) / 2;
+    const auto compare = [&](const std::vector<uint32_t>& behind, const std::vector<uint32_t>& shown,
+                             const gt::Rgb& tint, const std::string& name) {
+        int64_t outside = 0;
+        int worst = 0;
+        for (int y = 0; y < kH; ++y) {
+            for (int x = 0; x < kW; ++x) {
+                const size_t i = static_cast<size_t>(y) * kW + static_cast<size_t>(x);
+                const int px = x - left;
+                const int py = y - top;
+                if (px < 0 || py < 0 || px >= painted.image.width || py >= painted.image.height) {
+                    outside += behind[i] != shown[i];
+                    continue;
+                }
+                const uint32_t p = painted.image.pixels[static_cast<size_t>(py) * static_cast<size_t>(painted.image.width) +
+                                                        static_cast<size_t>(px)];
+                const float cover = 0.9f * static_cast<float>(p >> 24) / 255.0f;
+                const float tints[3] = {tint.b, tint.g, tint.r};
+                for (int c = 0; c < 3; ++c) {
+                    const float want = 0.9f * tints[c] * static_cast<float>(channel_of(p, 8 * c)) +
+                                       (1.0f - cover) * static_cast<float>(channel_of(behind[i], 8 * c));
+                    worst = std::max(worst, std::abs(channel_of(shown[i], 8 * c) - static_cast<int>(std::lround(want))));
+                }
+            }
+        }
+        std::printf("  shortcuts panel, %s: %lld pixels outside it differ, inside at most %d/255 off\n", name.c_str(),
+                    static_cast<long long>(outside), worst);
+        check(outside == 0 && worst <= 1, "shortcuts panel: 90% over the picture, nothing outside changes, " + name);
+    };
+    const auto shown = snap(r);
+    compare(before, shown, white, "plain");
+    // One pixel by hand: the panel's background (25,28,35) left of the text.
+    const size_t spot = static_cast<size_t>(kH / 2) * kW + static_cast<size_t>(left + 20);
+    const int blue = static_cast<int>(std::lround(0.9 * 35 + 0.1 * channel_of(before[spot], 0)));
+    const int red = static_cast<int>(std::lround(0.9 * 25 + 0.1 * channel_of(before[spot], 16)));
+    std::printf("  one background pixel: behind %06X, shown %06X\n", before[spot] & 0xFFFFFFu, shown[spot] & 0xFFFFFFu);
+    check(std::abs(channel_of(shown[spot], 0) - blue) <= 1 && std::abs(channel_of(shown[spot], 16) - red) <= 1,
+          "shortcuts panel: the background is 90% opaque");
+
+    // Night tint, a zoomed screen with a pointer, and overlapping screens.
+    const gt::Rgb warm = gt::night_tint_rgb(60);
+    check(turn(true, warm) && !turn(true, warm), "shortcuts panel: a new night tint is drawn once");
+    for (gt::Renderer* each : {&r, &plain}) each->set_zoom(1, 1.5f);
+    compare(snap(plain), snap(r), warm, "zoomed screen and night tint");
+    for (gt::Renderer* each : {&r, &plain}) prepare(*each, stacked);
+    check(r.uses_depth(), "shortcuts panel: the test layout uses the depth buffer");
+    compare(snap(plain), snap(r), warm, "overlapping screens");
+    r.set_output_level(0.0f);
+    const auto dark = snap(r);
+    check(std::all_of(dark.begin(), dark.end(), [](uint32_t p) { return (p & 0xFFFFFFu) == 0; }),
+          "shortcuts panel: a resting picture stays black");
+    r.set_output_level(1.0f);
+    prepare(r, seams);
+    prepare(plain, seams);
+    snap(r);
+
+    int fade_out = 0;
+    while (overlay.active() && fade_out < 100) fade_out += turn(false, warm) ? 1 : 0;
+    check(fade_out >= 11 && fade_out <= 14 && !overlay.active(), "shortcuts panel: every frame of the fade-out is drawn");
+    check(!r.picture_changes(pose, 46.0f) && snap(r) == snap(plain),
+          "shortcuts panel: it leaves no trace, and frames are skipped again");
+    overlay.press();
+    turn(true, white);
+    check(turn(true, white), "shortcuts panel: the second time it is there at once");
+    keeper.stop();
+
+    constexpr gt::ShortcutSet kAllRefused = ~gt::ShortcutSet{0};
+    for (const auto& [w, h] : {std::pair{1280, 720}, {1920, 1080}, {1920, 1200}, {2560, 1440}, {3840, 2160}}) {
+        bool ok = true;
+        for (const gt::ShortcutSet refused : {gt::ShortcutSet{0}, kAllRefused}) {
+            gt::ShortcutPanelImage p;
+            ok = gt::paint_shortcut_panel(w, h, refused, p, error) && ok;
+            std::vector<gt::HotkeyId> wanted;
+            for (const gt::Shortcut& s : gt::kShortcuts) wanted.push_back(s.id);
+            ok = ok && p.fits && p.listed == wanted;
+            std::printf("  shortcuts panel for %dx%d%s: %dx%d (%.0f%% x %.0f%%)\n", w, h, refused ? ", all refused" : "",
+                        p.image.width, p.image.height, 100.0 * p.image.width / w, 100.0 * p.image.height / h);
+        }
+        check(ok, "shortcuts panel: lists every registered shortcut and fits on " + std::to_string(w) + "x" + std::to_string(h));
+    }
+
+    // No picture possible (a display without a size stands in for any failure).
+    gt::Renderer broken;
+    gt::ShortcutOverlay unlucky;
+    gt::Housekeeper worker;
+    unlucky.press();
+    unlucky.update(1.0, true, white, broken, worker);
+    worker.start([] {}, 0.05);
+    worker.stop();  // runs what was posted
+    unlucky.update(1.1, true, white, broken, worker);
+    check(!unlucky.active(), "shortcuts panel: a failure hides it and nothing else happens");
+
+    if (g_picture_dir.empty()) return;
+    for (const auto& [w, h] : {std::pair{1920, 1080}, {2560, 1440}}) {
+        gt::Renderer big;
+        if (!big.init_offscreen(static_cast<uint32_t>(w), static_cast<uint32_t>(h), error)) return;
+        big.set_layout(seams, error);
+        const COLORREF papers[3] = {RGB(232, 240, 255), RGB(255, 255, 255), RGB(30, 32, 38)};
+        for (size_t s = 0; s < 3; ++s) {
+            const COLORREF ink = s == 2 ? RGB(210, 215, 225) : RGB(20, 20, 20);
+            big.set_screen_texture(s, upload(big.device(), text_desktop(1920, 1080, ink, papers[s])).Get(), error);
+        }
+        gt::ShortcutPanelImage p;
+        gt::paint_shortcut_panel(w, h, gt::shortcut_bit(gt::kHotkeyTogglePitch), p, error);
+        big.set_panel(gt::OverlayPanel::create(big.device(), p.image, error));
+        big.set_panel_look(gt::ShortcutOverlay::kOpacity, 1.0f, 1.0f, 1.0f);
+        std::vector<uint32_t> pixels;
+        UINT tw = 0;
+        UINT th = 0;
+        big.render(head_pose(-12.0f, 1.0f, 0.0f), 46.0f, 0.0f);
+        read_texture(big.device(), big.context(), big.target(), pixels, tw, th);
+        save_picture("shortcuts_" + std::to_string(w) + "x" + std::to_string(h), pixels, tw, th);
+    }
+}
+
 void test_renderer() {
     Rng rng(20);
     RenderRig rig;
@@ -1812,6 +2018,7 @@ int main(int argc, char** argv) {
     test_sharp_text();
     test_sharp_strength();
     test_zoom();
+    test_shortcut_panel();
     test_renderer();
     std::printf("gpu_selftest: %s (%d failures)\n", g_failures == 0 ? "PASS" : "FAIL", g_failures);
     return g_failures == 0 ? 0 : 1;

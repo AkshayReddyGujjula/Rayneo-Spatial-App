@@ -1024,6 +1024,8 @@ void Renderer::shutdown() {
     cursor_blend_state_.Reset();
     sampler_.Reset();
     screen_draws_.clear();
+    panel_.reset();
+    panel_opacity_ = 0.0f;
     zoom_screen_ = -1;
     zoom_factor_ = 1.0f;
     geometry_dirty_ = false;
@@ -1246,6 +1248,7 @@ void Renderer::render(const Quat& head, float fov_horizontal_deg, float time_s) 
     }
     if (zoom_screen_ < 0) {
         draw_cursors(false);
+        if (panel_opacity_ > 0.0f) draw_panel();
         return;
     }
     // Last and without a depth test: in front of everything drawn so far. It
@@ -1260,6 +1263,14 @@ void Renderer::render(const Quat& head, float fov_horizontal_deg, float time_s) 
     draw_cursors(false);
     context_->OMSetDepthStencilState(no_depth_state_.Get(), 0);
     draw_cursors(true);
+    if (panel_opacity_ > 0.0f) draw_panel();
+}
+
+void Renderer::draw_panel() {
+    if (!panel_) return;
+    const float color[3] = {panel_color_[0] * output_level_, panel_color_[1] * output_level_,
+                            panel_color_[2] * output_level_};
+    panel_->draw(context_.Get(), width_, height_, color, panel_opacity_);
 }
 
 void Renderer::wait_for_frame() {

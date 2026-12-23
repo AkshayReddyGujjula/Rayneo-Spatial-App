@@ -15,6 +15,8 @@
 #include <windows.h>
 
 #include "app/engine_protocol.h"
+#include "app/hold_to_show.h"
+#include "app/shortcuts.h"
 #include "app/view_comfort.h"
 #include "app_shell/app_config.h"
 #include "app_shell/app_layout.h"
@@ -3067,6 +3069,110 @@ void test_calibration_guide() {
           "hint text per step");
 }
 
+// The one table behind the registration, the panel in the glasses and the card.
+void test_shortcut_table() {
+    std::set<std::pair<UINT, UINT>> combinations;
+    std::set<int> ids;
+    std::set<gt::ShortcutGroup> finished_groups;
+    bool texts = true;
+    bool names_match = true;
+    bool groups_together = true;
+    const gt::Shortcut* previous = nullptr;
+    for (const gt::Shortcut& s : gt::kShortcuts) {
+        combinations.insert({s.modifiers, s.key});
+        ids.insert(s.id);
+        texts = texts && *s.keys != 0 && *s.label != 0 && *s.description != 0 &&
+                *gt::shortcut_group_name(s.group) != 0;
+        std::wstring written;
+        if ((s.modifiers & MOD_CONTROL) != 0) written += L"Ctrl+";
+        if ((s.modifiers & MOD_ALT) != 0) written += L"Alt+";
+        if ((s.modifiers & MOD_SHIFT) != 0) written += L"Shift+";
+        written += s.key == VK_OEM_5 ? L'\\' : static_cast<wchar_t>(s.key);
+        names_match = names_match && written == s.keys;
+        if (previous != nullptr && previous->group != s.group) finished_groups.insert(previous->group);
+        groups_together = groups_together && finished_groups.count(s.group) == 0;
+        previous = &s;
+    }
+    const size_t count = std::size(gt::kShortcuts);
+    check(count == 10 && combinations.size() == count && ids.size() == count && *ids.begin() > 0 &&
+              *ids.rbegin() < 32,
+          "shortcuts: ten entries, no combination or id twice, every id has a bit");
+    check(texts, "shortcuts: every entry has its keys, a label, a description and a group");
+    check(names_match, "shortcuts: the written keys are the registered ones");
+    check(groups_together, "shortcuts: each group stands together");
+}
+
+void test_hold_to_show() {
+    constexpr double kFrame = 1.0 / 120.0;
+    double now = 100.0;
+    gt::HoldToShow hold;
+    const auto run = [&](int frames, bool keys, bool ready = true) {
+        for (int i = 0; i < frames; ++i) hold.update(now += kFrame, keys, ready);
+    };
+    check(!hold.active() && hold.level() == 0.0f, "hold to show: nothing before the first press");
+    hold.press();
+    run(1, true);
+    run(6, true);
+    const float half = hold.level();
+    run(20, true);
+    check(half > 0.3f && half < 0.7f && hold.level() == 1.0f, "hold to show: fades in over 0.1 s");
+    run(2000, true);
+    check(hold.active() && hold.level() == 1.0f, "hold to show: stays while the keys are down");
+    run(1, false);
+    const bool falling = hold.active() && !hold.held() && hold.level() < 1.0f;
+    run(3, true);
+    const float lower = hold.level();
+    run(20, true);
+    check(falling && lower < 1.0f && !hold.active() && hold.level() == 0.0f,
+          "hold to show: one release ends it, and keys going down again without a press do not bring it back");
+
+    // Each key of the shortcut let go on its own.
+    for (int key = 0; key < 3; ++key) {
+        bool down[3] = {true, true, true};
+        const auto all = [&] { return down[0] && down[1] && down[2]; };
+        hold.press();
+        run(20, all());
+        const bool shown = hold.level() == 1.0f;
+        down[key] = false;
+        run(20, all());
+        check(shown && !hold.active(), "hold to show: letting go of key " + std::to_string(key + 1) + " alone hides it");
+    }
+
+    hold.press();
+    run(1, false);  // already up again when the first frame looks
+    check(!hold.active() && hold.level() == 0.0f, "hold to show: a tap shorter than a frame shows nothing");
+    hold.press();
+    run(4, true);
+    run(30, false);
+    check(!hold.active(), "hold to show: a short tap does not leave it on");
+
+    hold.press();
+    run(20, true);
+    run(6, false);
+    const float before = hold.level();
+    hold.press();
+    run(1, true);
+    const float turned = hold.level();
+    run(20, true);
+    check(before > 0.0f && before < 1.0f && turned > before && turned < 1.0f && hold.level() == 1.0f,
+          "hold to show: a press during the fade-out turns it around without a jump");
+    hold.cancel();
+    check(!hold.active() && hold.level() == 0.0f, "hold to show: cancel hides it at once");
+
+    hold.press();
+    run(50, true, false);
+    const bool waits = hold.active() && hold.level() == 0.0f;
+    run(1, true, true);
+    check(waits && hold.level() > 0.0f && hold.level() < 0.2f, "hold to show: the fade starts when the picture is ready");
+    run(20, false);
+    hold.press();
+    now += 5.0;
+    run(1, true);
+    now += 5.0;
+    run(1, true);
+    check(hold.level() < 0.5f, "hold to show: a stalled frame does not swallow the fade");
+}
+
 int main() {
     std::printf("app_selftest: controller app model\n");
     std::filesystem::path directory;
@@ -3109,6 +3215,8 @@ int main() {
     test_animation();
     check_health_plan();
     test_ui_input();
+    test_shortcut_table();
+    test_hold_to_show();
 
     std::filesystem::remove_all(directory, directory_error);
     std::printf("app_selftest: %s (%d failures)\n", failures == 0 ? "PASS" : "FAIL", failures);
