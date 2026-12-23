@@ -19,7 +19,7 @@
 //       ROTATE180: dest = (W - src.right,  H - src.bottom, W - src.left, H - src.top)
 //       ROTATE270: dest = (src.top,  H - src.right, src.bottom, H - src.left)
 //     where W x H is the upright desktop size). Dirty and move rects are in the
-//     surface space too; this project copies the whole frame and does not use them.
+//     surface space too, and the capture copies them there without rotating.
 //   * The pointer position (DXGI_OUTDUPL_FRAME_INFO.PointerPosition) is in the
 //     upright desktop space relative to the output's DesktopCoordinates, and the
 //     pointer shape is upright: the sample composites it onto its upright
