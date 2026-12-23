@@ -481,7 +481,7 @@ int comfort_card_sharp(Ui& ui, int left, int top, int width) {
 int comfort_card_zoom(Ui& ui, int left, int top, int width) {
     const int pad = ui.px(space::xl);
     const wchar_t* description =
-        L"Press Ctrl+Alt+X to bring the screen you look at closer, and again to put it back.";
+        L"Press Ctrl+Alt+X to bring the screen you are looking at closer, and again to put it back.";
     const int header_h = ui.px(30) + wrapped_text_height(ui.c.dc(), ui.f.small, width - pad * 2, description) +
                          ui.px(space::lg);
     RECT frame = rect_of(left, top, width, pad + header_h + ui.px(size::control) + pad);
@@ -504,7 +504,7 @@ int comfort_card_rest(Ui& ui, int left, int top, int width) {
     const int pad = ui.px(space::xl);
     const std::wstring description =
         L"Turns the picture off to save power while the glasses lie still on a table. Pick them up and it "
-        L"is back at once.";
+        L"comes back at once.";
     const int inner_w = width - pad * 2;
     // Measure the row with the same text width switch_row uses.
     const int text_w = inner_w - ui.px(size::switch_w) - help_mark_width(ui.dpi) - ui.px(space::lg) * 2;
@@ -612,7 +612,7 @@ int comfort_card_cursor(Ui& ui, int left, int top, int width) {
     const bool running = ui.s.engine.busy();
     const int button_w = ui.px(170);
     const int text_w = width - pad * 2 - button_w - help_w - ui.px(space::lg) * 2;
-    const std::wstring description = L"Ctrl+Alt+F: centre screen. Ctrl+Alt+H: the screen you look at.";
+    const std::wstring description = L"Ctrl+Alt+F: centre screen. Ctrl+Alt+H: screen you are looking at.";
     const int desc_h = wrapped_text_height(ui.c.dc(), ui.f.small, text_w, description);
     const int height = pad * 2 + std::max(ui.px(size::control), ui.px(24) + desc_h);
     RECT frame = rect_of(left, top, width, height);

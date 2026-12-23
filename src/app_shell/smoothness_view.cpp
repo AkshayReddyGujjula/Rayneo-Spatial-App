@@ -24,8 +24,8 @@ SmoothnessView smoothness_view(const SmoothnessStatus& status, bool engine_runni
     if (!status.reported) {
         view.badge = engine_running ? L"Not measured yet" : L"Not running";
         view.detail = engine_running
-                          ? L"Counting starts a moment after head tracking does."
-                          : L"While the workspace runs, this shows whether the picture keeps up with the glasses.";
+                          ? L"Counting starts a moment after head tracking begins."
+                          : L"While the workspace is running, this shows whether the picture keeps up with the glasses.";
         return view;
     }
     if (!engine_running) {
@@ -45,7 +45,7 @@ SmoothnessView smoothness_view(const SmoothnessStatus& status, bool engine_runni
         return view;
     }
     if (status.freezes == 0) {
-        view.detail = L"Some frames came late, but the picture never froze.";
+        view.detail = L"Some frames were late, but the picture never froze.";
     } else {
         view.detail = status.freezes == 1 ? L"The picture froze briefly once."
                                           : L"The picture froze briefly " + grouped(status.freezes) + L" times.";
@@ -54,9 +54,9 @@ SmoothnessView smoothness_view(const SmoothnessStatus& status, bool engine_runni
         return view;
     }
     if (status.gpu_user.empty()) {
-        view.detail += L" No other program stood out on the graphics chip.";
+        view.detail += L" No other program used much of the graphics chip.";
     } else {
-        view.detail += L" Likely cause: " + path_from_utf8(status.gpu_user).wstring() +
+        view.detail += L" Possible cause: " + path_from_utf8(status.gpu_user).wstring() +
                        L" was using the graphics chip";
         if (status.gpu_user_pct > 0) {
             view.detail += L" (" + std::to_wstring(status.gpu_user_pct) + L"%)";

@@ -84,12 +84,12 @@ void file_unfinished_session_logs(AppState& state) {
             restore_taskbar_after_churn(state);
         }
         state.add_event((ending == SessionEnding::Vanished
-                             ? std::wstring(L"the last session vanished without a goodbye; its log is in logs\\recent\\")
+                             ? std::wstring(L"the last session stopped unexpectedly; its log is in logs\\recent\\")
                              : std::wstring(L"the last session ended while this app was closed; its log is in "
                                             L"logs\\recent\\")) +
                         wide_from_utf8(name));
     } else if (!error.empty()) {
-        state.add_event(L"the last session's log was not kept: " + wide_from_utf8(error));
+        state.add_event(L"the last session's log was not saved: " + wide_from_utf8(error));
     }
 }
 
@@ -554,7 +554,7 @@ void finish_session_logs(AppState& state) {
         std::string name;
         std::string error;
         if (!save_recent_session(state.paths.log_dir, session, ending, detail, name, error)) {
-            state.add_event(L"the session's log was not kept: " + wide_from_utf8(error));
+            state.add_event(L"the session's log was not saved: " + wide_from_utf8(error));
         }
     }
     if (session_ended_in_failure(evidence)) {

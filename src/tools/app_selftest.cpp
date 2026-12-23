@@ -1343,7 +1343,7 @@ void test_recent_sessions(const std::filesystem::path& directory) {
           "the next start recognises it and calls it vanished");
     const std::string story = read_text(recent / name / gt::kHowItEndedFile);
     std::printf("%s", story.c_str());
-    check(story.find("vanished without a goodbye") != std::string::npos &&
+    check(story.find("stopped unexpectedly") != std::string::npos &&
               story.find("\"tracking\"") != std::string::npos && story.find("4 min 14 s") != std::string::npos &&
               story.find("workspace") != std::string::npos,
           "its note says how it ended, the last report and how long it ran");
@@ -1446,14 +1446,14 @@ void test_smoothness() {
     gt::SmoothnessView view = gt::smoothness_view(status.smoothness, true);
     check(view.badge == L"Not smooth right now" && view.tone == Tone::Warning && view.late_frames == L"3,812" &&
               view.longest_freeze == L"108 ms" &&
-              view.detail.find(L"Likely cause: Murmur \u00E9 was using the graphics chip (37%)") != std::wstring::npos,
+              view.detail.find(L"Possible cause: Murmur \u00E9 was using the graphics chip (37%)") != std::wstring::npos,
           "freezes name the likely program");
     view = gt::smoothness_view(status.smoothness, false);
     check(view.badge == L"Last session" && view.tone == Tone::Neutral && view.late_frames == L"3,812" &&
               view.late_label == L"Late frames",
           "after a stop the numbers stay, as the last session's");
     sent.gpu_user.clear();
-    check(gt::smoothness_view(sent, true).detail.find(L"No other program stood out") != std::wstring::npos,
+    check(gt::smoothness_view(sent, true).detail.find(L"No other program used much") != std::wstring::npos,
           "and it says so when nobody stood out");
     gt::SmoothnessStatus calm;
     calm.reported = true;

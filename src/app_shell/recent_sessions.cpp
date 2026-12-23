@@ -73,15 +73,15 @@ bool read_status(const std::filesystem::path& log_dir, EngineStatusFile& status)
 const char* ending_sentence(SessionEnding ending) {
     switch (ending) {
         case SessionEnding::Normal:
-            return "normal (the engine stopped and put the displays back)";
+            return "normal (the engine stopped and restored the displays)";
         case SessionEnding::Failed:
             return "failed";
         case SessionEnding::WindowsEnded:
             return "Windows signed out or shut down while it ran";
         case SessionEnding::Vanished:
         default:
-            return "vanished without a goodbye (the engine and the app both stopped at once: killed from outside, "
-                   "a crash of Windows or a power cut)";
+            return "stopped unexpectedly (the engine and the app both stopped at once: force-closed, "
+                   "a Windows crash or a power cut)";
     }
 }
 

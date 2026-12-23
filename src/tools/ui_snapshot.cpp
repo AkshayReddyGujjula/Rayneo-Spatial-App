@@ -1458,7 +1458,7 @@ void check_session_files() {
     write("engine-status.txt", "state=ready\nphase=tracking\n");
     gt::write_open_session(log_dir, {1798026000, 0, "workspace", false});
     gt::file_unfinished_session_logs(state);
-    if (kept("_vanished") != 1 || state.events.empty() || state.events.back().find(L"vanished") == std::wstring::npos) {
+    if (kept("_vanished") != 1 || state.events.empty() || state.events.back().find(L"stopped unexpectedly") == std::wstring::npos) {
         fail(name, "a session nobody saw end was not kept and announced");
     }
     std::filesystem::remove_all(log_dir, error);
