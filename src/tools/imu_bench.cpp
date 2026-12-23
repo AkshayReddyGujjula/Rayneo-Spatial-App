@@ -1,6 +1,6 @@
 // imu_bench - cost of the IMU worker per sample, without hardware.
 //
-// The real ImuSource worker runs against a fake hidapi defined in this file
+// The real ImuSource worker runs against the fake hidapi of fake_hid.h
 // (this executable never touches a USB device): it answers the stream-on
 // handshake and then delivers synthetic 99 65 reports with no waiting, so the
 // wall time divided by the sample count is the CPU the thread spends per
@@ -15,8 +15,7 @@
 #include "imu/gt_protocol.h"
 #include "imu/imu_source.h"
 #include "imu/pose_estimator.h"
-
-#include <hidapi.h>
+#include "tools/fake_hid.h"
 
 #include <array>
 #include <atomic>
@@ -31,66 +30,6 @@
 #include <vector>
 
 namespace {
-
-constexpr double kRateHz = 476.0;
-constexpr size_t kReportCount = 1u << 16;  // the synthetic session repeats
-
-std::vector<std::array<uint8_t, 64>> g_reports;
-std::atomic<uint64_t> g_delivered{0};
-uint64_t g_target = 0;
-int g_pending_ack = 0;
-bool g_streaming = false;
-
-void put_float(std::array<uint8_t, 64>& report, size_t offset, float value) {
-    std::memcpy(report.data() + offset, &value, sizeof(value));
-}
-
-// Deterministic noise (an LCG, so every compiler makes the same session).
-float noise(uint32_t& state, float amplitude) {
-    state = state * 1664525u + 1013904223u;
-    return amplitude * (static_cast<float>(state >> 8) / 8388608.0f - 1.0f);
-}
-
-// Rest long enough to calibrate, then alternating pans and holds.
-void make_reports() {
-    g_reports.resize(kReportCount);
-    uint32_t seed = 12345u;
-    for (size_t i = 0; i < kReportCount; ++i) {
-        std::array<uint8_t, 64>& r = g_reports[i];
-        r.fill(0);
-        r[0] = 0x99;
-        r[1] = 0x65;
-        r[2] = gt::kBoardGt;
-        const double t = static_cast<double>(i) / kRateHz;
-        float pan = 0.0f;
-        if (t > 12.0) {
-            const double phase = std::fmod(t - 12.0, 8.0);
-            if (phase < 1.0) {
-                pan = 30.0f;
-            } else if (phase >= 4.0 && phase < 5.0) {
-                pan = -30.0f;
-            }
-        }
-        put_float(r, 4, noise(seed, 0.03f));
-        put_float(r, 8, noise(seed, 0.03f));
-        put_float(r, 12, 9.81f + noise(seed, 0.03f));
-        put_float(r, 16, 0.2f + noise(seed, 0.5f));
-        put_float(r, 20, -0.3f + noise(seed, 0.5f));
-        put_float(r, 24, 0.1f + pan + noise(seed, 0.5f));
-        put_float(r, 28, 39.5f + noise(seed, 0.1f));
-        put_float(r, 32, 11.0f + noise(seed, 0.4f));
-        put_float(r, 36, 22.0f + noise(seed, 0.4f));
-        put_float(r, 52, -41.0f + noise(seed, 0.4f));
-    }
-}
-
-const std::array<uint8_t, 64>& report_at(uint64_t index) {
-    // The device tick is monotonic across repeats of the synthetic session.
-    std::array<uint8_t, 64>& r = g_reports[index % kReportCount];
-    const uint32_t tick = static_cast<uint32_t>(static_cast<double>(index) * 10000.0 / kRateHz);
-    std::memcpy(r.data() + 40, &tick, sizeof(tick));
-    return r;
-}
 
 double seconds_since(std::chrono::steady_clock::time_point start) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
@@ -114,55 +53,6 @@ uint64_t fnv(uint64_t hash, const void* data, size_t size) {
 }
 
 }  // namespace
-
-// ---- fake hidapi: the calls gt_hid.cpp and imu_source.cpp make -------------
-extern "C" {
-
-int HID_API_EXPORT HID_API_CALL hid_init(void) {
-    return 0;
-}
-int HID_API_EXPORT HID_API_CALL hid_exit(void) {
-    return 0;
-}
-hid_device_info HID_API_EXPORT* HID_API_CALL hid_enumerate(unsigned short, unsigned short) {
-    static char path[] = "fake";
-    static hid_device_info info;
-    info.path = path;
-    info.usage_page = 0xFF00;
-    info.usage = 1;
-    return &info;
-}
-void HID_API_EXPORT HID_API_CALL hid_free_enumeration(hid_device_info*) {}
-HID_API_EXPORT hid_device* HID_API_CALL hid_open_path(const char*) {
-    static int device = 0;
-    return reinterpret_cast<hid_device*>(&device);
-}
-void HID_API_EXPORT HID_API_CALL hid_close(hid_device*) {}
-int HID_API_EXPORT HID_API_CALL hid_write(hid_device*, const unsigned char* data, size_t length) {
-    g_pending_ack = data[2];
-    return static_cast<int>(length);
-}
-int HID_API_EXPORT HID_API_CALL hid_read_timeout(hid_device*, unsigned char* data, size_t length, int) {
-    if (g_pending_ack != 0) {
-        std::memset(data, 0, length);
-        data[0] = 0x99;
-        data[1] = 0xc8;
-        data[8] = static_cast<unsigned char>(g_pending_ack);
-        g_streaming = g_pending_ack == gt::kCmdStreamOn;
-        g_pending_ack = 0;
-        return 64;
-    }
-    const uint64_t index = g_delivered.load(std::memory_order_relaxed);
-    if (!g_streaming || index >= g_target) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        return 0;
-    }
-    std::memcpy(data, report_at(index).data(), 64);
-    g_delivered.store(index + 1, std::memory_order_release);
-    return 64;
-}
-
-}  // extern "C"
 
 int main(int argc, char** argv) {
     uint64_t samples = 2000000;

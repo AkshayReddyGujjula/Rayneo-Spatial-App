@@ -75,6 +75,21 @@ add_executable(imu_bench
 )
 target_include_directories(imu_bench PRIVATE src $<TARGET_PROPERTY:hidapi::hidapi,INTERFACE_INCLUDE_DIRECTORIES>)
 
+# Startup of the IMU worker against the same fake sensor.
+add_executable(imu_start_selftest
+  src/tools/imu_start_selftest.cpp
+  src/imu/imu_source.cpp
+  src/imu/table_detector.cpp
+  src/imu/gt_protocol.cpp
+  src/imu/raw_log.cpp
+  src/imu/gt_hid.cpp
+  src/imu/fusion.cpp
+  src/imu/pose_estimator.cpp
+  src/imu/mag_heading.cpp
+)
+target_include_directories(imu_start_selftest PRIVATE src $<TARGET_PROPERTY:hidapi::hidapi,INTERFACE_INCLUDE_DIRECTORIES>)
+add_test(NAME imu_start_selftest COMMAND imu_start_selftest)
+
 add_executable(gt_imu_probe src/tools/gt_imu_probe.cpp)
 target_link_libraries(gt_imu_probe PRIVATE rayneo_core)
 

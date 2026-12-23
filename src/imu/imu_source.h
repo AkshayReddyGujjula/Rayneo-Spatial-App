@@ -42,6 +42,15 @@ public:
     void start();
     void stop();
 
+    // Lets the sensor warm up while the wearer cannot follow the startup yet
+    // (the displays are being switched). While held, samples are counted but
+    // not used or logged. After the release the estimator starts as always, on
+    // consecutive samples, with the warm-up shortened by the time already
+    // served; kWarmupAfterHoldS of it always remains, so that "hold still" never
+    // comes without notice. No effect once a connection's estimator has started.
+    void hold_startup(bool held) { startup_held_.store(held, std::memory_order_relaxed); }
+    static constexpr float kWarmupAfterHoldS = 1.0f;
+
     bool has_pose() const { return has_pose_.load(std::memory_order_relaxed); }
     Quat orientation() const;
     // The same pose plus its session epoch, read together: the epoch changes
@@ -124,6 +133,7 @@ private:
     std::thread thread_;
     std::atomic<bool> running_{false};
     std::atomic<bool> recenter_request_{false};
+    std::atomic<bool> startup_held_{false};
     std::atomic<bool> has_pose_{false};
     std::atomic<float> qw_{1.0f};
     std::atomic<float> qx_{0.0f};

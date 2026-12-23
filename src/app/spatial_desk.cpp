@@ -1184,6 +1184,32 @@ int wmain(int argc, wchar_t** argv) {
         opt.fov = layout.fov_deg;
     }
 
+    // Set on the sensor thread when resting glasses are picked up. Declared
+    // before the sensor, which uses it until it is stopped.
+    const UniqueHandle glasses_moved(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+    gt::ImuSource imu;
+    imu.set_picked_up_callback([event = glasses_moved.get()] { SetEvent(event); });
+    if (!opt.no_imu) {
+        imu.set_sensor_to_head(sensor_to_head);
+        std::printf("loaded orientation calibration: %s\n", opt.calibration_path.c_str());
+        if (opt.mag && mag_calibration.valid) {
+            imu.set_mag_calibration(mag_calibration);
+            imu.set_mag_hard_iron_tracking(opt.mag_track_hard_iron);
+            std::printf("magnetometer heading lock: on (hard iron %.2f, %.2f, %.2f uT)\n",
+                        mag_calibration.hard_iron_ut.x, mag_calibration.hard_iron_ut.y,
+                        mag_calibration.hard_iron_ut.z);
+        } else {
+            std::printf("magnetometer heading lock: off (%s) - yaw is gyro-only and can drift\n",
+                        opt.mag ? "no magnetometer calibration; run orientation_calibrate --mag" : "--no-mag");
+        }
+        if (!opt.log_path.empty()) {
+            const std::string raw_path =
+                gt::utf8_from_path(gt::path_from_utf8(opt.log_path).parent_path() / "imu_raw.csv");
+            imu.set_raw_log_path(raw_path);
+            std::printf("raw IMU log: %s\n", raw_path.c_str());
+        }
+    }
+
     gt::VddClient vdd;
     std::vector<gt::ConfiguredDisplay> virtual_displays;
     if (opt.display_scale > 0 && !opt.virtual_displays) {
@@ -1317,6 +1343,12 @@ int wmain(int argc, wchar_t** argv) {
             // Read-only: the glasses are switched after the takeover, but the
             // desktops are created at the rate the pair will end up with.
             session_hz = gt::session_refresh_target(opt.refresh_hz, glasses_rate.plan(opt.refresh_hz));
+        }
+        if (started && !opt.no_imu) {
+            // The takeover takes about 12 s and the sensor needs 4 s to settle:
+            // both at once. Head tracking still starts after the takeover.
+            imu.hold_startup(true);
+            imu.start();
         }
         if (started && !gt::wait_for_no_virtual_displays(10000)) {
             std::printf("warning: stale virtual displays are still attached; continuing\n");
@@ -1773,11 +1805,6 @@ int wmain(int argc, wchar_t** argv) {
     }
     std::vector<gt::CaptureTier> capture_states(captures.size());
 
-    // Set on the sensor thread when resting glasses are picked up. Declared
-    // before the sensor, which uses it until it is stopped.
-    const UniqueHandle glasses_moved(CreateEventW(nullptr, FALSE, FALSE, nullptr));
-    gt::ImuSource imu;
-    imu.set_picked_up_callback([event = glasses_moved.get()] { SetEvent(event); });
     AppState state;
     state.imu = opt.no_imu ? nullptr : &imu;
     g_app = &state;
@@ -1799,24 +1826,7 @@ int wmain(int argc, wchar_t** argv) {
                 gt::dim_mode_name(state.comfort.dim_mode), state.comfort.focus_dim_pct,
                 state.comfort.night_tint ? "on" : "off", state.comfort.night_tint_pct);
     if (!opt.no_imu) {
-        imu.set_sensor_to_head(sensor_to_head);
-        std::printf("loaded orientation calibration: %s\n", opt.calibration_path.c_str());
-        if (opt.mag && mag_calibration.valid) {
-            imu.set_mag_calibration(mag_calibration);
-            imu.set_mag_hard_iron_tracking(opt.mag_track_hard_iron);
-            std::printf("magnetometer heading lock: on (hard iron %.2f, %.2f, %.2f uT)\n",
-                        mag_calibration.hard_iron_ut.x, mag_calibration.hard_iron_ut.y,
-                        mag_calibration.hard_iron_ut.z);
-        } else {
-            std::printf("magnetometer heading lock: off (%s) - yaw is gyro-only and can drift\n",
-                        opt.mag ? "no magnetometer calibration; run orientation_calibrate --mag" : "--no-mag");
-        }
-        if (!opt.log_path.empty()) {
-            const std::string raw_path =
-                gt::utf8_from_path(gt::path_from_utf8(opt.log_path).parent_path() / "imu_raw.csv");
-            imu.set_raw_log_path(raw_path);
-            std::printf("raw IMU log: %s\n", raw_path.c_str());
-        }
+        imu.hold_startup(false);
         imu.start();
     }
 

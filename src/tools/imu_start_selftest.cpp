@@ -1,0 +1,121 @@
+// Head-tracking startup of the real ImuSource worker against a fake sensor:
+// warming up while the engine switches the displays (hold_startup) must give
+// exactly the pose the estimator gives on the samples after the release, with
+// the warm-up shortened by what was already served, and change nothing when it
+// is not used.
+
+#include "imu/gt_protocol.h"
+#include "imu/imu_source.h"
+#include "imu/pose_estimator.h"
+#include "tools/fake_hid.h"
+
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <thread>
+
+namespace {
+
+int g_failures = 0;
+
+void check(bool ok, const std::string& name) {
+    std::printf("[%s] %s\n", ok ? "PASS" : "FAIL", name.c_str());
+    if (!ok) ++g_failures;
+}
+
+// Lets the sensor deliver up to report number `target` and waits for it.
+bool deliver_until(uint64_t target) {
+    g_target.store(target, std::memory_order_release);
+    for (int i = 0; i < 5000; ++i) {
+        if (g_delivered.load(std::memory_order_acquire) >= target) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));  // the last one is published
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return false;
+}
+
+struct Expected {
+    gt::PoseEstimator estimator;
+    uint64_t first_pose = 0;  // report after which the pose opened, 0 = never
+};
+
+void feed(Expected& e, float warmup_s, uint64_t from, uint64_t to) {
+    gt::PoseEstimator::Config config;
+    config.sensor_to_head = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+    config.warmup_s = warmup_s;
+    e.estimator.configure(config);
+    for (uint64_t i = from; i < to; ++i) {
+        const bool ready = e.estimator.add_sample(gt::decode_report(report_at(i).data(), 64).imu);
+        if (ready && e.first_pose == 0) e.first_pose = i + 1;
+    }
+}
+
+bool same_pose(const gt::ImuSource& source, const gt::PoseEstimator& estimator) {
+    const gt::Quat a = source.orientation();
+    const gt::Quat b = estimator.quat();
+    const gt::Vec3 p = source.gyro_bias_degs();
+    const gt::Vec3 q = estimator.gyro_bias_degs();
+    return a.w == b.w && a.x == b.x && a.y == b.y && a.z == b.z && p.x == q.x && p.y == q.y && p.z == q.z;
+}
+
+void run_case(const char* label, double held_s, float expected_warmup_s, double opens_within_s) {
+    std::printf("\n== %s ==\n", label);
+    const uint64_t release = static_cast<uint64_t>(held_s * kRateHz);
+    const uint64_t end = release + static_cast<uint64_t>(20.0 * kRateHz);
+    const std::filesystem::path log = std::filesystem::temp_directory_path() /
+        ("rayneo_imu_start_" + std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count()) + ".csv");
+    g_delivered = 0;
+    g_target = 0;
+    Expected expected;
+    {
+        gt::ImuSource source;
+        source.set_sensor_to_head({1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f});
+        source.set_raw_log_path(log.string());
+        source.hold_startup(release > 0);
+        source.start();
+        if (release > 0) {
+            check(deliver_until(release), "the sensor streams while held");
+            const double shown = std::min(held_s, 3.0) / 4.0;
+            check(!source.has_pose() && !source.calibrated() &&
+                      source.start_phase() == gt::ImuStartPhase::warmup &&
+                      std::fabs(source.start_progress() - shown) < 0.01,
+                  "held: warming up, no pose, progress " + std::to_string(source.start_progress()));
+            source.hold_startup(false);
+        }
+        feed(expected, expected_warmup_s, release, end);
+        const double pose_after_s = static_cast<double>(expected.first_pose - release) / kRateHz;
+        std::printf("  tracking opens %.2f s after the release\n", pose_after_s);
+        check(pose_after_s < opens_within_s, "tracking opens in time");
+        check(expected.first_pose > release && deliver_until(expected.first_pose - 1) && !source.has_pose(),
+              "no pose before the hold-still window is complete");
+        check(deliver_until(expected.first_pose) && source.has_pose(), "the pose opens with that very sample");
+        source.hold_startup(true);  // too late to matter: tracking goes on
+        check(deliver_until(end) && same_pose(source, expected.estimator),
+              "pose and bias are bit-identical to the estimator alone");
+        source.stop();
+    }
+    std::ifstream file(log);
+    uint64_t rows = 0;
+    for (std::string line; std::getline(file, line);) ++rows;
+    file.close();
+    check(rows == 1 + end - release, "the raw log has exactly the samples the estimator used");
+    std::error_code ignored;
+    std::filesystem::remove(log, ignored);
+}
+
+}  // namespace
+
+int main() {
+    make_reports();
+    run_case("not held", 0.0, 4.0f, 6.0);
+    run_case("held for 8 s, like a takeover", 8.0, 1.0f, 3.0);
+    run_case("released after 1.5 s", 1.5, 4.0f - 713.0f / 476.0f, 4.5);
+    std::printf("imu_start_selftest: %s (%d failures)\n", g_failures == 0 ? "PASS" : "FAIL", g_failures);
+    return g_failures == 0 ? 0 : 1;
+}
