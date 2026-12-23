@@ -59,6 +59,9 @@ unchanged).
 
 A sidebar on the left switches between six pages (`Ctrl+1` … `Ctrl+6`); its bottom card always
 shows the engine state, and clicking it returns to Home. Every setting keeps its `?` hover help.
+The version number is under the app name at the top of the sidebar, on the About card in Settings and
+in the file properties of `RayNeo Spatial.exe`. All three come from `src/app_shell/app_version.h`:
+raise it for every build that replaces an installed copy.
 
 | Page | What it holds |
 |---|---|

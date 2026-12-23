@@ -571,7 +571,11 @@ void paint_sidebar(Ui& ui, const RECT& side) {
                   L"RayNeo Spatial");
         ui.c.text(ui.f.caption, t.text_faint,
                   rect_of(text_left, side.top + ui.px(42), rw(side) - text_left, ui.px(18)),
-                  L"Workspace controller");
+                  std::wstring(L"Version ") + kAppVersion);
+    } else {
+        ui.c.text(ui.f.caption, t.text_faint,
+                  rect_of(side.left, side.top + ui.px(62), rw(side) - 1, ui.px(18)),
+                  std::wstring(L"v") + kAppVersion, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 
     // Navigation with a sliding selection highlight.

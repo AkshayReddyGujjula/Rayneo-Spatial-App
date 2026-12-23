@@ -164,7 +164,7 @@ add_executable(rayneo_spatial_app WIN32
 if(WIN32 AND CMAKE_RC_COMPILER)
   target_sources(rayneo_spatial_app PRIVATE resources/rayneo_spatial.rc)
   set_source_files_properties(resources/rayneo_spatial.rc PROPERTIES
-    OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/resources/app.manifest;${CMAKE_CURRENT_SOURCE_DIR}/resources/app.ico"
+    OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/resources/app.manifest;${CMAKE_CURRENT_SOURCE_DIR}/resources/app.ico;${CMAKE_CURRENT_SOURCE_DIR}/src/app_shell/app_version.h"
   )
 endif()
 set_target_properties(rayneo_spatial_app PROPERTIES

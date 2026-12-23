@@ -4,6 +4,7 @@
 // ui_page_layout.cpp, ui_onboarding.cpp). Not part of the public paint API.
 
 #include "app_shell/app_state.h"
+#include "app_shell/app_version.h"
 #include "app_shell/ui_help.h"
 #include "app_shell/ui_paint.h"
 #include "app_shell/ui_widgets.h"
@@ -203,7 +204,7 @@ int settings_card_refresh(Ui& ui, int left, int top, int width);
 void paint_layout_header_actions(Ui& ui, int right, int top, int height, int title_right);
 void paint_wizard(Ui& ui, const RECT& client);
 
-// Matches the VERSIONINFO block in resources/rayneo_spatial.rc.
-inline constexpr const wchar_t* kAppVersion = L"1.0.0";
+// "1.1.0", from app_version.h (the file properties of the exe use it too).
+inline constexpr const wchar_t* kAppVersion = L"" RAYNEO_VERSION_TEXT;
 
 }  // namespace gt::ui::detail
