@@ -15,6 +15,8 @@
 #include "app_shell/ui_cal_guide.h"
 #include "app_shell/ui_help.h"
 #include "app_shell/ui_paint.h"
+#include "app_shell/recent_sessions.h"
+#include "app_shell/session_logs.h"
 #include "app_shell/ui_retained.h"
 #include "app_shell/ui_paint_internal.h"
 #include "app_shell/ui_widgets.h"
@@ -28,6 +30,7 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <string>
 #include <utility>
@@ -559,6 +562,10 @@ void check_retained(const Shot& shot) {
     engine.uptime_s += 1.0;
     state.engine.set_preview_snapshot(engine, true);
     state.engine_status.fps = 119.0;
+    state.smoothness.reported = true;
+    state.smoothness.smooth = !state.smoothness.smooth;
+    state.smoothness.late_frames += 1021;
+    state.smoothness.freezes += 4;
     state.diagnostics.telemetry.yaw_deg += 1.7f;
     state.diagnostics.telemetry.rest = !state.diagnostics.telemetry.rest;
     state.diagnostics.engine_log_tail += L"[engine] one more line\r\n";
@@ -1031,6 +1038,39 @@ std::vector<Shot> shots() {
     list.push_back({"tracking-running-1920x1080-150-light", 1920, 1080, 144, false,
                     page(AppPage::Tracking, true, true)});
     list.push_back({"diagnostics-1280x800", 1280, 800, 96, true, page(AppPage::Diagnostics, true, true)});
+    // Smoothness card: freezes with a likely culprit, all well, the last
+    // session after a stop, and the narrowest window.
+    const auto smoothness = [](bool running, bool smooth, uint64_t late, uint64_t freezes, double longest,
+                               const char* user, int scroll) {
+        return [=](AppState& s) {
+            base_state(s, true);
+            if (running) {
+                running_state(s);
+            }
+            s.page = AppPage::Diagnostics;
+            s.smoothness.reported = true;
+            s.smoothness.smooth = smooth;
+            s.smoothness.late_frames = late;
+            s.smoothness.freezes = freezes;
+            s.smoothness.longest_freeze_ms = longest;
+            s.smoothness.gpu_looked = user != nullptr;
+            s.smoothness.gpu_user = user != nullptr ? user : "";
+            s.smoothness.gpu_user_pct = 37;
+            s.scroll[gt::kScrollPage].offset = scroll;
+            s.scroll[gt::kScrollPage].max_offset = 2000;  // clamped by the paint pass
+        };
+    };
+    list.push_back({"diagnostics-stutter-1280x800", 1280, 800, 96, true,
+                    smoothness(true, false, 3812, 812, 108.0, "Murmur", 420)});
+    list.push_back({"diagnostics-stutter-1920x1080-150-light", 1920, 1080, 144, false,
+                    smoothness(true, false, 3812, 812, 108.0, "Murmur", 600)});
+    list.push_back({"diagnostics-smooth-1280x800-light", 1280, 800, 96, false,
+                    smoothness(true, true, 0, 0, 0.0, nullptr, 420)});
+    list.push_back({"diagnostics-stutter-last-session-820x640", 820, 640, 96, true,
+                    smoothness(false, true, 1204, 1, 41.7, "", 420)});
+    list.push_back({"diagnostics-stutter-744x521", 744, 521, 96, false,
+                    smoothness(true, false, 3812, 812, 108.0, "A dictation program with a very long name for its windows",
+                               420)});
     list.push_back({"diagnostics-problems-1920x1080-150", 1920, 1080, 144, true, [](AppState& s) {
                         base_state(s, false);
                         s.page = AppPage::Diagnostics;
@@ -1345,6 +1385,52 @@ void render_glasses_guide(const GuideCase& guide, const std::filesystem::path& o
     DeleteDC(dc);
 }
 
+// The controller's own steps around the session logs, on files in a temporary
+// folder: a session it sees end, and one it only finds afterwards.
+void check_session_files() {
+    const char* const name = "session-files";
+    if (FindWindowW(gt::kEngineWindowClass, nullptr) != nullptr) {
+        std::printf("  [..] %s: skipped, an engine is running\n", name);
+        return;
+    }
+    std::error_code error;
+    const std::filesystem::path log_dir = std::filesystem::temp_directory_path() /
+                                          ("rayneo-ui-snapshot-" + std::to_string(GetCurrentProcessId()));
+    std::filesystem::create_directories(log_dir, error);
+    gt::AppState state;
+    state.paths.log_dir = log_dir;
+    state.paths.engine_status = log_dir / "engine-status.txt";
+    const auto write = [&](const char* file, const char* text) { std::ofstream(log_dir / file) << text; };
+    const auto kept = [&](const std::string& ending) {
+        int count = 0;
+        for (const auto& entry : std::filesystem::directory_iterator(gt::recent_sessions_dir(log_dir), error)) {
+            const std::string folder = entry.path().filename().string();
+            count += folder.size() > ending.size() &&
+                     folder.compare(folder.size() - ending.size(), std::string::npos, ending) == 0 &&
+                     std::filesystem::exists(entry.path() / "engine.log", error);
+        }
+        return count;
+    };
+    write("engine.log", "one\n");
+    write("engine-status.txt", "state=stopped\n");
+    gt::write_open_session(log_dir, {1798025000, 0, "preview", false});
+    state.now_s = 60.0;
+    state.session_open = true;
+    state.session_started_at = 1798025000;
+    gt::poll_engine(state);
+    if (kept("_normal") != 1 || std::filesystem::exists(log_dir / gt::kSessionOpenMarker, error)) {
+        fail(name, "a short normal session's text log was not kept");
+    }
+    write("engine-status.txt", "state=ready\nphase=tracking\n");
+    gt::write_open_session(log_dir, {1798026000, 0, "workspace", false});
+    gt::file_unfinished_session_logs(state);
+    if (kept("_vanished") != 1 || state.events.empty() || state.events.back().find(L"vanished") == std::wstring::npos) {
+        fail(name, "a session nobody saw end was not kept and announced");
+    }
+    std::filesystem::remove_all(log_dir, error);
+    std::printf("  [%s] %s\n", failures == 0 ? "ok" : "..", name);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1377,6 +1463,7 @@ int main(int argc, char** argv) {
     check_contrast();
     check_editor_labels();
     check_smooth_scroll();
+    check_session_files();
     std::printf("ui_snapshot: offscreen renders of the controller UI\n");
     for (const Shot& shot : shots()) {
         if (!only.empty() && shot.name.find(only) == std::string::npos) {

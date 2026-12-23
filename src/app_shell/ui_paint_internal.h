@@ -73,6 +73,7 @@ enum ToolsHelpRow : int {
     kRowTheme = 7,
     kRowSetupGuide = 8,
     kRowCalEarbuds = 9,
+    kRowSmoothness = 10,
 };
 
 // One paint pass: the canvas, the state, fonts/theme, the hotspot sink and
@@ -198,6 +199,8 @@ void paint_diagnostics(Ui& ui, const RECT& content);
 void paint_settings(Ui& ui, const RECT& content);
 // Settings page card in its own file (ui_page_refresh.cpp); returns its bottom.
 int settings_card_refresh(Ui& ui, int left, int top, int width);
+// Diagnostics page card in its own file (ui_page_smoothness.cpp).
+int diagnostics_card_smoothness(Ui& ui, int left, int top, int width);
 // Header actions for the pages that have them (right-aligned at right).
 // title_right: where the page title ends; the "Unsaved changes" badge is
 // dropped rather than drawn over it in a narrow window (Revert still shows).

@@ -308,6 +308,8 @@ dirty working tree after running the app is expected.
 | Layout file | `gt::load_layout` | validity, screen count, arc, FOV, capture policy, file age |
 | Telemetry CSV | newest row of `logs/telemetry.csv` | yaw/pitch/roll, bias, rest/still, adaptation state, deviation |
 | Engine log | `logs/engine.log` | console output captured from the engine process |
+| Smoothness card | optional keys in `logs/engine-status.txt` | smooth or not right now, late frames and longest freeze this session, and the program that was likely busy on the graphics chip ([how it is measured](performance/stutter-report.md)); after a stop it shows the last session |
+| Recent sessions | `logs/recent/<start time>_<ending>/` | text logs of the last five sessions, any length and any ending (Open logs folder) |
 | Session archives | `logs/sessions/*.zip` | the last three sessions over 10 minutes, and separately the last three failed sessions (`failed-session-*.zip`, any length); replay `imu_raw.csv` with `imu_replay` |
 
 * **Session logs.** Every engine session starts on empty files: `engine.log`, `telemetry.csv`,
@@ -330,6 +332,15 @@ dirty working tree after running the app is expected.
   session's archive. Other files in
   `logs/sessions/` (for example a reference archive you keep) are never touched. The telemetry CSV
   is read back at no more than 2 Hz and only its tail is parsed.
+* **Recent sessions.** Whatever its length and ending, each session also leaves its text logs in
+  `logs/recent/YYYY-MM-DD_HH-MM-SS_<ending>/`: `engine.log` (the first 256 KB and the last 512 KB of
+  a longer one), the final `engine-status.txt` and `how-it-ended.txt`. The newest five are kept,
+  under 4 MB in all, without sensor recordings. The ending is `normal`, `failed`, `windows-ended`
+  (signed out or shut down) or `vanished`. While a session runs, `logs/session-open.txt` says when it
+  started and which process it is. If the engine and the controller are both killed, that file is
+  still there: the next controller start finds it, sees that the process is gone and that the last
+  status is neither `stopped` nor `failed`, and files the session as `vanished`. If the engine
+  outlived the controller, the session is filed at the first start after the engine ended.
 * **Polling**: the health timer is the only recurring timer, it can never be faster than 500 ms
   (twice per second), and HID/VDD/calibration checks run at most every 2 s. A second timer exists
   only while something animates (see *Animation and accessibility*) and is killed as soon as it

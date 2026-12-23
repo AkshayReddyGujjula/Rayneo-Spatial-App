@@ -74,6 +74,7 @@ enum class HelpTopic {
     EngineDisplayScale,
     EngineRefreshHz,
     EngineExactRefresh,
+    DiagSmoothness,
     Count,
 };
 
@@ -147,7 +148,8 @@ inline const wchar_t* help_text(HelpTopic topic) {
                    L"display topology changes and shutdown restore steps.";
         case HelpTopic::DiagLogsFolder:
             return L"Opens the folder with engine logs, telemetry CSVs and status files. "
-                   L"Zip it when asking for help with tracking or display bugs.";
+                   L"Its \"recent\" folder has the text logs of the last five sessions and how each "
+                   L"ended. Zip it when asking for help with tracking or display bugs.";
         case HelpTopic::DiagCloseToTray:
             return L"ON: closing the window hides it in the notification area and the "
                    L"engine keeps running. OFF: closing quits everything.";
@@ -309,6 +311,11 @@ inline const wchar_t* help_text(HelpTopic topic) {
         case HelpTopic::SettingsSetupGuide:
             return L"Walks through the glasses check, both calibrations and a starting layout "
                    L"again. It never starts the workspace or changes your displays by itself.";
+        case HelpTopic::DiagSmoothness:
+            return L"A late frame means the glasses showed the old picture once more. A freeze is a "
+                   L"gap of 25 ms or longer, which you can see when you turn your head. Another "
+                   L"program that keeps the graphics chip busy is the usual cause; its name is a good "
+                   L"guess, not proof.";
         case HelpTopic::Count:
             break;
     }
