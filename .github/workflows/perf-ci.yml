@@ -1,0 +1,61 @@
+name: windows-build-and-test
+
+# Real MSVC + Windows build and test run. Only for the optimisation branch
+# (and by hand); nothing here publishes or deploys.
+on:
+  push:
+    branches: [performance-optimizations]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: perf-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache vcpkg packages
+        uses: actions/cache@v4
+        with:
+          path: C:\vcpkg-cache
+          key: vcpkg-${{ hashFiles('vcpkg.json') }}
+
+      - name: Configure and build (MSVC, Ninja, RelWithDebInfo)
+        shell: cmd
+        run: |
+          if not exist C:\vcpkg-cache mkdir C:\vcpkg-cache
+          set VCPKG_DEFAULT_BINARY_CACHE=C:\vcpkg-cache
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do set VSROOT=%%i
+          call "%VSROOT%\VC\Auxiliary\Build\vcvars64.bat"
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_TOOLCHAIN_FILE=%VCPKG_INSTALLATION_ROOT%/scripts/buildsystems/vcpkg.cmake || exit /b 1
+          cmake --build build || exit /b 1
+
+      - name: Tests
+        shell: cmd
+        run: ctest --test-dir build --output-on-failure -V -j 4 > ctest.log 2>&1
+
+      - name: Test log
+        if: always()
+        shell: bash
+        run: |
+          grep -E "tests passed|\*\*\*|Failed|FAIL" ctest.log || true
+
+      - name: Capture smoke test (real desktop duplication, informational)
+        if: always()
+        continue-on-error: true
+        shell: cmd
+        run: build\capture_smoketest.exe
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-log
+          path: ctest.log
+          retention-days: 7
